@@ -1,4 +1,4 @@
-import sys as {console}
+import sys as {print}
 fun pick var x {
   switch x {
     case 1 => return 'a'
@@ -6,6 +6,6 @@ fun pick var x {
     else => return 'c'
   }
 }
-console.print(pick(1))
-console.print(pick(2))
-console.print(pick(9))
+print(pick(1))
+print(pick(2))
+print(pick(9))

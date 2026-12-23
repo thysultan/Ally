@@ -1,4 +1,4 @@
-import sys as {console}
+import sys as {print}
 def Empty {}
 var e = Empty()
-console.print(e instanceof Empty)
+print(e instanceof Empty)

@@ -1,4 +1,4 @@
-import sys as {console}
+import sys as {print}
 import './util' as {add}
 import './util' as {add}
-console.print(add(10, 20))
+print(add(10, 20))

@@ -1,8 +1,8 @@
-import sys as {console}
+import sys as {print}
 var i = 0
 while i < 5 {
   i += 1
   if i == 2 { continue }
   if i == 4 { break }
-  console.print(i)
+  print(i)
 }

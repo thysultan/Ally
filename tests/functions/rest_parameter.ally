@@ -1,4 +1,4 @@
-import sys as {console}
+import sys as {print}
 fun f var ...args { return sizeof args }
-console.print(f(1, 2, 3))
-console.print(f())
+print(f(1, 2, 3))
+print(f())

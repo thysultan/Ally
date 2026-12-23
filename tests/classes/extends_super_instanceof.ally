@@ -1,14 +1,14 @@
-import sys as {console}
+import sys as {print}
 def Person (var name) {
-  fun greet { console.print('hi ' + name) }
+  fun greet { print('hi ' + name) }
 }
 def Student extends Person (var name) {
   fun greet {
     super.greet()
-    console.print('student')
+    print('student')
   }
 }
 var s = Student('Sultan')
 s.greet()
-console.print(s instanceof Person)
-console.print(s instanceof Student)
+print(s instanceof Person)
+print(s instanceof Student)

@@ -1,4 +1,4 @@
-import sys as {console}
+import sys as {print}
 fun counter {
   var n = 0
   return () {
@@ -7,6 +7,6 @@ fun counter {
   }
 }
 var c = counter()
-console.print(c())
-console.print(c())
-console.print(c())
+print(c())
+print(c())
+print(c())

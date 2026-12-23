@@ -15,7 +15,7 @@ export class Lexer {
 		this.state_stack = []
 		this.state_files = []
 		// builtin modules and their members, each module X is provided by mod_X() in the runtime
-		this.state_modules = {sys: ['console']}
+		this.state_modules = {sys: ['print', 'write', 'clear']}
 		// token nodes
 		this.token_typings = 0
 		this.token_literal = 1

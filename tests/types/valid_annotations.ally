@@ -1,6 +1,6 @@
-import sys as {console}
+import sys as {print}
 int n = 4
 fl_ok = 0
 flt f = 1
 var x = 'x'
-console.print(n, f, x)
+print(n, f, x)

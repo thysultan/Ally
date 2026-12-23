@@ -1,5 +1,5 @@
-import sys as {console}
+import sys as {print}
 var f = (var a) => a * 2
-console.print(f(4))
-console.print(f(5))
-console.print(f(6))
+print(f(4))
+print(f(5))
+print(f(6))

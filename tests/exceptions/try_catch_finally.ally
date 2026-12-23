@@ -1,8 +1,8 @@
-import sys as {console}
+import sys as {print}
 try {
   throw 'err'
 } catch var e {
-  console.print(e)
+  print(e)
 } finally {
-  console.print('done')
+  print('done')
 }

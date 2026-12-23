@@ -1,6 +1,6 @@
-import sys as {console}
+import sys as {print}
 var x = 1
 x <<<= 3
-console.print(x)
+print(x)
 x >>>= 1
-console.print(x)
+print(x)

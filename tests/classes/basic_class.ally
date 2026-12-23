@@ -1,5 +1,5 @@
-import sys as {console}
+import sys as {print}
 def Person (var name) {
-  fun greet { console.print('hi ' + name) }
+  fun greet { print('hi ' + name) }
 }
 Person('Sultan').greet()

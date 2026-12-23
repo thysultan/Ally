@@ -1,7 +1,7 @@
-import sys as {console}
+import sys as {print}
 
 int a = 64_000
 flt b = 1_000.2_5
 int c = 0xff_f0
 int d = 1e3
-console.print(a, b, c, d)
+print(a, b, c, d)

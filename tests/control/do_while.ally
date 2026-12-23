@@ -1,4 +1,4 @@
-import sys as {console}
+import sys as {print}
 var n = 0
 do { n += 1 } while n < 0
-console.print(n)
+print(n)

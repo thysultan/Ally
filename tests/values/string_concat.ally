@@ -1,2 +1,2 @@
-import sys as {console}
-console.print('Hello' + ' ' + 'World')
+import sys as {print}
+print('Hello' + ' ' + 'World')

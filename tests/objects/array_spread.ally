@@ -1,4 +1,4 @@
-import sys as {console}
+import sys as {print}
 var arr = [1, 2, 3]
 var b = [0, ...arr, 4]
-console.print(sizeof b, b[0], b[1], b[3], b[4])
+print(sizeof b, b[0], b[1], b[3], b[4])

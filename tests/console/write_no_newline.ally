@@ -1,2 +1,2 @@
-import sys as {console}
-console.write('no newline')
+import sys as {write}
+write('no newline')

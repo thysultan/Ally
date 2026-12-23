@@ -1,2 +1,2 @@
-import sys as {console}
-console.print(null ?? 5, 1 ?? 5)
+import sys as {print}
+print(null ?? 5, 1 ?? 5)

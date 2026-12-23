@@ -1,5 +1,5 @@
-import sys as {console}
+import sys as {print}
 var arr = [1, 2, 3]
-console.print(sizeof arr)
-console.print(arr[0])
-console.print(arr[2])
+print(sizeof arr)
+print(arr[0])
+print(arr[2])

@@ -1,4 +1,4 @@
-import sys as {console}
+import sys as {print}
 
 var a = 2
 var r = switch {
@@ -11,7 +11,7 @@ var v = switch t {
 	else 7
 }
 var w = switch t { case 1 => 1 }
-console.print(r, v, w)
+print(r, v, w)
 
 var q = -1
-if q > 1 { console.print('big') } else if q < 0 { console.print('neg') } else { console.print('zero') }
+if q > 1 { print('big') } else if q < 0 { print('neg') } else { print('zero') }

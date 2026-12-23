@@ -1,4 +1,4 @@
 import sys as sys
-import sys as {console}
+import sys as {print}
 import './util' as util
-sys.console.print(sys.console == console, util.add(1, 2))
+sys.print(sys.print == print, util.add(1, 2))

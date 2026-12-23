@@ -1,2 +1,2 @@
-import sys as {console}
-console.clear()
+import sys as {clear}
+clear()
