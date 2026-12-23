@@ -1,0 +1,4 @@
+import sys as {console}
+
+int a = 64.0km
+console.print(a)
