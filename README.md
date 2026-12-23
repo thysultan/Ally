@@ -9,7 +9,7 @@ int, flt, str, obj, def, fun, var,
 true, false, null,
 import, export, as,
 continue, break, return, throw, keyof, typeof, sizeof, instanceof,
-try, catch, finally, if, else, for, in, switch, case, default,
+try, catch, finally, if, else, for, in, of, while, do, switch, case,
 super, extends, await, yield
 ```
 
@@ -61,9 +61,9 @@ Booleans values are identified by either `true` or `false`, or `!0` or `0`. Bool
 ## Number
 
 ```
-int number = 64_000 // 32/64 bit integer
-flt number = 64.000 // 64 bit floating point number
-int binary = 0b0101 // also included is octal and hexadecimal notation
+int number = 64_000 // DEC64 whole number
+flt number = 64.000 // DEC64 floating point number
+int binary = 0b0101 // also included is octal, 0x and # hexadecimal notation (e.g. #0366d6)
 ```
 
 Provides the usual operations: `+`, `-`, `*`, `/`, `++`, `--` etc.
@@ -113,7 +113,7 @@ switch condition {
 	case a, b {
 	}
 	case c => 'return'
-	case {
+	else {
 		print('default')
 	}
 }
@@ -152,7 +152,7 @@ for int step = 0, step < 100, step++ {
 for step of children {
 }
 
-for step of 0...10 {
+for step of 0..10 {
 }
 ```
 
@@ -472,7 +472,7 @@ The `keyof` operator retrieves the corresponding keys from an `object`.
 
 ```
 keyof {var foo, var bar} === ['foo', 'bar']
-keyof [1...4] === [1, 2, 3, 4]
+keyof [1..4] === [1, 2, 3, 4]
 ```
 
 
@@ -481,7 +481,7 @@ keyof [1...4] === [1, 2, 3, 4]
 The `...` operator is a generic operator that spreads it's contents onto the context of its binding. The different contexts include function arguments `fun (...arg)`, objects `{...a}` and arrays `[...a]`.
 
 ```
-int arr = [1, 2]
+obj arr = [1, 2]
 obj foo = {var foo = 1}
 
 {...foo, var bar = 2} === {var foo = 1, var bar = 2}
@@ -529,10 +529,11 @@ import net as {stringify}
 stringify(obj target) str
 ```
 
-## System
+### System
 
 ```
 import sys as {console}
+// or: import sys as sys  (sys.console.print)
 
 console.print(...arguments)
 console.write(...arguments)
