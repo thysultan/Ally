@@ -376,8 +376,10 @@ export class Lexer {
 			// =>
 			case this.token_direction:
 				return 10
-			// .. ...
+			// ..  binds tighter than assignment, so var a = 1..3 assigns the range
 			case this.token_generate:
+				return 12.5
+			// ...
 			case this.token_iterable:
 				return 11
 			// ?

@@ -1,0 +1,4 @@
+import sys as {console}
+fun f var a = 1 { return a }
+console.print(f())
+console.print(f(5))

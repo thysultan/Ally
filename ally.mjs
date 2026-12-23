@@ -36,8 +36,9 @@ export function build (file, name = basename(file, extname(file))) {
 		throw new SyntaxError(`ally: syntax error in ${file}`)
 	}
 	writeFileSync(source, code)
-	const cc = spawnSync('cc', ['-I' + runtime, '-O2', source, '-lm', '-o', executable], {stdio: ['ignore', 'inherit', 'inherit']})
-	if (cc.status !== 0) throw new Error(`ally: C compilation failed for ${file}`)
+	// compiler output is only shown when the build fails, so warnings in generated code do not reach the user
+	const cc = spawnSync('cc', ['-I' + runtime, '-O2', source, '-lm', '-o', executable], {encoding: 'utf8'})
+	if (cc.status !== 0) throw new Error(`ally: C compilation failed for ${file}\n${cc.stderr}`)
 	return executable
 }
 

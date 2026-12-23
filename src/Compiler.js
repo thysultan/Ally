@@ -133,7 +133,11 @@ export class Compiler extends Parser {
 			case this.token_string:
 				return this.compile_literal_string(value, child.child.join(''), frame, stack, index) + this.compile_literal_string_object(child.props, child, frame, stack, index)
 			case this.token_function:
-				return this.compile_function(child.props, child, frame, stack, this.state_stack.push(this.compile_function_iterator(child.types, child, frame, stack, index)) - 1)
+				// reserve the function's name before compiling its body, so nested functions get their own names
+				var name = this.state_stack.length
+				this.state_stack.push('')
+				this.state_stack[name] = this.compile_function_iterator(child.types, child, frame, stack, index, name)
+				return this.compile_function(child.props, child, frame, stack, name)
 			default:
 				switch (value) {
 					case this.token_null:
@@ -178,12 +182,14 @@ export class Compiler extends Parser {
 	compile_function_epilogue (value, child, frame, stack, index) {
 		return 'fun_to_set(rbp,&fun' + index + ');len_to_set(rbp,0);env_to_set(rbp,art);rax=fun_to_any(rbp);'
 	}
-	compile_function_iterator (value, child, frame, stack, index) {
+	compile_function_iterator (value, child, frame, stack, index, name) {
+		// the prototype lets functions refer to ones defined later in the file
+		var prototype = 'static i64 fun' + name + '(i64,p64,p64);'
 		switch (value) {
 			case this.token_subroutine:
-				return 'static i64 fun' + index + '(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);do{' + this.compile_children(value, child, frame, stack, index) + 'fun_to_set(rbp,&fun' + index + ');}while(0);return rax;}'
+				return prototype + 'static i64 fun' + name + '(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);do{' + this.compile_children(value, child, frame, stack, index) + 'fun_to_set(rbp,&fun' + name + ');}while(0);return rax;}'
 			default:
-				return 'static i64 fun' + index + '(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);do{' + this.compile_children(value, child, frame, stack, index) + '}while(0);return rax;}'
+				return prototype + 'static i64 fun' + name + '(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);do{' + this.compile_children(value, child, frame, stack, index) + '}while(0);return rax;}'
 		}
 	}
 	/*
