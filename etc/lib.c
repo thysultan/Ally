@@ -978,4 +978,19 @@ i64 sys_console (void) {
 	return console;
 }
 
+// builtin module objects: import X as ... binds from mod_X(), i.e mod_sys() is {console}
+i64 mod_sys (void) {
+	static i64 module = 0;
+	if (module) return module;
+	p64 obj = new_to_get(4, sizeof(i64));
+	p64 mem = new_to_get(2, sizeof(i64));
+	mem[0] = sys_console();
+	mem[1] = mkcstr("console");
+	len_to_set(obj, 1);
+	mem_to_set(obj, mem);
+	fun_to_set(obj, &fun_of_sub);
+	module = sub_to_any(obj);
+	return module;
+}
+
 #endif

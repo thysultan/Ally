@@ -682,26 +682,21 @@ export class Compiler extends Parser {
 	compile_finally (value, child, frame, stack, index) {
 		return this.compile_dispatch(value, child[0], frame, stack, index) + this.compile_dispatch(value, child[1], frame, stack, index) + 'if(tfg<0)return rcx;'
 	}
+	// *pbx holds the module object: a builtin module X comes from mod_X(), a file module runs on first load and its export sets *pbx
 	compile_imports (value, child, frame, stack, index) {
-		if (child[0].types == this.token_builtin) {
-			return this.compile_imports_builtin(value, child[1], frame, stack, index)
+		var load = child[0].types == this.token_builtin
+			? 'i64 mod_v=mod_' + child[0].child.join('') + '();p64 pbx=&mod_v;'
+			: 'p64 pbx=&are[' + frame.module_index + '];' + (frame.first_load ? this.compile_dispatch(value, frame.module, frame, stack, index) : '')
+		return '{' + load + this.compile_imports_binding(value, child[1], frame, stack, index) + '}'
+	}
+	// import x as name binds the module object, import x as {a, b} binds each member by name
+	compile_imports_binding (value, child, frame, stack, index) {
+		if (child.token == this.token_identifier) {
+			return 'rax=*pbx;' + this.compile_identifier(value, child, frame, stack, child.index)
 		}
-		// file import: run the module on first load (its export sets *pbx), then bind each imported name from *pbx
-		var run = frame.first_load ? this.compile_dispatch(value, frame.module, frame, stack, index) : ''
-		var bind = child[1].child.reduce((state, entry) => {
+		return child.child.reduce((state, entry) => {
 			return state + '{p64 mod=any_to_obj(*pbx,1);' + this.compile_key(entry.child) + 'static i64 rsi;pax=&nop;rax=any_to_key(rax,*pbx,&pax,mod,&rsi,rsi,0);' + this.compile_identifier(value, entry, frame, stack, entry.index) + '}'
 		}, '')
-		return '{p64 pbx=&are[' + frame.module_index + '];' + run + bind + '}'
-	}
-	// import sys as {console}: each name in the pattern is bound to the builtin member of that name
-	compile_imports_builtin (value, child, frame, stack, index) {
-		return child.child.reduce((state, entry) => state + '{rax=' + this.compile_imports_member(entry.child) + ';' + this.compile_identifier(value, entry, frame, stack, entry.index) + '}', '')
-	}
-	compile_imports_member (name) {
-		switch (name) {
-			case 'console': return 'sys_console()'
-			default: return 'null'
-		}
 	}
 	compile_export (value, child, frame, stack, index) {
 		return '{' + this.compile_export_prologue(value, child, frame, stack, index) + this.compile_export_epilogue(value, child, frame, stack, index) + '}'

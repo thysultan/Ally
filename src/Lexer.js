@@ -14,6 +14,8 @@ export class Lexer {
 		this.state_queue = 0
 		this.state_stack = []
 		this.state_files = []
+		// builtin modules and their members, each module X is provided by mod_X() in the runtime
+		this.state_modules = {sys: ['console']}
 		// token nodes
 		this.token_typings = 0
 		this.token_literal = 1
@@ -306,7 +308,7 @@ export class Lexer {
 			if (this.lexer_scan() == 95) {
 				this.lexer_move(0)
 			} else if (this.lexer_numb(this.lexer_scan()) || this.lexer_word(this.lexer_scan())) {
-				value = this.lexer_move(value * 16 + (this.lexer_scan() & 15) + (this.lexer_scan() > 65 ? 9 : 0))
+				value = this.lexer_move(value * 16 + (this.lexer_scan() & 15) + (this.lexer_scan() >= 65 ? 9 : 0))
 			} else {
 				break
 			}
@@ -491,6 +493,20 @@ export class Lexer {
 				return 30
 			default:
 				return value == this.token_keyword ? value : 32
+		}
+	}
+	// right associative operators i.e a = b = c is a = (b = c), other binary operators group left i.e a - b - c is (a - b) - c
+	token_rightward (value) {
+		switch (this.token_priority(value)) {
+			case 10:
+			case 11:
+			case 12:
+			case 12.5:
+			case 13:
+			case 23:
+				return true
+			default:
+				return false
 		}
 	}
 	token_identity (value) {

@@ -39,7 +39,7 @@ export class Parser extends Lexer {
 				return this.parse_template(this.lexer_template(value < 0 ? -value : this.lexer_move(value), value = this.state_index, child = []), value, child)
 			// #
 			case 35:
-				return this.parse_number(this.lexer_number(0))
+				return this.parse_number(this.lexer_number(this.state_caret = 0))
 			// /
 			case 47:
 				if (this.lexer_comment(this.lexer_look(1))) {
@@ -265,7 +265,7 @@ export class Parser extends Lexer {
 											}
 											return this.parse_dispatch(value, this.parse_operation(value, props, [child, this.parse_next()]), child, props)
 										case 2:
-											if (this.token_priority(props) >= this.token_priority(value)) {
+											if (this.token_priority(props) > this.token_priority(value) || (this.token_priority(props) == this.token_priority(value) && this.token_rightward(props))) {
 												return this.parse_dispatch(value, this.parse_operation(value, props, [child, this.parse_next() && this.parse_dispatch(props, this.parse_next(), child, this.token_expression)]), child, props)
 											}
 									}
@@ -428,7 +428,7 @@ export class Parser extends Lexer {
 					}
 				}
 				break
-			// import sys as {console}, import './file' as {name}
+			// import sys as {console}, import sys as sys, import './file' as {name}, import './file' as name
 			case this.token_import:
 				if (child = this.parse_next()) {
 					switch (child.token) {
@@ -437,6 +437,7 @@ export class Parser extends Lexer {
 							if (this.parse_next()?.props == this.token_as) {
 								if (right = this.parse_next()) {
 									switch (right.token) {
+										case this.token_identifier:
 										case this.token_subroutine:
 											this.parse_identifiee(value, right, right, props)
 											return this.parse_statement(value, value, [this.parse_specifier(child), right])
@@ -611,7 +612,7 @@ export class Parser extends Lexer {
 					// if not a definition, else if definition already defined in scope witin object, reuse initial definition i.e {var a = 1 var a = 2} is {var a = 1 a = 2}
 					if (!entry.types) {
 						// ignore if a property access i.e access.property
-						if (this.token_property(index ? child.props : index)) {
+						if (index && (this.token_property(child.props) || this.token_property(-child.props))) {
 							break
 						} else if (this.parse_lookup(value, entry, frame, stack, 0, count, state, scope)) {
 							// found variable, if object namespace convert i.e {a, b, c} to {a: a, b: b, c: c}
@@ -676,8 +677,8 @@ export class Parser extends Lexer {
 						case this.token_membership:
 						case this.token_properties:
 						case this.token_properties_optional:
-							// if the parent is a assigment variant
-							if (this.token_assignee(child.props)) {
+							// if the left hand side of an assigment variant
+							if (this.token_assignee(child.props) && index == 0) {
 								entry.props = -entry.props
 							}
 					}
@@ -750,9 +751,10 @@ export class Parser extends Lexer {
 
 		// builtin modules are bound by the compiler, nothing is loaded
 		if (child.child[0].types == this.token_builtin) {
-			for (var entry of child.child[1].child) {
-				if (entry.child != 'console') {
-					this.parse_report(`unknown sys member ${entry.child}`, entry)
+			var name = child.child[0].child.join('')
+			for (var entry of child.child[1].token == this.token_identifier ? [] : child.child[1].child) {
+				if (!this.state_modules[name].includes(entry.child)) {
+					this.parse_report(`unknown ${name} member ${entry.child}`, entry)
 				}
 			}
 			return
@@ -786,7 +788,7 @@ export class Parser extends Lexer {
 	// a builtin module is an identifier, i.e sys. It becomes a literal marked as builtin.
 	parse_specifier (child) {
 		if (child.token == this.token_identifier) {
-			if (child.child != 'sys') {
+			if (!Object.hasOwn(this.state_modules, child.child)) {
 				this.parse_report(`unknown module ${child.child}`, child)
 			}
 			child.token = this.token_literal
