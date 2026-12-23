@@ -221,7 +221,8 @@ export class Compiler extends Parser {
 			case this.token_enviroment:
 				return child.types ? this.compile_children_allocate(value, child, frame, stack, index) : this.compile_children_relocate(value, child, frame, child.index, index)
 			case this.token_subroutine:
-				return child.types ? this.compile_children_allocate(value, child, frame, stack, index) : this.compile_children_relocate(value, child, frame, child.index, index)
+				// a block whose variables are captured is a heap environment, not an object
+				return child.types ? this.compile_children_allocate(child.types == this.token_enviroment ? child.types : value, child, frame, stack, index) : this.compile_children_relocate(value, child, frame, child.index, index)
 			case this.token_membership:
 				return child.types ? this.compile_children_allocate(value, child, frame, stack, index) : this.compile_children_relocate(value, child, frame, Math.max(child.index, stack || 0), index)
 			default:
@@ -231,7 +232,7 @@ export class Compiler extends Parser {
 	compile_children_epilogue (value, child, frame, stack, index) {
 		switch (value) {
 			case this.token_subroutine:
-				return child.types ? 'rax=sub_to_any(rbp);' : ''
+				return child.types && child.types != this.token_enviroment ? 'rax=sub_to_any(rbp);' : ''
 			case this.token_membership:
 				return child.types ? 'rax=mem_to_any(rbp);' : ''
 			default:
@@ -239,7 +240,11 @@ export class Compiler extends Parser {
 		}
 	}
 	compile_children_iterator (value, child, frame, stack, index) {
-		return child.child.reduce((state, entry, index) => state + '{' + this.compile_children_dispatch(value, entry, child, stack, index) + '}', '{') + '}'
+		return child.child.reduce((state, entry, index) => state + '{' + this.compile_children_dispatch(value, entry, child, stack, index) + '}', '{' + this.compile_children_implicit(value, child, frame, stack, index)) + '}'
+	}
+	// implicitly declared variables of this scope start as null
+	compile_children_implicit (value, child, frame, stack, index) {
+		return (child.implicit || []).reduce((state, entry) => state + '{rax=null;' + this.compile_identifier(value, entry, child, stack, entry.index) + '}', '')
 	}
 	compile_children_dispatch (value, child, frame, stack, index) {
 		switch (value) {

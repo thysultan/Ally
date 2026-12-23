@@ -1,0 +1,30 @@
+import sys as {print}
+
+print(a)
+a = 4
+print(a)
+
+var r = switch {
+	case b > 1 => 1
+	else 2
+}
+print(r)
+
+if true {
+	print(z)
+	z = 5
+	print(z)
+}
+print(z)
+
+fun f () {
+	print(q)
+	q = 1
+	return q
+}
+print(f())
+
+var v = while n < 3 {
+	n = (n ?? 0) + 1
+}
+print(v, n)
