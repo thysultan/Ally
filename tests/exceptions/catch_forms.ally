@@ -1,0 +1,19 @@
+import sys as {console}
+
+try { throw 1 } catch a { console.print('bare', a) }
+try { throw null } catch b = 1 { console.print('default', b) }
+try { throw 5 } catch b = 1 { console.print('default', b) }
+
+fun f (var v) {
+	try { throw v } catch c if c > 1 { console.print('big', c) } catch d { console.print('other', d) }
+}
+f(5)
+f(0)
+
+try {
+	try { throw 0 } catch c if c > 1 { console.print('unreachable') }
+} catch e { console.print('rethrown', e) }
+
+try {
+	try { throw 9 } finally { console.print('finally') }
+} catch e { console.print('rethrown', e) }

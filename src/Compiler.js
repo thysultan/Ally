@@ -139,7 +139,7 @@ export class Compiler extends Parser {
 	 */
 	compile_literal (value, child, frame, stack, index) {
 		// true, false and null are identifiers the parser marks as literals, the keyword is in props
-		if (value == this.token_identifier) {
+		if (value == this.token_identifier || value == this.token_variable) {
 			value = child.props
 		}
 		switch (value) {
@@ -563,7 +563,7 @@ export class Compiler extends Parser {
 	 * Statement
 	 */
 	compile_else (value, child, frame, stack, index) {
-		return child ? 'if(!zfg){' + this.compile_dispatch(value, child[0] || child, frame, stack, index) + '}' : ''
+		return child ? 'if(!zfg){' + this.compile_dispatch(value, child[0] || child, frame, stack, index) + 'zfg=1;}' : ''
 	}
 	compile_if (value, child, frame, stack, index) {
 		return this.compile_if_prologue(value, child[0], frame, stack, index) + this.compile_if_epilogue(value, child[1], frame, stack, index) + this.compile_else(value, child[2], frame, stack, index)
@@ -575,7 +575,7 @@ export class Compiler extends Parser {
 		return 'if(zfg){' + this.compile_dispatch(value, child, frame, stack, index) + '}'
 	}
 	compile_switch (value, child, frame, stack, index) {
-		return 'switch(0){default:' + this.compile_switch_prologue(value, child[0], frame, stack, index) + this.compile_switch_epilogue(value, child[1], frame, stack, index) + this.compile_dispatch(value, child[2], frame, stack, index) + '}'
+		return 'switch(0){default:' + this.compile_switch_prologue(value, child[0], frame, stack, index) + this.compile_switch_epilogue(value, child[1], frame, stack, index) + 'if(!zfg)rax=null;' + this.compile_dispatch(value, child[2], frame, stack, index) + '}'
 	}
 	compile_switch_prologue (value, child, frame, stack, index) {
 		return this.compile_dispatch(value, child, frame, stack, index) + 'i64 zfg=0;i64 cfg=0;i64 sfg=rax;'
@@ -659,10 +659,25 @@ export class Compiler extends Parser {
 		return '\n#undef return\n#define return rcx=rax;longjmp(rsi,-1);\nswitch(setjmp(rsi)){case -1:tfg=-1;break;case 0:tfg=0;break;case 1:tfg=1;}if(!tfg){' + this.compile_dispatch(value, child[0], frame, stack, index) + '}\n#undef return\n' + 'ally_jmp=rdi;'
 	}
 	compile_try_epilogue (value, child, frame, stack, index) {
-		return this.compile_dispatch(value, child[1], frame, stack, index) + this.compile_dispatch(value, child[2], frame, stack, index)
+		return this.compile_dispatch(value, child[1], frame, stack, index) + this.compile_dispatch(value, child[2], frame, stack, index) + 'if(tfg>0)ally_throw(ally_err);'
 	}
 	compile_catch (value, child, frame, stack, index) {
-		return 'if(tfg>0){rax=ally_err;' + this.compile_dispatch(value, child[0], frame, stack, index) + this.compile_dispatch(value, child[1], frame, stack, index) + '}' + this.compile_dispatch(value, child[2], frame, stack, index)
+		return 'if(tfg>0){' + this.compile_catch_binding(value, child[0], frame, stack, index) + this.compile_catch_body(value, child[1], frame, stack, index) + '}' + this.compile_dispatch(value, child[2], frame, stack, index)
+	}
+	// catch b = 1 {} binds 1 when the thrown value is null
+	compile_catch_binding (value, child, frame, stack, index) {
+		if (child?.token == this.token_expression && child.props == this.token_assignment) {
+			return 'if(ally_err==null){' + this.compile_dispatch(value, child, frame, stack, index) + '}else{rax=ally_err;' + this.compile_dispatch(value, child.child[0], frame, stack, index) + '}'
+		}
+		return 'rax=ally_err;' + this.compile_dispatch(value, child, frame, stack, index)
+	}
+	// catch c if c > 1 {} only handles the error when the guard holds, otherwise the next catch is tried
+	compile_catch_body (value, child, frame, stack, index) {
+		var guard = child?.props == this.token_if && child.child?.length == 1 ? child.child[0] : null
+		if (guard && guard.child && !guard.child[2]) {
+			return '{' + this.compile_children_prologue(child.value, child, frame, stack, child.count) + this.compile_dispatch(value, guard.child[0], frame, stack, index) + 'if(any_to_bit(rax,i64)){tfg=0;' + this.compile_dispatch(value, guard.child[1], frame, stack, index) + '}}'
+		}
+		return 'tfg=0;' + this.compile_dispatch(value, child, frame, stack, index)
 	}
 	compile_finally (value, child, frame, stack, index) {
 		return this.compile_dispatch(value, child[0], frame, stack, index) + this.compile_dispatch(value, child[1], frame, stack, index) + 'if(tfg<0)return rcx;'

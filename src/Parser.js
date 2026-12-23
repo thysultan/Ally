@@ -372,6 +372,11 @@ export class Parser extends Lexer {
 					case this.token_try:
 					case this.token_catch:
 						if (child = this.parse_dispatch(value, this.parse_next(), child, this.token_keyword)) {
+							// a bare catch binding declares it, i.e catch a {} is catch var a {}, catch b = 1 {} is catch var b = 1 {}
+							var bound = child.token == this.token_expression && child.props == this.token_assignment ? child.child[0] : child
+							if (bound.token == this.token_identifier && !bound.types) {
+								bound.types = this.token_variable
+							}
 							switch (child.token) {
 								case this.token_statement:
 								case this.token_subroutine:
@@ -533,6 +538,10 @@ export class Parser extends Lexer {
 				break
 			case this.token_expression:
 				switch (child.props) {
+					// rest parameter i.e (...args)
+					case this.token_iterable:
+						this.parse_identifiee(value, child.child[1], right, props)
+						break
 					case this.token_as:
 						for (var entry of child.child) {
 							if (entry.token == this.token_identifier) {

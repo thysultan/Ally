@@ -913,7 +913,15 @@ void ally_throw (i64 val) {
 void ally_check (i64 val, i64 kind) {
 	int ok = 1;
 	switch (kind) {
-		case 1: ok = !any_is_nan(val) && dec_e(val) >= 0; break;
+		case 1: ok = !any_is_nan(val);
+			if (ok) {
+				// integral by value, i.e 64.000 is an int
+				__int128 c = dec_c(val);
+				i64 e = dec_e(val);
+				while (e < 0 && c != 0 && c % 10 == 0) { c /= 10; e++; }
+				ok = e >= 0 || c == 0;
+			}
+			break;
 		case 2: ok = !any_is_nan(val); break;
 		case 3: ok = any_is_str(val); break;
 		case 4: ok = any_is_sub(val) || any_is_mem(val); break;

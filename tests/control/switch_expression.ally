@@ -1,0 +1,17 @@
+import sys as {console}
+
+var a = 2
+var r = switch {
+	case a > 1 => 1
+	case a > 2 => 2
+}
+var t = 9
+var v = switch t {
+	case 1 => 1
+	else 7
+}
+var w = switch t { case 1 => 1 }
+console.print(r, v, w)
+
+var q = -1
+if q > 1 { console.print('big') } else if q < 0 { console.print('neg') } else { console.print('zero') }
