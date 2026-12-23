@@ -607,6 +607,7 @@ export class Parser extends Lexer {
 						// value is the stack reference offset of the current module
 						entry.value = value + entry.index
 					}
+					entry.declared = entry.types
 				case this.token_identifier: stack[count++] = entry.types = entry
 					break
 				case this.token_subroutine: this.parse_verify(value, entry, entry, stack, 0, count, state + 1, scope, [])

@@ -870,6 +870,20 @@ void ally_throw (i64 val) {
 	exit(1);
 }
 
+// runtime type check for annotated declarations (1=int, 2=flt, 3=str, 4=obj, 5=fun, 6=def)
+void ally_check (i64 val, i64 kind) {
+	int ok = 1;
+	switch (kind) {
+		case 1: ok = !any_is_nan(val) && dec_e(val) >= 0; break;
+		case 2: ok = !any_is_nan(val); break;
+		case 3: ok = any_is_str(val); break;
+		case 4: ok = any_is_sub(val) || any_is_mem(val); break;
+		case 5: ok = any_is_fun(val); break;
+		case 6: ok = any_is_fun(val) || any_is_sub(val); break;
+	}
+	if (!ok) ally_throw(mkcstr("type error"));
+}
+
 static i64 con_print (i64 arc, p64 arv, p64 art) {
 	for (i64 i = 0; i < arc; i++) {
 		if (i) putchar(' ');
