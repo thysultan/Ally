@@ -787,10 +787,21 @@ i64 any_to_gen (i64 a, i64 b) {
 	return mem_to_any(obj);
 }
 
-// not implemented yet: spread, destructuring accumulators, yield and await
-i64 any_to_mat (i64 rax, i64 rbx, p64 pax, p64 pbx, i64 rsi, i64 rdi) {
-	ally_fail("array spread is not supported yet");
-	return 0;
+// array spread: splice elements of src into arr_obj at pos, growing its backing store
+i64 any_to_mat (i64 src, i64 unused, p64 arr_obj, p64 old_mem, i64 pos, i64 old_len) {
+	p64 s = any_to_obj(src, 0);
+	i64 m = len_to_get(s, i64);
+	p64 smem = mem_to_get(s, p64);
+	i64 new_len = old_len + m - 1;
+	if (new_len < 0) new_len = 0;
+	p64 new_mem = new_len ? new_to_get(new_len, sizeof(i64)) : 0;
+	for (i64 i = 0; i < pos && i < new_len; i++) new_mem[i] = old_mem[i];
+	for (i64 i = 0; i < m; i++) new_mem[pos + i] = smem[i];
+	if (arr_obj) {
+		mem_to_set(arr_obj, new_mem);
+		len_to_set(arr_obj, new_len);
+	}
+	return m;
 }
 
 i64 any_to_sat (i64 rax, i64 rbx, p64 pax, p64 pbx, i64 rsi, i64 rdi) {

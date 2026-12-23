@@ -133,7 +133,7 @@ export class Parser extends Lexer {
 							switch (child.token) {
 								case this.token_expression: child = this.parse_dispatch(props, this.parse_next(), child, this.token_properties)
 									break
-								case this.token_subroutine: child = this.parse_identifier(props, this.parse_expression(this.token_expression, props, []), this.parse_next(), props)
+								case this.token_subroutine: child = this.parse_identifier(props, this.parse_expression(this.token_expression, props, []), child, props)
 									break
 								// parameters without parentheses, i.e fun name var a, var b { ... }
 								case this.token_typings:
@@ -148,6 +148,16 @@ export class Parser extends Lexer {
 							}
 						}
 				}
+				break
+			case this.token_operator:
+				if (right.props == this.token_iterable) {
+					var id = this.parse_next()
+					if (id?.token == this.token_identifier) {
+						id.types = value
+						return this.parse_operation(value, this.token_iterable, [right, id])
+					}
+				}
+				this.parse_report('invalid variable')
 				break
 			case this.token_membership:
 			case this.token_subroutine: this.parse_identifiee(value, right, right, props)
@@ -672,16 +682,19 @@ export class Parser extends Lexer {
 
 					// not a global variable or stack variable i.e is closure/object variable
 					if (state = entry.state) {
-						// not within the same scope i.e reference is higher up the scope chain
-						if (state < scope.state) {
-							// traverse up the scope chain, upgrading the scopes to heap allocated scopes as needed
-							while (scope = scope.frame, state < scope.state) {
-								scope.types ||= this.token_enviroment
+						// if entry is in an outer scope, upgrade its defining frame (and any intermediate frames) to heap-allocated
+						if (entry.frame !== frame) {
+							var s = frame
+							while (s && s !== entry.frame) {
+								s = s.frame
+								if (s) s.types ||= this.token_enviroment
 							}
 						}
+						child.target = entry.frame
 					} else {
 						// offset by the current modules offset
 						child.value = value + entry.index
+						child.global = true
 					}
 
 					return entry

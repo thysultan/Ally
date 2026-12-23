@@ -76,18 +76,24 @@ export class Compiler extends Parser {
 		return this.compile_identifier_prologue(value, child, frame, stack, index) + this.compile_identifier_epilogue(value, child, frame, stack, index)
 	}
 	compile_identifier_prologue (value, child, frame, stack, index) {
-		// closure/object scope
-		if (frame.types) {
+		// global variable reference from any scope
+		if (child.global) {
+			return 'pax=&ars[' + child.value + '];'
+		}
+		var scope = child.frame || frame
+		// closure/object scope: either the defining frame (target) is heap-allocated, or the current scope is
+		var target = child.target || scope
+		if (target?.types) {
 			if (child.types) {
-				if (frame.types == this.token_subroutine) {
-					if (frame.props == this.token_iterable) {
-						return this.compile_identifier_iterator(value, child, frame, stack, index) + this.compile_identifier_iterable(value, child, frame, stack, index)
+				if (scope?.types == this.token_subroutine) {
+					if (scope.props == this.token_iterable) {
+						return this.compile_identifier_iterator(value, child, scope, stack, index) + this.compile_identifier_iterable(value, child, scope, stack, index)
 					}
 				}
 			}
 
-			return this.compile_identifier_iterator(value, child, frame, stack, index) + 'pax=&mem_to_get(pax,p64)[' + index + '];'
-		} else if (child.state) {
+			return this.compile_identifier_iterator(value, child, scope, stack, index) + 'pax=&mem_to_get(pax,p64)[' + index + '];'
+		} else if (scope?.state || child.state) {
 			// non closure function scope
 			return 'pax=&arv[' + index + '];'
 		} else {
@@ -111,7 +117,16 @@ export class Compiler extends Parser {
 		}
 	}
 	compile_identifier_iterator (value, child, frame, stack, index) {
-		return 'pax=art;eax=' + child.state + ';while(eax--)pax=env_to_get(pax,p64);'
+		// count heap-allocated frames between child.frame and child.target (0 for declarations or same frame)
+		var hops = 0
+		if (!child.types && child.target) {
+			var s = child.frame
+			while (s && s !== child.target) {
+				if (s.types) hops++
+				s = s.frame
+			}
+		}
+		return 'pax=art;eax=' + hops + ';while(eax--)pax=env_to_get(pax,p64);'
 	}
 	compile_identifier_iterable (value, child, frame, stack, index) {
 		return 'any_to_key(rax,IS_SUB,&pax,pax,&nop,0,rdi-rsi-' + index + ');' + this.compile_identifier_property(value, child, frame, stack, index)
@@ -177,19 +192,18 @@ export class Compiler extends Parser {
 		return '{' + this.compile_function_prologue(value, child, frame, stack, index) + this.compile_function_epilogue(value, child, frame, stack, index) + '}'
 	}
 	compile_function_prologue (value, child, frame, stack, index) {
-		return child.types ? 'p64 rbp=new_to_get(0,8);' : 'static i64 rbp[4];'
+		// heap-allocate the function object when it may capture a dynamic environment
+		return (child.types || child.state) ? 'p64 rbp=new_to_get(0,8);' : 'static i64 rbp[4];'
 	}
 	compile_function_epilogue (value, child, frame, stack, index) {
 		return 'fun_to_set(rbp,&fun' + index + ');len_to_set(rbp,0);env_to_set(rbp,art);rax=fun_to_any(rbp);'
 	}
 	compile_function_iterator (value, child, frame, stack, index, name) {
-		// the prototype lets functions refer to ones defined later in the file
-		var prototype = 'static i64 fun' + name + '(i64,p64,p64);'
 		switch (value) {
 			case this.token_subroutine:
-				return prototype + 'static i64 fun' + name + '(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);do{' + this.compile_children(value, child, frame, stack, index) + 'fun_to_set(rbp,&fun' + name + ');}while(0);return rax;}'
+				return 'static i64 fun' + name + '(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);do{' + this.compile_children(value, child, frame, stack, child.count) + 'fun_to_set(rbp,&fun' + name + ');}while(0);return rax;}'
 			default:
-				return prototype + 'static i64 fun' + name + '(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);do{' + this.compile_children(value, child, frame, stack, index) + '}while(0);return rax;}'
+				return 'static i64 fun' + name + '(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);do{' + this.compile_children(value, child, frame, stack, child.count) + '}while(0);return rax;}'
 		}
 	}
 	/*
@@ -356,7 +370,7 @@ export class Compiler extends Parser {
 			case this.token_generate:
 				return this.compile_operator_generate(value, child, frame, stack, index)
 			case this.token_iterable:
-				return this.compile_operator_iterable(frame.types, child, frame.props = value, stack, index)
+				return this.compile_operator_iterable(frame.props == this.token_parameters ? this.token_parameters : frame.types, child, frame.props == this.token_parameters ? frame.props : (frame.props = value), stack, index)
 			// :
 			case this.token_initialize:
 			// =
@@ -502,9 +516,9 @@ export class Compiler extends Parser {
 			case this.token_parameters:
 				return 'rbx=any_to_pat(' + index + ',arc,arv);rax=*pax=rbx;'
 			case this.token_subroutine:
-				return 'rbx=any_to_sat(rax,rax,rbp,rsp,rsi+' + index + ',rdi);if(rbx){rsi+=rbx;rdi+=rbx-1;if(rbp)rsp=mem_to_get(rbp,p64);}'
+				return 'rbx=any_to_sat(rax,rax,rbp,rsp,rsi+' + index + ',rdi);if(rbx){rsi+=rbx-1;rdi+=rbx-1;if(rbp)rsp=mem_to_get(rbp,p64);}'
 			case this.token_membership:
-				return 'rbx=any_to_mat(rax,rax,rbp,rsp,rsi+' + index + ',rdi);if(rbx){rsi+=rbx;rdi+=rbx-1;if(rbp)rsp=mem_to_get(rbp,p64);}'
+				return 'rbx=any_to_mat(rax,rax,rbp,rsp,rsi+' + index + ',rdi);if(rbx){rsi+=rbx-1;rdi+=rbx-1;if(rbp)rsp=mem_to_get(rbp,p64);}'
 			default:
 				return ''
 		}
@@ -670,7 +684,8 @@ export class Compiler extends Parser {
 		return this.compile_assemble_prologue(value, child, frame, stack, index) + this.compile_assemble_epilogue(value, child, frame, stack, index)
 	}
 	compile_assemble_prologue (value, child, frame, stack, index) {
-		return '#include "lib.c"\nstatic i64 _re[' + this.state_files.length +'];\nstatic i64 _rs[8388608];\n' + this.state_stack.join('')
+		var protos = this.state_stack.map((_, i) => 'static i64 fun' + i + '(i64,p64,p64);').join('')
+		return '#include "lib.c"\nstatic i64 _re[' + (this.state_files.length || 1) + '];\nstatic i64 _rs[8388608];\n' + protos + this.state_stack.join('')
 	}
 	compile_assemble_epilogue (value, child, frame, stack, index) {
 		return 'int main(int argc, char** argv){art=(p64)_re;ars=(p64)_rs;are=(p64)_re;arv=ars+' + this.state_count + ';do{' + child + '}while(0);return 0;}'
