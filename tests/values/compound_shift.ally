@@ -1,0 +1,6 @@
+import sys as {console}
+var x = 1
+x <<<= 3
+console.print(x)
+x >>>= 1
+console.print(x)

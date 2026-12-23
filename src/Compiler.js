@@ -13,8 +13,10 @@ export class Compiler extends Parser {
 	compile_dispatch (value, child, frame, stack, index) {
 		switch (child?.token) {
 			case this.token_literal:
-			case this.token_operator:
 				return this.compile_literal(child.value, child, frame, stack, index)
+			// an operator node keeps its operator in props, i.e a unary - is compiled as a literal placeholder
+			case this.token_operator:
+				return this.compile_literal(child.props, child, frame, stack, index)
 			case this.token_statement:
 				return this.compile_statement(child.value, child.child, child, stack, index)
 			case this.token_subroutine:
@@ -121,6 +123,10 @@ export class Compiler extends Parser {
 	 * Literal
 	 */
 	compile_literal (value, child, frame, stack, index) {
+		// true, false and null are identifiers the parser marks as literals, the keyword is in props
+		if (value == this.token_identifier) {
+			value = child.props
+		}
 		switch (value) {
 			case this.token_number:
 				return this.compile_literal_number(child.props, child.child, frame, stack, index)
@@ -136,8 +142,11 @@ export class Compiler extends Parser {
 						return 'rax=true;'
 					case this.token_false:
 						return 'rax=false;'
+					// unary operators take a placeholder for the left operand, the operand is the right child
 					case this.token_subtract:
 					case this.token_addition:
+					case this.token_bitwise_not:
+					case this.token_logical_not:
 						return 'rax=0;'
 					default:
 						return ''
@@ -376,10 +385,10 @@ export class Compiler extends Parser {
 				return this.compile_operator_dispatch(this.token_shift_arithmetic_left, child, frame, stack, index) + this.compile_operator_dispatch(this.token_assignment, child, frame, stack, index)
 			case this.token_assignment_shift_arithmetic_right:
 				return this.compile_operator_dispatch(this.token_shift_arithmetic_right, child, frame, stack, index) + this.compile_operator_dispatch(this.token_assignment, child, frame, stack, index)
-			case this.token_assignment_shift_logical_left_unsigned:
-				return this.compile_operator_dispatch(this.token_shift_logical_left_unsigned, child, frame, stack, index) + this.compile_operator_dispatch(this.token_assignment, child, frame, stack, index)
-			case this.token_assignment_shift_logical_right_unsigned:
-				return this.compile_operator_dispatch(this.token_shift_logical_right_unsigned, child, frame, stack, index) + this.compile_operator_dispatch(this.token_assignment, child, frame, stack, index)
+			case this.token_assignment_shift_logical_left:
+				return this.compile_operator_dispatch(this.token_shift_logical_left, child, frame, stack, index) + this.compile_operator_dispatch(this.token_assignment, child, frame, stack, index)
+			case this.token_assignment_shift_logical_right:
+				return this.compile_operator_dispatch(this.token_shift_logical_right, child, frame, stack, index) + this.compile_operator_dispatch(this.token_assignment, child, frame, stack, index)
 			// ||
 			case this.token_logical_or:
 				return 'if(!any_to_bit(rax,i64))'
@@ -388,7 +397,7 @@ export class Compiler extends Parser {
 				return 'if(any_to_bit(rax,i64))'
 			// ??
 			case this.token_logical_null:
-				return 'if(rax!=null)'
+				return 'if(rax==null)'
 			// == != === !==
 			case this.token_compare:
 				return 'rax=any_to_cmp(rbx,rax);'
@@ -462,7 +471,7 @@ export class Compiler extends Parser {
 				return 'rax=any_to_len(rbx,rax);'
 			// ! ~ ++ --
 			case this.token_logical_not:
-				return 'rax=var_to_any(any_to_bit(rax,i64));'
+				return 'rax=var_to_any(!any_to_bit(rax,i64));'
 			case this.token_bitwise_not:
 				return 'rax=any_to_not(rbx,rax);'
 			case this.token_increment:

@@ -27,7 +27,15 @@ export function build (file, name = basename(file, extname(file))) {
 	const source = join(output, stem + '.c')
 	const executable = join(output, stem)
 	mkdirSync(output, {recursive: true})
-	writeFileSync(source, compile(readFileSync(path, 'utf8')))
+	let code
+	try {
+		code = compile(readFileSync(path, 'utf8'))
+	} catch (error) {
+		// the parser reports most errors as SyntaxError with a message; anything else means it could not read the program
+		if (error instanceof SyntaxError) throw error
+		throw new SyntaxError(`ally: syntax error in ${file}`)
+	}
+	writeFileSync(source, code)
 	const cc = spawnSync('cc', ['-I' + runtime, '-O2', source, '-lm', '-o', executable], {stdio: ['ignore', 'inherit', 'inherit']})
 	if (cc.status !== 0) throw new Error(`ally: C compilation failed for ${file}`)
 	return executable

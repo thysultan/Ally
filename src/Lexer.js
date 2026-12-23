@@ -228,6 +228,9 @@ export class Lexer {
 	lexer_number (value) {
 		if (this.lexer_scan() > 48) {
 			return this.lexer_decimal(0, 0)
+		} else if (this.lexer_scan() == 48 && this.state_value.charCodeAt(this.state_index + 1) == 46) {
+			// 0.4 is a decimal, not an octal prefix
+			return this.lexer_decimal(0, 0)
 		} else if (this.lexer_scan() == 35) {
 			return this.lexer_hexadecimal(this.lexer_move(0))
 		} else if (this.lexer_char(1) == 120) {
