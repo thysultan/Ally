@@ -277,11 +277,14 @@ export class Lexer {
 				value = this.lexer_move(value * 10 + this.lexer_scan() - 48)
 			} else if (this.lexer_scan() == 46 && this.lexer_numb(this.lexer_look(1))) {
 				index = this.lexer_move(this.state_index + 1)
+			} else if (this.lexer_scan() == 95) {
+				this.lexer_move(0)
+				if (index) index++
 			} else if (this.lexer_word(this.lexer_scan())) {
 				if (this.lexer_move(this.lexer_scan()) == 101) {
 					if (this.lexer_numb(this.lexer_char(0)) || this.lexer_scan() == 45) {
 						try {
-							this.state_caret += index - this.state_index + 1 + this.lexer_number(0)
+							this.state_caret += (index ? index - this.state_index + 1 : 0) + this.lexer_number(0)
 						} finally {
 							return value
 						}
@@ -300,7 +303,9 @@ export class Lexer {
 	}
 	lexer_hexadecimal (value) {
 		while (this.lexer_char(0)) {
-			if (this.lexer_numb(this.lexer_scan()) || this.lexer_word(this.lexer_scan())) {
+			if (this.lexer_scan() == 95) {
+				this.lexer_move(0)
+			} else if (this.lexer_numb(this.lexer_scan()) || this.lexer_word(this.lexer_scan())) {
 				value = this.lexer_move(value * 16 + (this.lexer_scan() & 15) + (this.lexer_scan() > 65 ? 9 : 0))
 			} else {
 				break

@@ -103,7 +103,7 @@ export class Compiler extends Parser {
 	}
 	compile_identifier_epilogue (value, child, frame, stack, index) {
 		if (child.types) {
-			if (frame.types == this.token_subroutine) {
+			if (frame.types == this.token_subroutine || (value == this.token_parameters && child.frame?.types == this.token_subroutine)) {
 				if (frame.props == this.token_iterable) {
 					return this.compile_identifier_iterable(value, child, frame, stack, index)
 				} else {
@@ -151,7 +151,7 @@ export class Compiler extends Parser {
 				// reserve the function's name before compiling its body, so nested functions get their own names
 				var name = this.state_stack.length
 				this.state_stack.push('')
-				this.state_stack[name] = this.compile_function_iterator(child.types, child, frame, stack, index, name)
+				this.state_stack[name] = this.compile_function_iterator(child.types, child, frame, 0, index, name)
 				return this.compile_function(child.props, child, frame, stack, name)
 			default:
 				switch (value) {
@@ -173,7 +173,7 @@ export class Compiler extends Parser {
 		}
 	}
 	compile_literal_number (value, child, frame, stack, index) {
-		return value > 0 ? 'rax=any_to_nod(' + child + ',' + value + ');' : 'rax=any_to_dec(' + child + ',' + value + ');'
+		return 'rax=any_to_dec(' + child + ',' + value + ');'
 	}
 	// a property name as a string value, so that keys compare by content
 	compile_key (name) {
@@ -213,7 +213,8 @@ export class Compiler extends Parser {
 	 * Children
 	 */
 	compile_children (value, child, frame, stack, index) {
-		return this.compile_children_prologue(value, child, frame, stack, index) + '{' + this.compile_children_iterator(value, child, frame, stack, index) + this.compile_children_epilogue(value, child, frame, stack, index) + '}'
+		var next = value == this.token_membership && !child.types ? Math.max(child.index, stack || 0) + index : stack
+		return this.compile_children_prologue(value, child, frame, stack, index) + '{' + this.compile_children_iterator(value, child, frame, next, index) + this.compile_children_epilogue(value, child, frame, stack, index) + '}'
 	}
 	compile_children_prologue (value, child, frame, stack, index) {
 		switch (value) {
@@ -222,7 +223,7 @@ export class Compiler extends Parser {
 			case this.token_subroutine:
 				return child.types ? this.compile_children_allocate(value, child, frame, stack, index) : this.compile_children_relocate(value, child, frame, child.index, index)
 			case this.token_membership:
-				return child.types ? this.compile_children_allocate(value, child, frame, stack, index) : this.compile_children_relocate(value, child, frame, child.index, index)
+				return child.types ? this.compile_children_allocate(value, child, frame, stack, index) : this.compile_children_relocate(value, child, frame, Math.max(child.index, stack || 0), index)
 			default:
 				return ''
 		}
@@ -245,7 +246,7 @@ export class Compiler extends Parser {
 			case this.token_parameters:
 				return 'rax=' + index + '<arc?arv[' + index + ']:null;' + this.compile_dispatch(value, child, frame, stack, index)
 			case this.token_membership:
-				return this.compile_dispatch(value, child, frame, stack, index) + (child.props == this.token_iterable ? '' : 'rsp[' + index + (frame.props == this.token_iterable ? '+rsi' : '') + ']=rax;')
+				return '{' + this.compile_dispatch(value, child, frame, stack, index) + '}' + (child.props == this.token_iterable ? '' : 'rsp[' + index + (frame.props == this.token_iterable ? '+rsi' : '') + ']=rax;')
 			default:
 				return this.compile_dispatch(value, child, frame, stack, index)
 		}
@@ -279,7 +280,7 @@ export class Compiler extends Parser {
 			case this.token_for_of:
 			case this.token_initialize:
 			case this.token_assignment:
-				return this.compile_operator(value, child.child.reverse(), frame, stack, index)
+				return '{' + this.compile_dispatch(value, child.child[1], frame, stack, index) + this.compile_dispatch(value, child.child[0], frame, stack, index) + '}'
 			case this.token_assignment_optional:
 				return 'if(rax==null)' + this.compile_destruct_prologue(this.token_assignment, child, frame, stack, index) + ';'
 			case this.token_subroutine:
@@ -290,10 +291,10 @@ export class Compiler extends Parser {
 		}
 	}
 	compile_destruct_iterator (value, child, frame, stack, index) {
-		return child.child.reduce((state, entry, index) => state + '{' + this.compile_destruct_dispatch(value, entry, child, stack, index) + '}', '{i64 arv=any_to_obj(rax);i64 arc=len_to_get(arv,i64);i64 rbx=rax;') + '}'
+		return child.child.reduce((state, entry, index) => state + '{' + this.compile_destruct_dispatch(value, entry, child, stack, index) + '}', '{p64 arv=any_to_obj(rax,1);i64 arc=len_to_get(arv,i64);i64 rbx=rax;p64 pbx=arv;') + '}'
 	}
 	compile_destruct_dispatch (value, child, frame, stack, index) {
-		switch (child.value) {
+		switch (child.token) {
 			case this.token_identifier:
 				switch (value) {
 					case this.token_subroutine:
@@ -314,7 +315,7 @@ export class Compiler extends Parser {
 						break
 					default:
 						for (var entry of child.child) {
-							switch (entry.value) {
+							switch (entry.token) {
 								case this.token_identifier:
 									return this.compile_destruct_dispatch(value, entry, frame, stack, index) + this.compile_dispatch(value, child, frame, stack, index)
 							}
