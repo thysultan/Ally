@@ -769,13 +769,42 @@ static i64 class_of (i64 v) {
 	return fun_to_get(any_to_obj(v, 0), i64);
 }
 
-// exact class match only, not the inheritance chain
+// parent-class table for instanceof inheritance checks (one entry per subclass)
+typedef struct { i64 sub, sup; } class_edge;
+static class_edge *class_edges = 0;
+static i64 class_edges_len = 0, class_edges_cap = 0;
+
+static void class_link (i64 sub, i64 sup) {
+	if (!sub || !sup || sub == sup) return;
+	for (i64 i = 0; i < class_edges_len; i++) {
+		if (class_edges[i].sub == sub) { class_edges[i].sup = sup; return; }
+	}
+	if (class_edges_len == class_edges_cap) {
+		class_edges_cap = class_edges_cap ? class_edges_cap * 2 : 16;
+		class_edges = realloc(class_edges, (size_t)class_edges_cap * sizeof(class_edge));
+	}
+	class_edges[class_edges_len++] = (class_edge){sub, sup};
+}
+
+static i64 class_parent (i64 cls) {
+	for (i64 i = 0; i < class_edges_len; i++) {
+		if (class_edges[i].sub == cls) return class_edges[i].sup;
+	}
+	return 0;
+}
+
+// walk the inheritance chain so subclass instances match their parent classes
 i64 any_to_iof (i64 a, i64 b) {
-	return var_to_any(class_of(a) == class_of(b));
+	i64 target = class_of(b);
+	for (i64 c = class_of(a); c; c = class_parent(c)) {
+		if (c == target) return var_to_any(1);
+	}
+	return var_to_any(0);
 }
 
 // copy inherited properties from sup_val into sub that sub does not already define
 void any_to_ext (p64 sub, i64 sup_val) {
+	class_link(fun_to_get(sub, i64), class_of(sup_val));
 	p64 sup = any_to_obj(sup_val, 0);
 	i64 n = len_to_get(sub, i64);
 	i64 m = len_to_get(sup, i64);

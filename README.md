@@ -463,7 +463,7 @@ var student = Student()
 
 persons instanceof Person == true
 student instanceof Student === true
-student instanceof Person !== true
+student instanceof Person === true
 ```
 
 ## Keyof

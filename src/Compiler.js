@@ -206,7 +206,7 @@ export class Compiler extends Parser {
 		switch (value) {
 			case this.token_subroutine:
 				if (child.superclass) {
-					return 'static i64 fun' + name + '(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);do{{' + this.compile_dispatch(value, child.superclass, frame, stack, index) + 'p64 _sp=any_to_obj(rax,1);i64 _sup=fun_to_get(_sp,x64)(arc,arv,_sp);' + this.compile_children_prologue(value, child, frame, stack, child.count) + '{rax=_sup;' + this.compile_children_iterator(value, child, frame, stack, child.count) + 'any_to_ext(rbp,_sup);fun_to_set(rbp,&fun' + name + ');rax=sub_to_any(rbp);}}}while(0);return rax;}'
+					return 'static i64 fun' + name + '(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);do{{' + this.compile_dispatch(value, child.superclass, frame, stack, index) + 'p64 _sp=any_to_obj(rax,1);i64 _sup=fun_to_get(_sp,x64)(arc,arv,_sp);' + this.compile_children_prologue(value, child, frame, stack, child.count) + '{rax=_sup;' + this.compile_children_iterator(value, child, frame, stack, child.count) + 'fun_to_set(rbp,&fun' + name + ');any_to_ext(rbp,_sup);rax=sub_to_any(rbp);}}}while(0);return rax;}'
 				}
 				return 'static i64 fun' + name + '(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);do{' + this.compile_children(value, child, frame, stack, child.count) + 'fun_to_set(rbp,&fun' + name + ');}while(0);return rax;}'
 			default:
