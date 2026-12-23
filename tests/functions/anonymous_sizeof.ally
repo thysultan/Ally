@@ -1,0 +1,9 @@
+import sys as {console}
+fun f var a, var b {}
+var g = (var a) => a
+var h = fun (var a, var b) { return a + b }
+var k = fun var x => x * 2
+console.print(sizeof f, sizeof g, sizeof fun var a, var b {}, sizeof fun {}, h(1, 2), k(4))
+switch 2 {
+	case 2 => console.print('two')
+}

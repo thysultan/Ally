@@ -199,7 +199,8 @@ export class Compiler extends Parser {
 		return (child.types || child.state) ? 'p64 rbp=new_to_get(0,8);' : 'static i64 rbp[4];'
 	}
 	compile_function_epilogue (value, child, frame, stack, index) {
-		return 'fun_to_set(rbp,&fun' + index + ');len_to_set(rbp,0);env_to_set(rbp,art);rax=fun_to_any(rbp);'
+		// the length of a function is its parameter count i.e sizeof fun var a, var b {} is 2
+		return 'fun_to_set(rbp,&fun' + index + ');len_to_set(rbp,' + (child.child[0]?.child?.length || 0) + ');env_to_set(rbp,art);rax=fun_to_any(rbp);'
 	}
 	compile_function_iterator (value, child, frame, stack, index, name) {
 		switch (value) {
@@ -228,6 +229,8 @@ export class Compiler extends Parser {
 				return child.types ? this.compile_children_allocate(child.types == this.token_enviroment ? child.types : value, child, frame, stack, index) : this.compile_children_relocate(value, child, frame, child.index, index)
 			case this.token_membership:
 				return child.types ? this.compile_children_allocate(value, child, frame, stack, index) : this.compile_children_relocate(value, child, frame, Math.max(child.index, stack || 0), index)
+			case this.token_parameters:
+				return 'i64 agn=arc>' + child.child.length + '?arc:' + child.child.length + ';i64 ags[agn+1];for(i64 i=0;i<agn;i++)ags[i]=i<arc?arv[i]:null;'
 			default:
 				return ''
 		}
@@ -247,10 +250,18 @@ export class Compiler extends Parser {
 	}
 	compile_children_dispatch (value, child, frame, stack, index) {
 		switch (value) {
+			// arguments are read from a copy, a pattern binds locals that overlap the argument slots
+			// parameters after a rest parameter take the last arguments i.e (var ...args, var a)
 			case this.token_parameters:
-				return 'rax=' + index + '<arc?arv[' + index + ']:null;' + this.compile_dispatch(value, child, frame, stack, index)
+				var rest = frame.child.findIndex(entry => entry.props == this.token_iterable)
+				var after = frame.child.length - index
+				this.state_after = after - 1
+				if (rest > -1 && index > rest) {
+					return 'rax=arc-' + after + '>=' + rest + '?ags[arc-' + after + ']:null;' + this.compile_dispatch(value, child, frame, stack, index)
+				}
+				return 'rax=ags[' + index + '];' + this.compile_dispatch(value, child, frame, stack, index)
 			case this.token_membership:
-				return '{' + this.compile_dispatch(value, child, frame, stack, index) + '}' + (child.props == this.token_iterable ? '' : 'rsp[' + index + (frame.props == this.token_iterable ? '+rsi' : '') + ']=rax;')
+				return '{' + this.compile_dispatch(value, child, frame, stack, index) + '}' + (child.value == this.token_operator && child.props == this.token_iterable ? '' : 'rsp[' + index + (frame.props == this.token_iterable ? '+rsi' : '') + ']=rax;')
 			// dictionary entry i.e {[key, value]}
 			case this.token_subroutine:
 				if (frame.types == this.token_subroutine && child.token == this.token_membership) {
@@ -302,10 +313,10 @@ export class Compiler extends Parser {
 		}
 	}
 	compile_destruct_iterator (value, child, frame, stack, index) {
-		return child.child.reduce((state, entry, index) => state + '{' + this.compile_destruct_dispatch(value, entry, child, stack, index) + '}', '{p64 arv=any_to_obj(rax,1);i64 arc=len_to_get(arv,i64);i64 rbx=rax;p64 pbx=arv;') + '}'
+		return child.child.reduce((state, entry, index) => state + '{' + this.compile_destruct_dispatch(value, entry, child, stack, index) + '}', '{p64 dsv=any_to_obj(rax,1);i64 dsc=len_to_get(dsv,i64);i64 rbx=rax;p64 pbx=dsv;') + '}'
 	}
 	compile_destruct_dispatch (value, child, frame, stack, index) {
-		switch (child.token) {
+		switch (child.token == this.token_expression && child.value == this.token_operator ? child.value : child.token) {
 			case this.token_identifier:
 				switch (value) {
 					case this.token_subroutine:
@@ -321,7 +332,7 @@ export class Compiler extends Parser {
 							case this.token_subroutine:
 								return this.compile_dispatch(value, child, frame, stack, index) + 'rax=*pax=rbx;'
 							case this.token_membership:
-								return this.compile_dispatch(value, child, frame, stack, index) + this.compile_operator_iterable(this.token_parameters, child, frame, stack, index)
+								return this.compile_dispatch(value, child, frame, stack, index) + 'rbx=any_to_pat(' + index + ',dsc,dsv);rax=*pax=rbx;'
 						}
 						break
 					default:
@@ -392,8 +403,9 @@ export class Compiler extends Parser {
 			// .. ...
 			case this.token_generate:
 				return this.compile_operator_generate(value, child, frame, stack, index)
+			// call arguments are not heap allocated, they spread like an array i.e f(...a)
 			case this.token_iterable:
-				return this.compile_operator_iterable(frame.props == this.token_parameters ? this.token_parameters : frame.types, child, frame.props == this.token_parameters ? frame.props : (frame.props = value), stack, index)
+				return this.compile_operator_iterable(frame.props == this.token_parameters ? this.token_parameters : frame.types || (frame.props == this.token_membership || frame.props == this.token_iterable ? this.token_membership : 0), child, frame.props == this.token_parameters ? frame.props : (frame.props = value), stack, index)
 			// :
 			case this.token_initialize:
 			// =
@@ -537,7 +549,7 @@ export class Compiler extends Parser {
 	compile_operator_iterable (value, child, frame, stack, index) {
 		switch (value) {
 			case this.token_parameters:
-				return 'rbx=any_to_pat(' + index + ',arc,arv);rax=*pax=rbx;'
+				return 'rbx=any_to_pat(' + index + ',arc-' + this.state_after + ',ags);rax=*pax=rbx;'
 			case this.token_subroutine:
 				return 'rbx=any_to_sat(rax,rax,rbp,rsp,rsi+' + index + ',rdi);if(rbx){rsi+=rbx-1;rdi+=rbx-1;if(rbp)rsp=mem_to_get(rbp,p64);}'
 			case this.token_membership:

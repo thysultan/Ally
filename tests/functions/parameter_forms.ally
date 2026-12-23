@@ -1,0 +1,12 @@
+import sys as {console}
+fun rest var ...args, var a => [args, a]
+fun lead var a, ...args => [a, args]
+fun pattern var {ref, age = 1}, var b => [ref, age, b]
+var arrow = ({ref, age = 1}, int b) => [ref, age, b]
+var typed = (var {ref, age}) => [ref, age]
+var shorthand = a = 1 => a
+var g = b = 2 => b * 10
+console.print(rest(1, 2, 3), lead(1, 2, 3), rest(), lead(1))
+console.print(pattern({ref: 'r'}, 3), pattern({ref: 'r', age: 9}, 3))
+console.print(arrow({ref: 1}, 3), typed({ref: 1, age: 2}))
+console.print(shorthand(), shorthand(7), g(), g(3))

@@ -926,6 +926,11 @@ i64 any_to_mat (i64 src, i64 unused, p64 arr_obj, p64 old_mem, i64 pos, i64 old_
 	p64 s = any_to_obj(src, 0);
 	i64 m = len_to_get(s, i64);
 	p64 smem = mem_to_get(s, p64);
+	// call arguments live on the stack and the elements after pos are not written yet
+	if (!arr_obj) {
+		for (i64 i = 0; i < m; i++) old_mem[pos + i] = smem[i];
+		return m;
+	}
 	i64 new_len = old_len + m - 1;
 	if (new_len < 0) new_len = 0;
 	p64 new_mem = new_len ? new_to_get(new_len, sizeof(i64)) : 0;
