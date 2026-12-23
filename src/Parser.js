@@ -627,16 +627,10 @@ export class Parser extends Lexer {
 								case this.token_initialize:
 								case this.token_assignment:
 									if (!index) {
+										entry.value = value + entry.index
 										break
 									}
-								// read of an undeclared variable i.e a > 1 is implicitly declared as var a = null at the start of the current scope
-								default:
-									var implicit = {...entry, types: this.token_variable, declared: this.token_variable, value: value + entry.index}
-									stack[count++] = implicit
-									;(frame.implicit ||= []).push(implicit)
-									this.parse_lookup(value, entry, frame, stack, 0, count, state, scope)
-									index++
-									continue
+								default: this.parse_report('undefined variable', entry, child)
 							}
 						}
 					} else if (this.parse_lookup(value, entry, frame, stack, child.types == this.token_subroutine ? frame.stack : count, count, state, scope)) {

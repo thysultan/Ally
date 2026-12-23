@@ -1,30 +1,13 @@
 import sys as {print}
 
-print(a)
-a = 4
-print(a)
+for i = 0, i < 3, i++ {
+	print(i)
+}
 
-var r = switch {
-	case b > 1 => 1
-	else 2
+var r = switch a = 1 {
+	case 1 => 10
+	else 20
 }
 print(r)
 
-if true {
-	print(z)
-	z = 5
-	print(z)
-}
-print(z)
-
-fun f () {
-	print(q)
-	q = 1
-	return q
-}
-print(f())
-
-var v = while n < 3 {
-	n = (n ?? 0) + 1
-}
-print(v, n)
+print(b = 42, b)
