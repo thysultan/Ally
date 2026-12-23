@@ -367,11 +367,13 @@ export class Lexer {
 	 */
 	token_priority (value) {
 		switch (value) {
-			// () [] {} {}
+			// () [] {} {} , ;
 			case this.token_expression:
 			case this.token_membership:
 			case this.token_subroutine:
 			case this.token_enviroment:
+			case this.token_separator:
+			case this.token_terminate:
 				return 0
 			// =>
 			case this.token_direction:

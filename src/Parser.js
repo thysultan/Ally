@@ -230,7 +230,10 @@ export class Parser extends Lexer {
 										switch (value) {
 											case this.token_keyword: this.parse_separate(value, child = this.parse_expression(this.token_expression, props, [child]), right, props)
 												break
-											default: this.parse_next()
+											// only consume ,/; at collection level so operators inside a `for` header leave `,` for parse_separate
+											case this.token_expression:
+											case this.token_membership:
+											case this.token_subroutine: this.parse_next()
 										}
 									}
 								} else {

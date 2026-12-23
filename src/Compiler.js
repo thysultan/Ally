@@ -333,9 +333,9 @@ export class Compiler extends Parser {
 	compile_operator_epilogue (value, child, frame, stack, index) {
 		switch (value) {
 			case this.token_for_in:
-				return 'if(rbp==0){' + this.compile_dispatch(value, child, frame, stack, index) + 'rbp=any_to_obj(rax,1);}if(rdi<len_to_get(rbp,i64)){rax=*pbx=key_in_obj(rbp,rdi++);}else{break;}'
+				return 'if(rbp==0){{' + this.compile_dispatch(value, child, frame, stack, index) + '}rbp=any_to_obj(rax,1);}if(rdi<len_to_get(rbp,i64)){rax=*pbx=key_in_obj(rbp,rdi++);}else{break;}'
 			case this.token_for_of:
-				return 'if(rbp==0){' + this.compile_dispatch(value, child, frame, stack, index) + 'rbp=any_to_obj(rax,1);}if(rdi<len_to_get(rbp,i64)){rax=*pbx=key_of_obj(rbp,rdi++);}else{break;}'
+				return 'if(rbp==0){{' + this.compile_dispatch(value, child, frame, stack, index) + '}rbp=any_to_obj(rax,1);}if(rdi<len_to_get(rbp,i64)){rax=*pbx=key_of_obj(rbp,rdi++);}else{break;}'
 			case this.token_logical_if:
 				return this.compile_if(value, child.props == this.token_initialize ? [, ...child.child] : [, child], frame, stack, index)
 			case this.token_logical_or:
@@ -495,9 +495,9 @@ export class Compiler extends Parser {
 			case this.token_bitwise_not:
 				return 'rax=any_to_not(rbx,rax);'
 			case this.token_increment:
-				return child.token == this.token_operator ? 'rbx=*pax=any_to_add(rbx,1);' : 'rax=*pbx=any_to_add(rax,1);'
+				return child.token == this.token_operator ? 'rbx=*pax=any_to_add(rbx,any_to_dec(1,0));' : 'rax=*pbx=any_to_add(rax,any_to_dec(1,0));'
 			case this.token_decrement:
-				return child.token == this.token_operator ? 'rbx=*pax=any_to_sub(rbx,1);' : 'rax=*pbx=any_to_sub(rax,1);'
+				return child.token == this.token_operator ? 'rbx=*pax=any_to_sub(rbx,any_to_dec(1,0));' : 'rax=*pbx=any_to_sub(rax,any_to_dec(1,0));'
 			// . ?.
 			case this.token_properties:
 			case this.token_properties_optional:
@@ -603,9 +603,15 @@ export class Compiler extends Parser {
 		return '{' + this.compile_for_prologue(value, child[0], frame, stack, 0) + 'while(1){' + this.compile_for_epilogue(value, child, frame, stack, 0) + this.compile_dispatch(value, child[2], frame, stack, index) + '}' + '}'
 	}
 	compile_for_prologue (value, child, frame, stack, index) {
+		if (child.props == this.token_for_in || child.props == this.token_for_of) {
+			return 'i64 rsi=0;i64 rdi=0;p64 rbp=0;'
+		}
 		return child.child.reduce((state, entry, index, array) => index < array.length - 2 ? state + this.compile_dispatch(value, entry, frame, stack, index) : state, 'i64 rsi=0;i64 rdi=0;p64 rbp=0;')
 	}
 	compile_for_epilogue (value, child, frame, stack, index) {
+		if (child[0].props == this.token_for_in || child[0].props == this.token_for_of) {
+			return this.compile_dispatch(value, child[0], frame, stack, index) + this.compile_dispatch(value, child[1], frame, stack, index)
+		}
 		return this.compile_for_condition(value, child[0], frame, stack, index) + this.compile_dispatch(value, child[1], frame, stack, index) + this.compile_for_iteration(value, child[0], frame, stack, index)
 	}
 	compile_for_condition (value, child, frame, stack, index) {

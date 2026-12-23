@@ -1,0 +1,11 @@
+import sys as {console}
+fun find var n {
+  var i = 0
+  while i < 10 {
+    if i == n { return i }
+    i += 1
+  }
+  return -1
+}
+console.print(find(3))
+console.print(find(99))
