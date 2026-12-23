@@ -958,12 +958,12 @@ i64 any_to_sep (i64 a, i64 b) {
 	return a;
 }
 
-// for-in and for-of over an object
-i64 key_in_obj (p64 obj, i64 i) {
-	return any_to_dec(i, 0);
+// for-in yields the keys of an object or the indexes of an array, for-of yields the values
+i64 key_in_obj (p64 obj, i64 i, i64 v) {
+	return any_is_sub(v) ? mem_to_get(obj, p64)[len_to_get(obj, i64) + i] : any_to_dec(i, 0);
 }
 
-i64 key_of_obj (p64 obj, i64 i) {
+i64 key_of_obj (p64 obj, i64 i, i64 v) {
 	return mem_to_get(obj, p64)[i];
 }
 

@@ -715,6 +715,9 @@ export class Parser extends Lexer {
 						} else {
 							// only error if not implicit assignment, i.e a = 1 is valid if a is not in any scope a is created within scope i.e a = 1 converted to var a = 1
 							switch (child.props) {
+								// for step of children {} assigns step each iteration
+								case this.token_for_in:
+								case this.token_for_of:
 								case this.token_initialize:
 								case this.token_assignment:
 									if (!index) {

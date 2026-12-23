@@ -1,0 +1,40 @@
+import sys as {console}
+fun sw var x {
+	return switch x {
+		case 1, 2 {
+			'low'
+		}
+		case 3 => 'three'
+		case 4, 5 => 'mid'
+		else {
+			'other'
+		}
+	}
+}
+console.print(sw(1), sw(2), sw(3), sw(5), sw(9))
+
+var step = 1
+for step < 100 {
+	step *= 2
+}
+console.print(step)
+
+var s = 0
+for int i = 0, i < 5, i++ {
+	s += i
+}
+for item of [1, 2, 3] {
+	s += item
+}
+for n of 0..10 {
+	s += n
+}
+console.print(s)
+
+for k in {a: 1, b: 2} {
+	console.print(k)
+}
+
+switch 2 {
+	case 2 => console.print('two')
+}

@@ -359,9 +359,9 @@ export class Compiler extends Parser {
 	compile_operator_epilogue (value, child, frame, stack, index) {
 		switch (value) {
 			case this.token_for_in:
-				return 'if(rbp==0){{' + this.compile_dispatch(value, child, frame, stack, index) + '}rbp=any_to_obj(rax,1);}if(rdi<len_to_get(rbp,i64)){rax=*pbx=key_in_obj(rbp,rdi++);}else{break;}'
+				return 'if(rbp==0){{' + this.compile_dispatch(value, child, frame, stack, index) + '}rsi=rax;rbp=any_to_obj(rax,1);}if(rdi<len_to_get(rbp,i64)){rax=*pbx=key_in_obj(rbp,rdi++,rsi);}else{break;}'
 			case this.token_for_of:
-				return 'if(rbp==0){{' + this.compile_dispatch(value, child, frame, stack, index) + '}rbp=any_to_obj(rax,1);}if(rdi<len_to_get(rbp,i64)){rax=*pbx=key_of_obj(rbp,rdi++);}else{break;}'
+				return 'if(rbp==0){{' + this.compile_dispatch(value, child, frame, stack, index) + '}rsi=rax;rbp=any_to_obj(rax,1);}if(rdi<len_to_get(rbp,i64)){rax=*pbx=key_of_obj(rbp,rdi++,rsi);}else{break;}'
 			case this.token_logical_if:
 				return this.compile_if(value, child.props == this.token_initialize ? [, ...child.child] : [, child], frame, stack, index)
 			case this.token_logical_or:
@@ -604,8 +604,10 @@ export class Compiler extends Parser {
 	compile_case_prologue (value, child, frame, stack, index) {
 		return 'if(!cfg){' + this.compile_dispatch(value, child, frame, stack, index) + 'i64 rbx=sfg;' + this.compile_operator_dispatch(this.token_compare, child, frame, stack, index) + 'if(rax==true)zfg=cfg=1;' + '}'
 	}
+	// cases do not fall through, a block case leaves the switch with the value of its last statement
 	compile_case_epilogue (value, child, frame, stack, index) {
-		return 'if(cfg){' + this.compile_dispatch(value, child, frame, stack, index) + '}'
+		// each value of case a, b {} is a case without a body before the shared body
+		return child ? 'if(cfg){' + this.compile_dispatch(value, child, frame, stack, index) + 'break;}' : ''
 	}
 	compile_range (value, child, frame, stack, index) {
 		return 'if(!cfg){' + this.compile_range_prologue(value, child, frame, stack, index) + this.compile_range_epilogue(value, child, frame, stack, index) + '}'
@@ -641,6 +643,10 @@ export class Compiler extends Parser {
 		if (child.props == this.token_for_in || child.props == this.token_for_of) {
 			return 'i64 rsi=0;i64 rdi=0;p64 rbp=0;'
 		}
+		// a single condition i.e for step < 100 {} is a while loop
+		if (child.props != this.token_separator) {
+			return 'i64 rsi=0;i64 rdi=0;p64 rbp=0;'
+		}
 		return child.child.reduce((state, entry, index, array) => index < array.length - 2 ? state + this.compile_dispatch(value, entry, frame, stack, index) : state, 'i64 rsi=0;i64 rdi=0;p64 rbp=0;')
 	}
 	compile_for_epilogue (value, child, frame, stack, index) {
@@ -650,10 +656,10 @@ export class Compiler extends Parser {
 		return this.compile_for_condition(value, child[0], frame, stack, index) + this.compile_dispatch(value, child[1], frame, stack, index) + this.compile_for_iteration(value, child[0], frame, stack, index)
 	}
 	compile_for_condition (value, child, frame, stack, index) {
-		return this.compile_dispatch(value, child.child[child.child.length - 2], frame, stack, index) + 'i64 zfg=any_to_bit(rax,i64);if(!zfg)break;'
+		return this.compile_dispatch(value, child.props != this.token_separator ? child : child.child[child.child.length - 2], frame, stack, index) + 'i64 zfg=any_to_bit(rax,i64);if(!zfg)break;'
 	}
 	compile_for_iteration (value, child, frame, stack, index) {
-		return this.compile_dispatch(value, child.child[child.child.length - 1], frame, stack, index)
+		return child.props != this.token_separator ? '' : this.compile_dispatch(value, child.child[child.child.length - 1], frame, stack, index)
 	}
 	compile_break (value, child, frame, stack, index) {
 		return this.compile_dispatch(value, child[0], frame, stack, index) + 'break;'
