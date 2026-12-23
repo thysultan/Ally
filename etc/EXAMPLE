@@ -107,6 +107,15 @@ try {
 
 }
 
+for step of 0...10 {
+}
+
+fun name var ...args, var a {
+}
+
+fun name var {ref, age = 1}, var b {
+}
+
 // TODO
 // threads?
 // while i < 10 {
