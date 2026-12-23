@@ -1,0 +1,11 @@
+import sys as {console}
+import math as math
+import net as {stringify}
+console.print(math.abs(-2.5), math.ceil(1.2), math.floor(-1.2), math.round(2.5), math.round(-2.5))
+console.print(math.sign(-3), math.sign(0), math.trunc(-4.7), math.sqrt(16), math.cbrt(27), math.log(1))
+console.print(math.cos(0), math.cosh(0), math.sin(0), math.tan(0), math.max(1, 5, 3), math.min(4, -2, 9), math.hypot(3, 4))
+console.print(math.max(), math.abs('x'), math.sqrt(2))
+console.print(stringify({a: 1, b: [1, 'two', null, true], c: {d: 'q"x'}, f: fun {}}))
+console.print(stringify('hi'), stringify(12.5), stringify({[1, 'one']}))
+var r = math.random()
+console.print(r >= 0 && r < 1)

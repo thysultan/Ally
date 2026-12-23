@@ -11,6 +11,7 @@
 #include <string.h>   // memset, memcpy, memcmp
 #include <setjmp.h>   // jmp_buf
 #include <stdint.h>
+#include <time.h>     // time, seeds math.random
 
 // typings
 typedef char32_t c32;
@@ -1091,6 +1092,172 @@ i64 mod_sys (void) {
 	mem_to_set(obj, mem);
 	fun_to_set(obj, &fun_of_sub);
 	module = sub_to_any(obj);
+	return module;
+}
+
+// an object of n native functions keyed by name
+static i64 mod_object (i64 n, const char **names, x64 *natives) {
+	p64 obj = new_to_get(4, sizeof(i64));
+	p64 mem = new_to_get(n * 2, sizeof(i64));
+	for (i64 i = 0; i < n; i++) {
+		mem[i] = fun_native(natives[i]);
+		mem[n + i] = mkcstr(names[i]);
+	}
+	len_to_set(obj, n);
+	mem_to_set(obj, mem);
+	fun_to_set(obj, &fun_of_sub);
+	return sub_to_any(obj);
+}
+
+// builtin math module: numbers are converted to doubles, a non-number argument gives nan
+static i64 math_unary (i64 arc, p64 arv, f64 (*op)(f64)) {
+	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
+	return dbl_to_dec(op(dec_to_dbl(arv[0])));
+}
+
+static f64 dbl_sign (f64 d) { return d > 0 ? 1 : d < 0 ? -1 : 0; }
+static f64 dbl_round (f64 d) { return floor(d + 0.5); }
+
+static i64 math_abs (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, fabs); }
+static i64 math_ceil (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, ceil); }
+static i64 math_floor (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, floor); }
+static i64 math_round (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, dbl_round); }
+static i64 math_sign (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, dbl_sign); }
+static i64 math_trunc (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, trunc); }
+static i64 math_sqrt (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, sqrt); }
+static i64 math_cbrt (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, cbrt); }
+static i64 math_log (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, log); }
+static i64 math_cos (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, cos); }
+static i64 math_cosh (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, cosh); }
+static i64 math_sin (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, sin); }
+static i64 math_tan (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, tan); }
+
+static i64 math_random (i64 arc, p64 arv, p64 art) {
+	static int seeded = 0;
+	if (!seeded) { srand48((long)time(NULL) ^ (long)(intptr_t)&seeded); seeded = 1; }
+	return dbl_to_dec(drand48());
+}
+
+// max (sign 1) or min (sign -1) of the arguments, nan without arguments or with a non-number
+static i64 math_extreme (i64 arc, p64 arv, int sign) {
+	if (arc < 1) return IS_NIL;
+	i64 best = arv[0];
+	for (i64 i = 0; i < arc; i++) {
+		if (any_is_nan(arv[i])) return IS_NIL;
+		if (num_cmp(arv[i], best) * sign > 0) best = arv[i];
+	}
+	return best;
+}
+
+static i64 math_max (i64 arc, p64 arv, p64 art) { return math_extreme(arc, arv, 1); }
+static i64 math_min (i64 arc, p64 arv, p64 art) { return math_extreme(arc, arv, -1); }
+
+static i64 math_hypot (i64 arc, p64 arv, p64 art) {
+	f64 sum = 0;
+	for (i64 i = 0; i < arc; i++) {
+		if (any_is_nan(arv[i])) return IS_NIL;
+		f64 d = dec_to_dbl(arv[i]);
+		sum += d * d;
+	}
+	return dbl_to_dec(sqrt(sum));
+}
+
+i64 mod_math (void) {
+	static i64 module = 0;
+	if (module) return module;
+	static const char *names[] = {"random", "abs", "ceil", "floor", "round", "sign", "trunc", "sqrt", "cbrt", "log", "cos", "cosh", "sin", "tan", "max", "min", "hypot"};
+	static x64 natives[] = {math_random, math_abs, math_ceil, math_floor, math_round, math_sign, math_trunc, math_sqrt, math_cbrt, math_log, math_cos, math_cosh, math_sin, math_tan, math_max, math_min, math_hypot};
+	module = mod_object(17, names, natives);
+	return module;
+}
+
+// builtin net module: stringify writes a value as JSON, functions are left out
+static void sb_json_str (sbuf *b, i64 v) {
+	sbuf s = {0};
+	sb_value(&s, v);
+	sb_push(b, '"');
+	for (i64 i = 0; i < s.len; i++) {
+		c32 ch = s.data[i];
+		switch (ch) {
+			case '"': sb_ascii(b, "\\\""); break;
+			case '\\': sb_ascii(b, "\\\\"); break;
+			case '\n': sb_ascii(b, "\\n"); break;
+			case '\r': sb_ascii(b, "\\r"); break;
+			case '\t': sb_ascii(b, "\\t"); break;
+			default:
+				if (ch < 32) {
+					char hex[8];
+					snprintf(hex, sizeof hex, "\\u%04x", (unsigned)ch);
+					sb_ascii(b, hex);
+				} else {
+					sb_push(b, ch);
+				}
+		}
+	}
+	sb_push(b, '"');
+	free(s.data);
+}
+
+static void sb_json (sbuf *b, i64 v, int depth) {
+	if (!any_is_nan(v)) { sb_num(b, v); return; }
+	if (depth > 512) { sb_ascii(b, "null"); return; }
+	switch (any_to_tag(v, i64)) {
+		case IS_STR:
+			sb_json_str(b, v);
+			return;
+		case IS_NIL:
+		case IS_VAR:
+			sb_value(b, v);
+			return;
+		case IS_MEM: {
+			p64 obj = any_to_val(v, p64);
+			i64 len = len_to_get(obj, i64);
+			p64 mem = mem_to_get(obj, p64);
+			sb_push(b, '[');
+			for (i64 i = 0; i < len; i++) {
+				if (i) sb_push(b, ',');
+				if (any_is_nan(mem[i]) && any_to_tag(mem[i], i64) == IS_FUN) sb_ascii(b, "null");
+				else sb_json(b, mem[i], depth + 1);
+			}
+			sb_push(b, ']');
+			return;
+		}
+		case IS_SUB: {
+			p64 obj = any_to_val(v, p64);
+			i64 len = len_to_get(obj, i64);
+			p64 mem = mem_to_get(obj, p64);
+			int first = 1;
+			sb_push(b, '{');
+			for (i64 i = 0; i < len; i++) {
+				if (any_is_nan(mem[i]) && any_to_tag(mem[i], i64) == IS_FUN) continue;
+				if (!first) sb_push(b, ',');
+				first = 0;
+				sb_json_str(b, mem[len + i]);
+				sb_push(b, ':');
+				sb_json(b, mem[i], depth + 1);
+			}
+			sb_push(b, '}');
+			return;
+		}
+		default:
+			sb_ascii(b, "null");
+	}
+}
+
+static i64 net_stringify (i64 arc, p64 arv, p64 art) {
+	sbuf b = {0};
+	sb_json(&b, arc > 0 ? arv[0] : IS_NIL, 0);
+	i64 s = mkstr(b.data, b.len);
+	free(b.data);
+	return s;
+}
+
+i64 mod_net (void) {
+	static i64 module = 0;
+	if (module) return module;
+	static const char *names[] = {"stringify"};
+	static x64 natives[] = {net_stringify};
+	module = mod_object(1, names, natives);
 	return module;
 }
 
