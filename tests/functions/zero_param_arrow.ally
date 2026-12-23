@@ -1,0 +1,17 @@
+import sys as {console}
+fun greet => 'hi' + ' there'
+fun twice var a => a * 2
+var n = 0
+fun bump => n++
+bump()
+bump()
+obj o = {
+	var age = 27
+	fun get => age
+}
+def P {
+	int age = 27
+	fun get => age
+}
+console.print(greet(), twice(4), sizeof greet, n, o.get(), o.age, P().get())
+console.print(fun name => 'x')

@@ -167,6 +167,12 @@ export class Parser extends Lexer {
 								case this.token_typings:
 								case this.token_identifier: child = this.parse_bare_function(props)
 									break
+								// no parameters i.e fun name => expr
+								case this.token_operator:
+									if (child.props == this.token_direction) {
+										child = this.parse_bare_function(props)
+									}
+									break
 							}
 
 							switch (child.value) {
