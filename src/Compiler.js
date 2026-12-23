@@ -329,8 +329,10 @@ export class Compiler extends Parser {
 				switch (child.props) {
 					case this.token_iterable:
 						switch (value) {
+							// the rest of an object without the keys named in the pattern i.e {a, ...rest} = o
 							case this.token_subroutine:
-								return this.compile_dispatch(value, child, frame, stack, index) + 'rax=*pax=rbx;'
+								var keys = frame.child.filter(entry => entry != child).map(entry => entry.token == this.token_identifier ? entry.child : entry.child?.[0]?.child).filter(key => typeof key == 'string')
+								return this.compile_dispatch(value, child, frame, stack, index) + '{i64 kys[' + (keys.length + 1) + '];' + keys.map((key, index) => this.compile_key(key) + 'kys[' + index + ']=rax;').join('') + 'rax=*pax=any_to_rst(rbx,kys,' + keys.length + ');}'
 							case this.token_membership:
 								return this.compile_dispatch(value, child, frame, stack, index) + 'rbx=any_to_pat(' + index + ',dsc,dsv);rax=*pax=rbx;'
 						}
@@ -351,7 +353,8 @@ export class Compiler extends Parser {
 	 * Operator
 	 */
 	compile_operator (value, child, frame, stack, index) {
-		return '{' + this.compile_operator_prologue(value, child[0], frame, stack, index) + 'i64 rbx=rax;p64 pbx=pax;' + this.compile_operator_epilogue(value, child[1], frame, stack, index) + '}'
+		// the right operand gets its own block, both operands may declare locals i.e [1] === [1]
+		return '{' + this.compile_operator_prologue(value, child[0], frame, stack, index) + 'i64 rbx=rax;p64 pbx=pax;{' + this.compile_operator_epilogue(value, child[1], frame, stack, index) + '}}'
 	}
 	compile_operator_prologue (value, child, frame, stack, index) {
 		return this.compile_dispatch(value, child, frame, stack, index)
@@ -405,6 +408,10 @@ export class Compiler extends Parser {
 				return this.compile_operator_generate(value, child, frame, stack, index)
 			// call arguments are not heap allocated, they spread like an array i.e f(...a)
 			case this.token_iterable:
+				// object spread inserts the entries, the declared slots keep their positions
+				if (frame.types == this.token_subroutine) {
+					return this.compile_operator_iterable(this.token_subroutine, child, frame, stack, index)
+				}
 				return this.compile_operator_iterable(frame.props == this.token_parameters ? this.token_parameters : frame.types || (frame.props == this.token_membership || frame.props == this.token_iterable ? this.token_membership : 0), child, frame.props == this.token_parameters ? frame.props : (frame.props = value), stack, index)
 			// :
 			case this.token_initialize:
@@ -551,7 +558,7 @@ export class Compiler extends Parser {
 			case this.token_parameters:
 				return 'rbx=any_to_pat(' + index + ',arc-' + this.state_after + ',ags);rax=*pax=rbx;'
 			case this.token_subroutine:
-				return 'rbx=any_to_sat(rax,rax,rbp,rsp,rsi+' + index + ',rdi);if(rbx){rsi+=rbx-1;rdi+=rbx-1;if(rbp)rsp=mem_to_get(rbp,p64);}'
+				return 'rdi=any_to_sat(rax,rbp);rsp=mem_to_get(rbp,p64);'
 			case this.token_membership:
 				return 'rbx=any_to_mat(rax,rax,rbp,rsp,rsi+' + index + ',rdi);if(rbx){rsi+=rbx-1;rdi+=rbx-1;if(rbp)rsp=mem_to_get(rbp,p64);}'
 			default:

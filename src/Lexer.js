@@ -240,8 +240,12 @@ export class Lexer {
 			return this.lexer_hexadecimal(this.lexer_move(0))
 		} else if (this.lexer_char(1) == 120) {
 			return this.lexer_hexadecimal(this.lexer_move(this.lexer_move(0)))
-		} else if (this.lexer_scan() == 98) {
+		} else if (this.lexer_char(1) == 98) {
 			return this.lexer_binary(this.lexer_move(this.lexer_move(0)), 1)
+		} else if (this.lexer_char(1) == 111) {
+			this.lexer_move(this.lexer_move(0))
+			// lexer_scan reads the last lexer_char, so refresh it past the prefix
+			return this.lexer_octal(this.lexer_char(0) & 0)
 		} else if (this.lexer_numb(this.lexer_scan())) {
 			return this.lexer_octal(this.lexer_move(0))
 		} else {
@@ -264,8 +268,7 @@ export class Lexer {
 	lexer_binary (value, index) {
 	  while (this.lexer_char(0)) {
 	  	if (this.lexer_numb(this.lexer_scan())) {
-	  		value += this.lexer_move(this.lexer_scan() == 49 ? index : 0)
-	  		index *= 2
+	  		value = this.lexer_move(value * 2 + (this.lexer_scan() == 49 ? 1 : 0))
 	  	} else if (this.lexer_word(this.lexer_scan())) {
 	  		this.lexer_move(0)
 	  	} else {

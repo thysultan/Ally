@@ -1,0 +1,17 @@
+import sys as {console}
+/* outer /* inner */ still a comment */
+console.print(0b0101, 0o17, 017, 0x1F, #ff, 10_000_000km)
+console.print(8, -4 >> 2, -16, 1 <<< 2, - -3)
+var o = null
+var b = null
+b ?= 5
+console.print(o?.x, o?.x.y, o ?? 'd', b)
+console.print([1, [2]] === [1, [2]], [1] !== [2])
+console.print(sizeof 1, sizeof console.print, sizeof {[1, '1']}, typeof {[1, '1']})
+var w = {a: [1, 2]}
+console.print(-w.a[1], sizeof w.a, !w.a, keyof [5, 6], keyof {var foo, var bar})
+obj foo = {var foo = 1, var baz = 3}
+var m = {var a = 0, ...foo, var bar = 2}
+console.print(m, {...foo, var bar = 2} === {var foo = 1, var baz = 3, var bar = 2})
+var {a, ...others} = m
+console.print(a, others)

@@ -693,7 +693,10 @@ i64 any_to_lte (i64 a, i64 b) { return var_to_any(val_order(a, b) <= 0); }
 i64 any_to_gte (i64 a, i64 b) { return var_to_any(val_order(a, b) >= 0); }
 
 // sizeof, keyof, typeof
+// size of an array, object, string or the parameter count of a function, nan for anything else
 i64 any_to_len (i64 a, i64 b) {
+	i64 tag = any_is_nan(b) ? any_to_tag(b, i64) : 0;
+	if (tag != IS_FUN && tag != IS_MEM && tag != IS_SUB && tag != IS_STR) return IS_NIL;
 	return any_to_dec(len_to_get(any_to_obj(b, 1), i64), 0);
 }
 
@@ -943,9 +946,31 @@ i64 any_to_mat (i64 src, i64 unused, p64 arr_obj, p64 old_mem, i64 pos, i64 old_
 	return m;
 }
 
-i64 any_to_sat (i64 rax, i64 rbx, p64 pax, p64 pbx, i64 rsi, i64 rdi) {
-	ally_fail("object spread and destructuring are not supported yet");
-	return 0;
+// object spread: set each entry of src on obj; returns the object length
+i64 any_to_sat (i64 src, p64 obj) {
+	if (!any_is_sub(src)) return len_to_get(obj, i64);
+	p64 s = any_to_val(src, p64);
+	i64 m = len_to_get(s, i64);
+	p64 smem = mem_to_get(s, p64);
+	for (i64 i = 0; i < m; i++) obj_put(obj, smem[m + i], smem[i]);
+	return len_to_get(obj, i64);
+}
+
+// object rest: a copy of src without the n given keys
+i64 any_to_rst (i64 src, p64 keys, i64 n) {
+	p64 out = new_to_get(4, sizeof(i64));
+	len_to_set(out, 0);
+	if (any_is_sub(src)) {
+		p64 s = any_to_val(src, p64);
+		i64 m = len_to_get(s, i64);
+		p64 smem = mem_to_get(s, p64);
+		for (i64 i = 0; i < m; i++) {
+			i64 skip = 0;
+			for (i64 k = 0; k < n; k++) if (val_eq(smem[m + i], keys[k])) skip = 1;
+			if (!skip) obj_put(out, smem[m + i], smem[i]);
+		}
+	}
+	return sub_to_any(out);
 }
 
 i64 any_to_jmp (i64 a, i64 b) {

@@ -325,7 +325,9 @@ export class Parser extends Lexer {
 									if (props == this.token_iterable || props == this.token_direction) {
 										return this.parse_operation(value, props, [child, this.parse_dispatch(props, this.parse_next(), child, this.token_expression)])
 									}
-									return this.parse_dispatch(value, this.parse_operation(value, props, [child, this.parse_children(props, this.parse_next(), child, this.token_expression)]), child, props)
+									// the caller continues the expression, continuing here as well would consume a trailing , i.e f(-4 + 2, -16)
+									// the operand keeps operators that bind tighter i.e sizeof a.b is sizeof (a.b), -a.b is -(a.b)
+									return this.parse_operation(value, props, [child, this.parse_dispatch(this.token_priority(props) < 28 ? this.token_logical_not : props, this.parse_next(), child, this.token_expression)])
 								} else {
 									switch (this.token_argument(props)) {
 										// infix ... is a range that spreads into arrays i.e [0, 4...6] is [0, 4, 5, 6]
