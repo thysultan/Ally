@@ -1,7 +1,7 @@
-import sys as {print}
+import sys as {console}
 
 var x
 var y
 x = y = 3
-print(10 - 3 - 2, 100 / 10 / 5, 2 ** 3 ** 2, 10 - 2 + 3, x, y)
-print(1 > 0 ? 2 > 1 ? 'a' : 'b' : 'c')
+console.print(10 - 3 - 2, 100 / 10 / 5, 2 ** 3 ** 2, 10 - 2 + 3, x, y)
+console.print(1 > 0 ? 2 > 1 ? 'a' : 'b' : 'c')

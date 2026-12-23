@@ -1,4 +1,4 @@
-import sys as {print}
+import sys as {console}
 
 fun f (...args) { return args }
 var g = (...args) => args
@@ -6,4 +6,4 @@ def vec (int x) {
 	obj memory = 0..8
 	fun execute (...args) => memory[8] * x
 }
-print(f(1, 2), g(3), vec(2).execute())
+console.print(f(1, 2), g(3), vec(2).execute())

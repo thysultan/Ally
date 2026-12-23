@@ -1,5 +1,5 @@
-import sys as {print}
+import sys as {console}
 
 flt a = 64.5
 int b = #0366d6
-print(b, b == 0x0366d6, #A, #a, 0xAF, #ff_ff)
+console.print(b, b == 0x0366d6, #A, #a, 0xAF, #ff_ff)

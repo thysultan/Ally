@@ -1,4 +1,4 @@
-import sys as {print}
+import sys as {console}
 
 var o = {p: {q: 1}}
 var arr = [5, 6]
@@ -7,4 +7,4 @@ var d = arr[1]
 o.p.q = 9
 arr[0] = 4
 o.p.q += 1
-print(c, d, o.p.q, arr)
+console.print(c, d, o.p.q, arr)

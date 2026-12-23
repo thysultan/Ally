@@ -959,10 +959,10 @@ static i64 fun_native (x64 native) {
 	return fun_to_any(f);
 }
 
-// builtin module objects: import X as ... binds from mod_X(), i.e mod_sys() is {print, write, clear}
-i64 mod_sys (void) {
-	static i64 module = 0;
-	if (module) return module;
+// the console object, created once: keys are the member names
+i64 sys_console (void) {
+	static i64 console = 0;
+	if (console) return console;
 	p64 obj = new_to_get(4, sizeof(i64));
 	p64 mem = new_to_get(6, sizeof(i64));
 	mem[0] = fun_native(con_print);
@@ -972,6 +972,21 @@ i64 mod_sys (void) {
 	mem[4] = mkcstr("write");
 	mem[5] = mkcstr("clear");
 	len_to_set(obj, 3);
+	mem_to_set(obj, mem);
+	fun_to_set(obj, &fun_of_sub);
+	console = sub_to_any(obj);
+	return console;
+}
+
+// builtin module objects: import X as ... binds from mod_X(), i.e mod_sys() is {console}
+i64 mod_sys (void) {
+	static i64 module = 0;
+	if (module) return module;
+	p64 obj = new_to_get(4, sizeof(i64));
+	p64 mem = new_to_get(2, sizeof(i64));
+	mem[0] = sys_console();
+	mem[1] = mkcstr("console");
+	len_to_set(obj, 1);
 	mem_to_set(obj, mem);
 	fun_to_set(obj, &fun_of_sub);
 	module = sub_to_any(obj);

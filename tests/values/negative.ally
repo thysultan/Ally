@@ -1,3 +1,3 @@
-import sys as {print}
-print(-3)
-print(-3 + 1)
+import sys as {console}
+console.print(-3)
+console.print(-3 + 1)

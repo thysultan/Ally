@@ -1,9 +1,9 @@
-import sys as {print}
+import sys as {console}
 
 int a = 64.000
-print(a)
+console.print(a)
 try {
 	int b = 64.5
 } catch e {
-	print(e)
+	console.print(e)
 }

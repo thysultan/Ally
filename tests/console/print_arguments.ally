@@ -1,2 +1,2 @@
-import sys as {print}
-print(1, 'a', 2.5)
+import sys as {console}
+console.print(1, 'a', 2.5)

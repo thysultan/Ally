@@ -1,6 +1,6 @@
-import sys as {print}
+import sys as {console}
 try {
-  print('ok')
+  console.print('ok')
 } finally {
-  print('done')
+  console.print('done')
 }

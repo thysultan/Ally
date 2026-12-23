@@ -1,5 +1,5 @@
-import sys as {print}
+import sys as {console}
 
 obj a = [['abc']]
 var m = [[[7]]]
-print(a, m[0, 0, 0])
+console.print(a, m[0, 0, 0])

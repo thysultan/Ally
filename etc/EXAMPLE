@@ -1,10 +1,10 @@
-import sys as sys
+import sys as {console}
 
 // TODO
 // import net as {set, get}
 // import 'https://example.com' as {print} // fetch network bound module?
 
-var print = sys.print
+var print = console.print
 var name = 'Ally'
 var date = '2026'
 var type = 3
@@ -70,12 +70,12 @@ var props = {
 
 var value = switch type {
 	case 0 => 0
-	case 2 => sys.print(2)
+	case 2 => console.print(2)
 	case 3, 5 {
-		break sys.print(3)
+		break console.print(3)
 	}
 	case 4 {
-		sys.print(4)
+		console.print(4)
 	}
 }
 

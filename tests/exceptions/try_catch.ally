@@ -1,6 +1,6 @@
-import sys as {print}
+import sys as {console}
 try {
   throw 'boom'
 } catch var e {
-  print(e)
+  console.print(e)
 }

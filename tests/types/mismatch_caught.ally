@@ -1,6 +1,6 @@
-import sys as {print}
+import sys as {console}
 try {
   int n = 'x'
 } catch var e {
-  print('caught')
+  console.print('caught')
 }

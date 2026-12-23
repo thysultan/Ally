@@ -1,13 +1,13 @@
-import sys as {print}
+import sys as {console}
 
 for i = 0, i < 3, i++ {
-	print(i)
+	console.print(i)
 }
 
 var r = switch a = 1 {
 	case 1 => 10
 	else 20
 }
-print(r)
+console.print(r)
 
-print(b = 42, b)
+console.print(b = 42, b)

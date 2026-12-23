@@ -1,2 +1,2 @@
-import sys as {print}
-for int i = 0, i < 3, i++ { print(i) }
+import sys as {console}
+for int i = 0, i < 3, i++ { console.print(i) }
