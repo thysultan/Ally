@@ -1,0 +1,7 @@
+import sys as {console}
+chr c = 8_000
+dec d = 128.000
+console.print(c, d)
+console.print(int(5.7), int(-5.7), int('42'), int('3.9'), int(true))
+console.print(flt('1.5'), dec('2e3'), chr('A'), str(12) + 'x', obj(3), var(1024))
+console.print(int('abc'), sizeof obj(1024))

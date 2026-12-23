@@ -1,9 +1,0 @@
-import sys as {console}
-
-int a = 64.000
-console.print(a)
-try {
-	int b = 64.5
-} catch e {
-	console.print(e)
-}

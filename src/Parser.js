@@ -121,6 +121,10 @@ export class Parser extends Lexer {
 		return child
 	}
 	parse_typings (value, child, right, props) {
+		// a type keyword used as a binding name i.e str str = ''
+		if (right?.token == this.token_typings && value != this.token_function && value != this.token_definite && this.parse_peek()?.token != this.token_expression) {
+			right.token = right.value = this.token_identifier
+		}
 		switch (right?.token) {
 			case this.token_literal:
 			case this.token_expression:
@@ -159,6 +163,12 @@ export class Parser extends Lexer {
 								default: this.parse_prev(child)
 							}
 						}
+						break
+					// array annotation i.e int arr[] = [1, 2]
+					default:
+						if (this.parse_peek()?.token == this.token_membership && !this.parse_peek().child?.length) {
+							this.parse_next()
+						}
 				}
 				break
 			case this.token_operator:
@@ -182,17 +192,29 @@ export class Parser extends Lexer {
 	// function literal from parameters that have no parentheses, the parameters are read up to the body
 	parse_bare_function (props) {
 		var params = this.lexer_node(this.token_expression, this.token_expression, this.token_expression, [])
-		while (this.parse_peek() && this.parse_peek().token != this.token_subroutine) {
+		while (this.parse_peek() && this.parse_peek().token != this.token_subroutine && this.parse_peek().props != this.token_direction) {
 			var entry = this.parse_dispatch(this.token_expression, this.parse_next(), null, this.token_expression)
 			if (entry) {
 				params.child[params.child.length] = entry
 			}
 		}
-		var body = this.parse_next()
+		// expression body i.e fun name var a => a
+		if (this.parse_peek()?.props == this.token_direction) {
+			var body = this.parse_subroutine(props, props, [this.parse_next() && this.parse_dispatch(this.token_expression, this.parse_next(), null, this.token_expression)])
+		} else {
+			var body = this.parse_next()
+		}
 		// same shape as the parenthesized form, see parse_identifier
 		this.parse_parameters(params.props = this.token_parameters, params, body, props)
 		body.token = body.props = body.value = this.token_expression
 		return this.parse_function(undefined, this.token_expression, [params, body])
+	}
+	// keywords are plain names after . i.e o.str
+	parse_property (value, child) {
+		if (this.token_property(value) && typeof child?.child == 'string') {
+			child.token = child.value = this.token_identifier
+		}
+		return child
 	}
 	parse_dispatch (value, child, right, props) {
 		return this.parse_priority(value, this.parse_children(value, child, child, props), this.parse_peek(), props)
@@ -254,9 +276,21 @@ export class Parser extends Lexer {
 								break
 							default:
 								if (child == right) {
+									// spread takes the whole operand i.e ...4..6 is ...(4..6)
+									if (props == this.token_iterable) {
+										return this.parse_operation(value, props, [child, this.parse_dispatch(props, this.parse_next(), child, this.token_expression)])
+									}
 									return this.parse_dispatch(value, this.parse_operation(value, props, [child, this.parse_children(props, this.parse_next(), child, this.token_expression)]), child, props)
 								} else {
 									switch (this.token_argument(props)) {
+										// infix ... is a range that spreads into arrays i.e [0, 4...6] is [0, 4, 5, 6]
+										case 0:
+											if (props == this.token_iterable && this.token_priority(this.token_generate) > this.token_priority(value)) {
+												var spread = this.parse_next()
+												var range = this.parse_operation(value, this.token_generate, [child, this.parse_dispatch(this.token_generate, this.parse_next(), child, this.token_expression)])
+												return this.parse_dispatch(value, value == this.token_membership ? this.parse_operation(value, props, [spread, range]) : range, child, props)
+											}
+											break
 										case 1:
 											switch (this.lexer_look(-3)) {
 												// \t \n \s
@@ -266,7 +300,7 @@ export class Parser extends Lexer {
 											return this.parse_dispatch(value, this.parse_operation(value, props, [child, this.parse_next()]), child, props)
 										case 2:
 											if (this.token_priority(props) > this.token_priority(value) || (this.token_priority(props) == this.token_priority(value) && this.token_rightward(props))) {
-												return this.parse_dispatch(value, this.parse_operation(value, props, [child, this.parse_next() && this.parse_dispatch(props, this.parse_next(), child, this.token_expression)]), child, props)
+												return this.parse_dispatch(value, this.parse_operation(value, props, [child, this.parse_next() && this.parse_dispatch(props, this.parse_property(props, this.parse_next()), child, this.token_expression)]), child, props)
 											}
 									}
 								}
@@ -582,6 +616,9 @@ export class Parser extends Lexer {
 			entry.index = count - frame.stack
 
 			switch (entry.token) {
+				// the type keyword of a cast i.e int(x)
+				case this.token_typings:
+					break
 				case this.token_literal:
 					switch (entry.value) {
 						case this.token_function: queue[queue.length] = entry

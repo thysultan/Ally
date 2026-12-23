@@ -32,6 +32,8 @@ export class Lexer {
 		this.token_subroutine = 123
 		// token types(int, flt, str, obj, def, fun, var)
 		this.token_integer = -1010090581
+		this.token_character = -1060053207
+		this.token_decimal = -1051988514
 		this.token_float = -1035006294
 		this.token_number = -1035006294
 		this.token_string = -927081939
@@ -386,9 +388,9 @@ export class Lexer {
 			// =>
 			case this.token_direction:
 				return 10
-			// ..  binds tighter than assignment, so var a = 1..3 assigns the range
+			// ..  binds tighter than assignment and of/in, so var a = 1..3 assigns the range and for a of 1..3 iterates it
 			case this.token_generate:
-				return 12.5
+				return 19.5
 			// ...
 			case this.token_iterable:
 				return 11
@@ -501,7 +503,6 @@ export class Lexer {
 			case 10:
 			case 11:
 			case 12:
-			case 12.5:
 			case 13:
 			case 23:
 				return true
@@ -513,6 +514,8 @@ export class Lexer {
 		switch (value) {
 			// types
 			case this.token_integer:
+			case this.token_character:
+			case this.token_decimal:
 			case this.token_float:
 			case this.token_string:
 			case this.token_object:

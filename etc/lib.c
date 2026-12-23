@@ -435,6 +435,64 @@ static p64 str_obj (i64 v) {
 	return any_to_val(v, p64);
 }
 
+// number parsed from a string, null when it is not a number i.e '-12.5e3'
+static i64 str_to_num (i64 v) {
+	p64 obj = str_obj(v);
+	i64 len = len_to_get(obj, i64), i = 0, e = 0, any = 0;
+	s32 mem = mem_to_get(obj, s32);
+	__int128 c = 0;
+	int neg = 0;
+	while (i < len && mem[i] <= 32) i++;
+	if (i < len && (mem[i] == '-' || mem[i] == '+')) neg = mem[i++] == '-';
+	for (; i < len && mem[i] >= '0' && mem[i] <= '9'; i++, any = 1) if (c < DEC_HI) c = c * 10 + (mem[i] - '0'); else e++;
+	if (i < len && mem[i] == '.') for (i++; i < len && mem[i] >= '0' && mem[i] <= '9'; i++, any = 1) if (c < DEC_HI) { c = c * 10 + (mem[i] - '0'); e--; }
+	if (any && i < len && (mem[i] == 'e' || mem[i] == 'E')) {
+		i64 x = 0, xn = 0;
+		if (++i < len && (mem[i] == '-' || mem[i] == '+')) xn = mem[i++] == '-';
+		for (; i < len && mem[i] >= '0' && mem[i] <= '9'; i++) x = x * 10 + (mem[i] - '0');
+		e += xn ? -x : x;
+	}
+	while (i < len && mem[i] <= 32) i++;
+	if (!any || i != len) return IS_NIL;
+	return dec_pack(neg ? -c : c, e);
+}
+
+// type casts i.e int(x), kind: 1 int, 2 chr, 3 dec, 4 flt, 5 str, 6 obj, 7 var
+i64 any_to_cast (i64 v, i64 kind) {
+	switch (kind) {
+		case 1: case 2: case 3: case 4: {
+			i64 n = v;
+			if (any_is_nan(v)) {
+				switch (any_to_tag(v, i64)) {
+					case IS_VAR: n = dec_pack(any_to_val(v, i64) ? 1 : 0, 0); break;
+					case IS_STR:
+						if (kind == 2) {
+							p64 s = str_obj(v);
+							n = len_to_get(s, i64) ? dec_pack(mem_to_get(s, s32)[0], 0) : IS_NIL;
+						} else {
+							n = str_to_num(v);
+						}
+						break;
+					default: return IS_NIL;
+				}
+				if (any_is_nan(n)) return n;
+			}
+			return kind <= 2 ? dec_pack(dec_int(n), 0) : n;
+		}
+		case 5: return any_to_str(v);
+		case 6: {
+			if (any_is_obj(v)) return v;
+			if (any_is_nan(v)) return IS_NIL;
+			i64 n = dec_int(v);
+			p64 arr = mkarr_obj(n < 0 ? 0 : n);
+			p64 mem = mem_to_get(arr, p64);
+			for (i64 i = 0; i < n; i++) mem[i] = IS_NIL;
+			return mem_to_any(arr);
+		}
+		default: return v;
+	}
+}
+
 static int str_eq (i64 a, i64 b) {
 	p64 x = str_obj(a), y = str_obj(b);
 	i64 n = len_to_get(x, i64);
@@ -907,28 +965,6 @@ void ally_throw (i64 val) {
 	fputc('\n', stderr);
 	free(b.data);
 	exit(1);
-}
-
-// runtime type check for annotated declarations (1=int, 2=flt, 3=str, 4=obj, 5=fun, 6=def)
-void ally_check (i64 val, i64 kind) {
-	int ok = 1;
-	switch (kind) {
-		case 1: ok = !any_is_nan(val);
-			if (ok) {
-				// integral by value, i.e 64.000 is an int
-				__int128 c = dec_c(val);
-				i64 e = dec_e(val);
-				while (e < 0 && c != 0 && c % 10 == 0) { c /= 10; e++; }
-				ok = e >= 0 || c == 0;
-			}
-			break;
-		case 2: ok = !any_is_nan(val); break;
-		case 3: ok = any_is_str(val); break;
-		case 4: ok = any_is_sub(val) || any_is_mem(val); break;
-		case 5: ok = any_is_fun(val); break;
-		case 6: ok = any_is_fun(val) || any_is_sub(val); break;
-	}
-	if (!ok) ally_throw(mkcstr("type error"));
 }
 
 static i64 con_print (i64 arc, p64 arv, p64 art) {

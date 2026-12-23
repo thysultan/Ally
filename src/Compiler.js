@@ -330,28 +330,12 @@ export class Compiler extends Parser {
 	 * Operator
 	 */
 	compile_operator (value, child, frame, stack, index) {
-		var check = ''
-		if (value == this.token_assignment || value == this.token_initialize) {
-			var kind = this.compile_type_code(child[0]?.declared)
-			if (kind) check = 'ally_check(rax,' + kind + ');'
-		}
-		return '{' + this.compile_operator_prologue(value, child[0], frame, stack, index) + 'i64 rbx=rax;p64 pbx=pax;' + this.compile_operator_epilogue(value, child[1], frame, stack, index, check) + '}'
-	}
-	compile_type_code (declared) {
-		switch (declared) {
-			case this.token_integer: return 1
-			case this.token_float: return 2
-			case this.token_string: return 3
-			case this.token_object: return 4
-			case this.token_function: return 5
-			case this.token_definite: return 6
-			default: return 0
-		}
+		return '{' + this.compile_operator_prologue(value, child[0], frame, stack, index) + 'i64 rbx=rax;p64 pbx=pax;' + this.compile_operator_epilogue(value, child[1], frame, stack, index) + '}'
 	}
 	compile_operator_prologue (value, child, frame, stack, index) {
 		return this.compile_dispatch(value, child, frame, stack, index)
 	}
-	compile_operator_epilogue (value, child, frame, stack, index, check = '') {
+	compile_operator_epilogue (value, child, frame, stack, index) {
 		switch (value) {
 			case this.token_for_in:
 				return 'if(rbp==0){{' + this.compile_dispatch(value, child, frame, stack, index) + '}rbp=any_to_obj(rax,1);}if(rdi<len_to_get(rbp,i64)){rax=*pbx=key_in_obj(rbp,rdi++);}else{break;}'
@@ -372,11 +356,19 @@ export class Compiler extends Parser {
 			case this.token_subroutine:
 				return this.compile_operator_property(value, child, frame, stack, index) + this.compile_operator_dispatch(value, child, frame, stack, index)
 			default:
-				return this.compile_dispatch(value, child, frame, stack, index) + check + this.compile_operator_dispatch(value, child, frame, stack, index)
+				return this.compile_dispatch(value, child, frame, stack, index) + this.compile_operator_dispatch(value, child, frame, stack, index)
 		}
 	}
 	compile_operator_dispatch (value, child, frame, stack, index) {
 		switch (value) {
+			// int(x) chr(x) dec(x) flt(x) str(x) obj(x) var(x)
+			case this.token_integer: return 'rax=any_to_cast(rax,1);'
+			case this.token_character: return 'rax=any_to_cast(rax,2);'
+			case this.token_decimal: return 'rax=any_to_cast(rax,3);'
+			case this.token_float: return 'rax=any_to_cast(rax,4);'
+			case this.token_string: return 'rax=any_to_cast(rax,5);'
+			case this.token_object: return 'rax=any_to_cast(rax,6);'
+			case this.token_variable: return 'rax=any_to_cast(rax,7);'
 			// () []
 			case this.token_expression:
 				return 'pbx=any_to_obj(rbx,1);rax=fun_to_get(pbx,x64)(rdi,rsp,pbx);'
