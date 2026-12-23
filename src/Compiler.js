@@ -48,7 +48,7 @@ export class Compiler extends Parser {
 			case this.token_catch: return this.compile_catch(value, child, frame, stack, index)
 			case this.token_finally: return this.compile_finally(value, child, frame, stack, index)
 			case this.token_import: return this.compile_imports(value, child, frame, stack, index)
-			case this.token_export: return this.compile_exports(value, child, frame, stack, index)
+			case this.token_export: return this.compile_export(value, child, frame, stack, index)
 			default: return ''
 		}
 	}
@@ -664,7 +664,15 @@ export class Compiler extends Parser {
 		return this.compile_dispatch(value, child[0], frame, stack, index) + this.compile_dispatch(value, child[1], frame, stack, index) + 'if(tfg<0)return rcx;'
 	}
 	compile_imports (value, child, frame, stack, index) {
-		return child[0].types == this.token_builtin ? this.compile_imports_builtin(value, child[1], frame, stack, index) : ''
+		if (child[0].types == this.token_builtin) {
+			return this.compile_imports_builtin(value, child[1], frame, stack, index)
+		}
+		// file import: run the module on first load (its export sets *pbx), then bind each imported name from *pbx
+		var run = frame.first_load ? this.compile_dispatch(value, frame.module, frame, stack, index) : ''
+		var bind = child[1].child.reduce((state, entry) => {
+			return state + '{p64 mod=any_to_obj(*pbx,1);' + this.compile_key(entry.child) + 'static i64 rsi;pax=&nop;rax=any_to_key(rax,*pbx,&pax,mod,&rsi,rsi,0);' + this.compile_identifier(value, entry, frame, stack, entry.index) + '}'
+		}, '')
+		return '{p64 pbx=&are[' + frame.module_index + '];' + run + bind + '}'
 	}
 	// import sys as {console}: each name in the pattern is bound to the builtin member of that name
 	compile_imports_builtin (value, child, frame, stack, index) {
@@ -683,7 +691,7 @@ export class Compiler extends Parser {
 		return this.compile_dispatch(value, child[0], frame, stack, index) + this.compile_dispatch(value, child[1], frame, stack, index)
 	}
 	compile_export_epilogue (value, child, frame, stack, index) {
-		return '*pbx?any_to_sat(rax,rax,pax=any_to_val(*pbx,p64),mem_to_get(pax,p64),0,len_to_get(pax,i64)):*pbx=rax;'
+		return 'if(pbx)*pbx=rax;'
 	}
 	compile_await () {
 		// var a = await foo;

@@ -11,8 +11,18 @@ const runtime = join(root, 'etc')
 const output = join(root, 'build')
 
 // Ally source to C source
-export function compile (source) {
+export function compile (source, filePath = null) {
 	const compiler = new Compiler(source.trim())
+	// imported modules get global slots starting at 1024 so they never overlap main's top-level slots
+	compiler.state_count = 1024
+	compiler.state_path = filePath
+	compiler.state_loader = (spec, fromPath) => {
+		const base = fromPath ? dirname(fromPath) : process.cwd()
+		let target = resolve(base, spec)
+		if (!existsSync(target) && !target.endsWith('.ally')) target += '.ally'
+		if (!existsSync(target)) throw new SyntaxError(`ally: missing module ${spec}`)
+		return {path: target, source: readFileSync(target, 'utf8').trim()}
+	}
 	const program = compiler.parse_program(0, null)
 	return compiler.compile_program(0, program, null, [], 0)
 }
@@ -29,7 +39,7 @@ export function build (file, name = basename(file, extname(file))) {
 	mkdirSync(output, {recursive: true})
 	let code
 	try {
-		code = compile(readFileSync(path, 'utf8'))
+		code = compile(readFileSync(path, 'utf8'), path)
 	} catch (error) {
 		// the parser reports most errors as SyntaxError with a message; anything else means it could not read the program
 		if (error instanceof SyntaxError) throw error

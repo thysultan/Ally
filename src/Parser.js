@@ -392,7 +392,8 @@ export class Parser extends Lexer {
 					switch (child.token) {
 						case this.token_identifier: child = this.parse_subroutine(value, value, [this.parse_dispatch(value, this.parse_next(), child, this.token_keyword)])
 						case this.token_subroutine: child.types = this.token_subroutine
-							if (this.parse_next()?.props == this.token_from) {
+							if (this.parse_peek()?.props == this.token_from) {
+								this.parse_next()
 								if (right = this.parse_next()) {
 									switch (right.token) {
 										case this.token_literal:
@@ -586,7 +587,7 @@ export class Parser extends Lexer {
 						} else if (this.parse_lookup(value, entry, frame, stack, 0, count, state, scope)) {
 							// found variable, if object namespace convert i.e {a, b, c} to {a: a, b: b, c: c}
 							if (child.types == this.token_subroutine) {
-								child.child[index] = this.parse_operation(entry = {...entry, index, state}, this.token_assignment, [entry, child.child[index]])
+								child.child[index] = this.parse_operation(entry = {...entry, index, state, global: false}, this.token_assignment, [entry, child.child[index]])
 							} else {
 								break
 							}
@@ -728,7 +729,30 @@ export class Parser extends Lexer {
 			return
 		}
 
-		return this.parse_report('file imports are not supported yet', child)
+		var spec = child.child[0].child.join('')
+		if (/^https?:\/\//.test(spec)) {
+			return this.parse_report('URL imports are not supported', child)
+		}
+		if (!this.state_loader) {
+			return this.parse_report('file imports require a loader', child)
+		}
+		var loaded = this.state_loader(spec, this.state_path)
+		var idx = this.state_files.indexOf(loaded.path)
+		if (idx == -1) {
+			idx = this.state_files.length
+			this.state_files.push(loaded.path)
+			var saved = [this.state_value, this.state_child, this.state_token, this.state_index, this.state_path]
+			this.state_path = loaded.path
+			this.lexer_open(loaded.source)
+			var mod = this.parse_program(this.state_count, null)
+			this.state_count += mod.count
+			;[this.state_value, this.state_child, this.state_token, this.state_index, this.state_path] = saved
+			child.module = mod
+			child.first_load = true
+		} else {
+			child.first_load = false
+		}
+		child.module_index = idx
 	}
 	// a builtin module is an identifier, i.e sys. It becomes a literal marked as builtin.
 	parse_specifier (child) {

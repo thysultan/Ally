@@ -60,6 +60,7 @@ export class Lexer {
 		this.token_return = 3624757432
 		this.token_continue = -1763732208
 		this.token_import = 1926321549
+		this.token_export = 4383565212
 		this.token_from = -485623791
 		// token keyword operators
 		this.token_as = 1677796248
@@ -520,6 +521,7 @@ export class Lexer {
 			case this.token_return:
 			case this.token_continue:
 			case this.token_import:
+			case this.token_export:
 				return this.token_keyword
 			// operators
 			case this.token_as:
