@@ -240,11 +240,7 @@ export class Compiler extends Parser {
 		}
 	}
 	compile_children_iterator (value, child, frame, stack, index) {
-		return child.child.reduce((state, entry, index) => state + '{' + this.compile_children_dispatch(value, entry, child, stack, index) + '}', '{' + this.compile_children_implicit(value, child, frame, stack, index)) + '}'
-	}
-	// implicitly declared variables of this scope start as null
-	compile_children_implicit (value, child, frame, stack, index) {
-		return (child.implicit || []).reduce((state, entry) => state + '{rax=null;' + this.compile_identifier(value, entry, child, stack, entry.index) + '}', '')
+		return child.child.reduce((state, entry, index) => state + '{' + this.compile_children_dispatch(value, entry, child, stack, index) + '}', '{') + '}'
 	}
 	compile_children_dispatch (value, child, frame, stack, index) {
 		switch (value) {
