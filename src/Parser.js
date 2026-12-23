@@ -700,6 +700,6 @@ export class Parser extends Lexer {
 	 * Report
 	 */
 	parse_report (value, child) {
-		throw console.error(value, child)
+		throw new SyntaxError(`ally: ${value}`)
 	}
 }
