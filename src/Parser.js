@@ -129,6 +129,11 @@ export class Parser extends Lexer {
 				switch (right.types = value) {
 					case this.token_function:
 					case this.token_definite:
+						var superclass = null
+						if (value == this.token_definite && this.parse_peek()?.props == this.token_extends) {
+							this.parse_next()
+							superclass = this.parse_next()
+						}
 						if (child = this.parse_peek()) {
 							switch (child.token) {
 								case this.token_expression: child = this.parse_dispatch(props, this.parse_next(), child, this.token_properties)
@@ -143,6 +148,13 @@ export class Parser extends Lexer {
 
 							switch (child.value) {
 								case this.token_function:
+									if (superclass) {
+										child.superclass = superclass
+										// bind `super` to the parent instance (set in rax before the subclass body runs)
+										var supId = this.lexer_node(this.token_identifier, this.token_identifier, -678666376, 'super')
+										supId.types = this.token_variable
+										child.child[1].child.unshift(supId)
+									}
 									return this.parse_operation(value, this.token_assignment, [right, child])
 								default: this.parse_prev(child)
 							}
@@ -563,11 +575,19 @@ export class Parser extends Lexer {
 				case this.token_literal:
 					switch (entry.value) {
 						case this.token_function: queue[queue.length] = entry
+							if (entry.superclass) {
+								entry.superclass.frame = frame
+								entry.superclass.scope = scope
+								entry.superclass.state = state
+								if (!this.parse_lookup(value, entry.superclass, frame, stack, 0, count, state, scope)) {
+									this.parse_report('unknown superclass ' + entry.superclass.child, entry.superclass)
+								}
+							}
 							if (index) {
 								switch (child.props) {
 									case this.token_initialize:
 									case this.token_assignment:
-										switch (child.child[0].types) {
+										switch (child.child[0].declared || child.child[0].types) {
 											// convert classes to functions that return an object
 											// i.e def bar (a) { var b = a } is converted to fun bar (a) return {a, b: a}
 											case this.token_definite: entry.types = entry.child[index].types = this.token_subroutine

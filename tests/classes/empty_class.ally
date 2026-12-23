@@ -1,0 +1,4 @@
+import sys as {console}
+def Empty {}
+var e = Empty()
+console.print(e instanceof Empty)

@@ -712,6 +712,45 @@ i64 any_to_iof (i64 a, i64 b) {
 	return var_to_any(class_of(a) == class_of(b));
 }
 
+// copy inherited properties from sup_val into sub that sub does not already define
+void any_to_ext (p64 sub, i64 sup_val) {
+	p64 sup = any_to_obj(sup_val, 0);
+	i64 n = len_to_get(sub, i64);
+	i64 m = len_to_get(sup, i64);
+	if (!m) return;
+	p64 smem = mem_to_get(sub, p64);
+	p64 pmem = mem_to_get(sup, p64);
+	i64 add = 0;
+	for (i64 j = 0; j < m; j++) {
+		int found = 0;
+		for (i64 i = 0; i < n; i++) {
+			if (val_eq(pmem[m + j], smem[n + i])) { found = 1; break; }
+		}
+		if (!found) add++;
+	}
+	if (!add) return;
+	i64 total = n + add;
+	p64 nmem = new_to_get(total * 2, sizeof(i64));
+	for (i64 i = 0; i < n; i++) {
+		nmem[i] = smem[i];
+		nmem[total + i] = smem[n + i];
+	}
+	i64 k = n;
+	for (i64 j = 0; j < m; j++) {
+		int found = 0;
+		for (i64 i = 0; i < n; i++) {
+			if (val_eq(pmem[m + j], smem[n + i])) { found = 1; break; }
+		}
+		if (!found) {
+			nmem[k] = pmem[j];
+			nmem[total + k] = pmem[m + j];
+			k++;
+		}
+	}
+	mem_to_set(sub, nmem);
+	len_to_set(sub, total);
+}
+
 // index into an array, string, or object
 i64 any_to_idx (i64 index, i64 container, p64 *slot, p64 writable) {
 	if (any_is_str(container)) {
