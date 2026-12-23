@@ -1,0 +1,13 @@
+import sys as {console}
+obj plain = {
+	fun first (var key, var value) {
+		return value
+	}
+	int age = 27
+	int year = 1989
+	fun set var key, var value {
+		return super[key] = value
+	}
+	fun get var key => super[key]
+}
+console.print(plain.first('age', 1), plain.set('age', 30), plain.age, plain.get('year'), [5, 6][1])

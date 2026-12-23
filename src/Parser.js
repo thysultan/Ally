@@ -237,6 +237,10 @@ export class Parser extends Lexer {
 				switch (props) {
 					case this.token_membership:
 					case this.token_expression: child.types = child.token
+						// index into a literal i.e [5, 6][1]
+						if (this.parse_peek()?.token == this.token_membership) {
+							return this.parse_identifier(value, child, this.parse_peek(), props)
+						}
 				}
 			default:
 				return child
@@ -658,6 +662,8 @@ export class Parser extends Lexer {
 							} else {
 								break
 							}
+						} else if (entry.child === 'super' && this.parse_super(entry, frame)) {
+							break
 						} else {
 							// only error if not implicit assignment, i.e a = 1 is valid if a is not in any scope a is created within scope i.e a = 1 converted to var a = 1
 							switch (child.props) {
@@ -732,6 +738,8 @@ export class Parser extends Lexer {
 		if (child == frame) {
 			// traverse into function scopes
 			for (var entry of queue) {
+				// parameters start at the current count, declarations after the function were counted since it was queued
+				entry.stack = count
 				this.parse_verify(value, entry, entry, stack, 0, count, state + 1, entry, [])
 			}
 
@@ -774,6 +782,22 @@ export class Parser extends Lexer {
 				}
 			}
 		}
+	}
+	// super in a plain object refers to the enclosing object i.e {fun get var key => super[key]}
+	parse_super (child, frame) {
+		var target = frame?.frame
+		while (target && target.types != this.token_subroutine) {
+			target = target.frame
+		}
+		if (target) {
+			for (var s = frame; s && s !== target;) {
+				s = s.frame
+				if (s) s.types ||= this.token_enviroment
+			}
+			child.target = target
+			child.self = true
+		}
+		return target
 	}
 	parse_export (value, child, frame, stack, index, count, state, scope) {
 		// top-level export only

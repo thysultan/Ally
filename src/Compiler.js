@@ -73,6 +73,9 @@ export class Compiler extends Parser {
 	 * Identifier
 	 */
 	compile_identifier (value, child, frame, stack, index) {
+		if (child.self) {
+			return this.compile_identifier_iterator(value, child, frame, stack, index) + 'rax=sub_to_any(pax);'
+		}
 		return this.compile_identifier_prologue(value, child, frame, stack, index) + this.compile_identifier_epilogue(value, child, frame, stack, index)
 	}
 	compile_identifier_prologue (value, child, frame, stack, index) {
@@ -248,6 +251,13 @@ export class Compiler extends Parser {
 				return 'rax=' + index + '<arc?arv[' + index + ']:null;' + this.compile_dispatch(value, child, frame, stack, index)
 			case this.token_membership:
 				return '{' + this.compile_dispatch(value, child, frame, stack, index) + '}' + (child.props == this.token_iterable ? '' : 'rsp[' + index + (frame.props == this.token_iterable ? '+rsi' : '') + ']=rax;')
+			// dictionary entry i.e {[key, value]}
+			case this.token_subroutine:
+				if (frame.types == this.token_subroutine && child.token == this.token_membership) {
+					child.types = this.token_membership
+					return '{' + this.compile_dispatch(value, child, frame, stack, index) + '}rdi=any_to_dic(rbp,rax);'
+				}
+				return this.compile_dispatch(value, child, frame, stack, index)
 			default:
 				return this.compile_dispatch(value, child, frame, stack, index)
 		}
@@ -451,7 +461,7 @@ export class Compiler extends Parser {
 				return 'rax=any_to_gte(rbx,rax);'
 			// in of instanceof
 			case this.token_in:
-				return this.compile_operator_dispatch(this.token_properties, child, frame, stack, index) + 'rax=var_to_any(rsi!=-1);'
+				return '{i64 rsi;pax=&nop;any_to_key(rbx,rax,&pax,0,&rsi,0,0);rax=var_to_any(rsi!=-1);}'
 			case this.token_of:
 				return 'rax=any_to_has(rbx,rax);'
 			case this.token_instanceof:

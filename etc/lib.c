@@ -809,6 +809,53 @@ void any_to_ext (p64 sub, i64 sup_val) {
 	len_to_set(sub, total);
 }
 
+// set key to val on an object, appending the key when it is new; returns the object length
+static i64 obj_put (p64 obj, i64 key, i64 val) {
+	i64 n = len_to_get(obj, i64);
+	p64 mem = mem_to_get(obj, p64);
+	for (i64 i = 0; i < n; i++) {
+		if (val_eq(key, mem[n + i])) {
+			mem[i] = val;
+			return n;
+		}
+	}
+	p64 grown = new_to_get((n + 1) * 2, sizeof(i64));
+	for (i64 i = 0; i < n; i++) {
+		grown[i] = mem[i];
+		grown[n + 1 + i] = mem[n + i];
+	}
+	grown[n] = val;
+	grown[n + 1 + n] = key;
+	mem_to_set(obj, grown);
+	len_to_set(obj, n + 1);
+	return n + 1;
+}
+
+// dictionary entry [key, value] of an object literal
+i64 any_to_dic (p64 obj, i64 pair) {
+	p64 src = any_to_obj(pair, 0);
+	i64 m = len_to_get(src, i64);
+	p64 smem = mem_to_get(src, p64);
+	return obj_put(obj, m > 0 ? smem[0] : IS_NIL, m > 1 ? smem[1] : IS_NIL);
+}
+
+// property of an object, by key; pos receives the property index or -1
+i64 any_to_key (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 unused_rsi, i64 unused_rdi) {
+	if (!obj) obj = any_to_obj(container, 1);
+	i64 n = len_to_get(obj, i64);
+	p64 mem = mem_to_get(obj, p64);
+	for (i64 i = 0; i < n; i++) {
+		if (val_eq(key, mem[n + i])) {
+			*pos = i;
+			*slot = &mem[i];
+			return mem[i];
+		}
+	}
+	*pos = -1;
+	*slot = &dummy_slot;
+	return IS_NIL;
+}
+
 // index into an array, string, or object
 i64 any_to_idx (i64 index, i64 container, p64 *slot, p64 writable) {
 	if (any_is_str(container)) {
@@ -821,6 +868,11 @@ i64 any_to_idx (i64 index, i64 container, p64 *slot, p64 writable) {
 		return chr_to_any((i64)mem_to_get(obj, s32)[i]);
 	}
 	p64 obj = any_to_obj(container, 1);
+	// objects are indexed by key i.e dict[key], their size is fixed so a missing key is not added
+	if (any_is_sub(container)) {
+		i64 pos;
+		return any_to_key(index, container, slot, obj, &pos, 0, 0);
+	}
 	i64 n = len_to_get(obj, i64);
 	i64 i = dec_int(index);
 	if (i < 0) i += n;
@@ -843,23 +895,6 @@ i64 any_to_idx (i64 index, i64 container, p64 *slot, p64 writable) {
 	p64 mem = mem_to_get(obj, p64);
 	*slot = &mem[i];
 	return mem[i];
-}
-
-// property of an object, by key; pos receives the property index or -1
-i64 any_to_key (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 unused_rsi, i64 unused_rdi) {
-	if (!obj) obj = any_to_obj(container, 1);
-	i64 n = len_to_get(obj, i64);
-	p64 mem = mem_to_get(obj, p64);
-	for (i64 i = 0; i < n; i++) {
-		if (val_eq(key, mem[n + i])) {
-			*pos = i;
-			*slot = &mem[i];
-			return mem[i];
-		}
-	}
-	*pos = -1;
-	*slot = &dummy_slot;
-	return IS_NIL;
 }
 
 // array of the arguments from start onward, for rest parameters
