@@ -472,7 +472,7 @@ The `keyof` operator retrieves the corresponding keys from an `object`.
 
 ```
 keyof {var foo, var bar} === ['foo', 'bar']
-keyof [1..4] === [1, 2, 3, 4]
+keyof [1...4] === [0, 1, 2, 3]
 ```
 
 
