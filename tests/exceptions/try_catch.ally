@@ -1,0 +1,6 @@
+import sys as {console}
+try {
+  throw 'boom'
+} catch var e {
+  console.print(e)
+}

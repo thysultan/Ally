@@ -630,19 +630,19 @@ export class Compiler extends Parser {
 		return this.compile_dispatch(value, child[0], frame, stack, index) + 'return rax;'
 	}
 	compile_throw (value, child, frame, stack, index) {
-		return this.compile_dispatch(value, child[0], frame, stack, index) + 'longjmp(any_to_j64(*any_to_v64(rip)),1);'
+		return this.compile_dispatch(value, child[0], frame, stack, index) + 'ally_throw(rax);'
 	}
 	compile_try (value, child, frame, stack, index) {
-		return '{i64 tfg;j64 rsi;i64 rdi=rip;rip=any_to_i64(&rsi);' + this.compile_try_prologue(value, child, frame, stack, index) + this.compile_try_epilogue(value, child, frame, stack, index) + '}'
+		return '{i64 tfg;j64 rsi;j64 *rdi=ally_jmp;ally_jmp=&rsi;' + this.compile_try_prologue(value, child, frame, stack, index) + this.compile_try_epilogue(value, child, frame, stack, index) + '}'
 	}
 	compile_try_prologue (value, child, frame, stack, index) {
-		return '\n#undef return\n#define return rcx=rax;longjmp(rsi,-1);\nswitch(setjmp(rsi)){case -1:tfg=-1;break;case 0:tfg=0;break;case 1:tfg=1;}if(!tfg){' + this.compile_dispatch(value, child[0], frame, stack, index) + '}' + 'rip=rdi;'
+		return '\n#undef return\n#define return rcx=rax;longjmp(rsi,-1);\nswitch(setjmp(rsi)){case -1:tfg=-1;break;case 0:tfg=0;break;case 1:tfg=1;}if(!tfg){' + this.compile_dispatch(value, child[0], frame, stack, index) + '}\n#undef return\n' + 'ally_jmp=rdi;'
 	}
 	compile_try_epilogue (value, child, frame, stack, index) {
-		return this.compile_dispatch(value, child[1], frame, stack, index) + '\n#undef return\n' + this.compile_dispatch(value, child[2], frame, stack, index)
+		return this.compile_dispatch(value, child[1], frame, stack, index) + this.compile_dispatch(value, child[2], frame, stack, index)
 	}
 	compile_catch (value, child, frame, stack, index) {
-		return 'if(tfg>0){' + this.compile_dispatch(value, child[0], frame, stack, index) + this.compile_dispatch(value, child[1], frame, stack, index) + '}' + this.compile_dispatch(value, child[2], frame, stack, index)
+		return 'if(tfg>0){rax=ally_err;' + this.compile_dispatch(value, child[0], frame, stack, index) + this.compile_dispatch(value, child[1], frame, stack, index) + '}' + this.compile_dispatch(value, child[2], frame, stack, index)
 	}
 	compile_finally (value, child, frame, stack, index) {
 		return this.compile_dispatch(value, child[0], frame, stack, index) + this.compile_dispatch(value, child[1], frame, stack, index) + 'if(tfg<0)return rcx;'

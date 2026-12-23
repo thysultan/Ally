@@ -43,6 +43,8 @@ p64 rsp, rdp;
 i08 eax, ebx, ecx, edx;
 i64 nop;
 i64 rip;
+static j64 *ally_jmp = 0;
+static i64 ally_err = 0;
 
 // frame and stack
 static i64 arc;
@@ -852,6 +854,20 @@ static void out_value (i64 v) {
 	sb_value(&b, v);
 	for (i64 i = 0; i < b.len; i++) out_char(b.data[i]);
 	free(b.data);
+}
+
+void ally_throw (i64 val) {
+	if (ally_jmp) {
+		ally_err = val;
+		longjmp(*ally_jmp, 1);
+	}
+	sbuf b = {0};
+	sb_value(&b, val);
+	fprintf(stderr, "ally: uncaught throw: ");
+	for (i64 i = 0; i < b.len; i++) fputc((int)(b.data[i] < 128 ? b.data[i] : '?'), stderr);
+	fputc('\n', stderr);
+	free(b.data);
+	exit(1);
 }
 
 static i64 con_print (i64 arc, p64 arv, p64 art) {
