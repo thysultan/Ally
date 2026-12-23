@@ -2,7 +2,10 @@ import {Parser} from './Parser.js'
 
 export class Compiler extends Parser {
 	compile_program (value, child, frame, stack, index) {
-		return this.compile_assemble('main', this.compile_dispatch(value, child, null, stack, index), frame, stack, index)
+		var body = this.compile_dispatch(value, child, null, stack, index)
+		// top-level variables occupy the first slots of the global stack, the frame for calls starts after them
+		this.state_count += child.count
+		return this.compile_assemble('main', body, frame, stack, index)
 	}
 	/*
 	 * Dispatch
@@ -52,7 +55,8 @@ export class Compiler extends Parser {
 			case this.token_operator:
 				return this.compile_operator(child.props, child.child, frame, stack, index)
 			case this.token_expression:
-				return this.compile_children(child.props, child, frame, stack, child.count - child.stack)
+				// a call's arguments or an array's elements are counted by their children, declarations do not add to the count
+				return this.compile_children(child.props, child, frame, stack, child.props == this.token_membership ? child.child.length : child.count - child.stack)
 			default:
 				return this.compile_destruct(value, child, frame, stack, index)
 		}
@@ -111,7 +115,7 @@ export class Compiler extends Parser {
 		return 'any_to_key(rax,IS_SUB,&pax,pax,&nop,0,rdi-rsi-' + index + ');' + this.compile_identifier_property(value, child, frame, stack, index)
 	}
 	compile_identifier_property (value, child, frame, stack, index) {
-		return '*pax=rax;' + this.compile_literal_string(value, child.child, child, stack, index) + 'pax[rdi]=rax;'
+		return '*pax=rax;' + this.compile_key(child.child) + 'pax[rdi]=rax;'
 	}
 	/*
 	 * Literal
@@ -142,6 +146,10 @@ export class Compiler extends Parser {
 	}
 	compile_literal_number (value, child, frame, stack, index) {
 		return value > 0 ? 'rax=any_to_nod(' + child + ',' + value + ');' : 'rax=any_to_dec(' + child + ',' + value + ');'
+	}
+	// a property name as a string value, so that keys compare by content
+	compile_key (name) {
+		return this.compile_literal_string(this.token_string, name, null, null, 0) + this.compile_literal_string_object(name.length, null, null, null, 0)
 	}
 	compile_literal_string (value, child, frame, stack, index) {
 		return '{static s32 rbp=U"' + child + '";rax=any_to_i64(rbp);}'
@@ -497,7 +505,7 @@ export class Compiler extends Parser {
 	compile_operator_property (value, child, frame, stack, index) {
 		switch (child.token) {
 			case this.token_identifier:
-				return this.compile_literal_string(value, child.child, frame, stack, index)
+				return this.compile_key(child.child)
 			default:
 				return ''
 		}
@@ -605,13 +613,17 @@ export class Compiler extends Parser {
 		return this.compile_dispatch(value, child[0], frame, stack, index) + this.compile_dispatch(value, child[1], frame, stack, index) + 'if(tfg<0)return rcx;'
 	}
 	compile_imports (value, child, frame, stack, index) {
-		return '{p64 pbx=&are[' + frame.index + '];' + this.compile_imports_prologue(child, child[0], frame, stack, index) + 'rax=*pbx;' + this.compile_imports_epilogue(value, child[1], frame, stack, index) + '}'
+		return child[0].types == this.token_builtin ? this.compile_imports_builtin(value, child[1], frame, stack, index) : ''
 	}
-	compile_imports_prologue (value, child, frame, stack, index) {
-		return child.token == this.token_subroutine ? this.compile_children(this.token_subroutine, child, frame, stack, index) : ''
+	// import sys as {console}: each name in the pattern is bound to the builtin member of that name
+	compile_imports_builtin (value, child, frame, stack, index) {
+		return child.child.reduce((state, entry) => state + '{rax=' + this.compile_imports_member(entry.child) + ';' + this.compile_identifier(value, entry, frame, stack, entry.index) + '}', '')
 	}
-	compile_imports_epilogue (value, child, frame, stack, index) {
-		return child.token == this.token_subroutine ? this.compile_destruct(this.token_subroutine, child, frame, stack, index) : this.compile_dispatch(value, child, frame, stack, index)
+	compile_imports_member (name) {
+		switch (name) {
+			case 'console': return 'sys_console()'
+			default: return 'null'
+		}
 	}
 	compile_export (value, child, frame, stack, index) {
 		return '{' + this.compile_export_prologue(value, child, frame, stack, index) + this.compile_export_epilogue(value, child, frame, stack, index) + '}'

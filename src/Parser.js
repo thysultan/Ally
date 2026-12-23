@@ -378,19 +378,18 @@ export class Parser extends Lexer {
 					}
 				}
 				break
+			// import sys as {console}, import './file' as {name}
 			case this.token_import:
 				if (child = this.parse_next()) {
 					switch (child.token) {
 						case this.token_literal:
-							return this.parse_statement(value, value, [child, this.parse_expression(this.token_expression, value, [])])
 						case this.token_identifier:
-						case this.token_subroutine: this.parse_identifiee(value, child, right, props)
-							if (this.parse_next()?.props == this.token_from) {
+							if (this.parse_next()?.props == this.token_as) {
 								if (right = this.parse_next()) {
 									switch (right.token) {
-										case this.token_literal:
-										case this.token_identifier:
-											return this.parse_statement(value, value, [right, child])
+										case this.token_subroutine:
+											this.parse_identifiee(value, right, right, props)
+											return this.parse_statement(value, value, [this.parse_specifier(child), right])
 									}
 								}
 							}
@@ -665,36 +664,42 @@ export class Parser extends Lexer {
 		}
 	}
 	parse_export (value, child, frame, stack, index, count, state, scope) {
-		// top-level import only
+		// top-level export only
 		if (frame.frame) {
-			return this.parse_report('invalid export', entry)
+			return this.parse_report('invalid export', child)
 		}
 	}
 	parse_import (value, child, frame, stack, index, count, state, scope) {
 		// top-level import only
 		if (frame.frame) {
-			return this.parse_report('invalid import', entry)
+			return this.parse_report('invalid import', child)
 		}
 
-		// WIP mambo-jambo, passes an offset to parse_program to be used for offset where globals should be registered in the stack
-		for (var entry of child.child) {
-			switch (entry.token) {
-				case this.token_literal:
-					switch (entry.value) {
-						case this.token_string: index = child.index = this.state_files.indexOf(entry = child.child.join(''))
-							// if the file already exits exit early
-							if (index == -1) {// TODO: parse url
-								return fetch(this.state_files[index = child.index = this.state_queue++] = entry).then(response => response.text()).then(value => {
-									this.state_count += (child.child[0] = this.parse_program(this.state_count, this.lexer_open(value))).count
-								}).then(value => {
-									--this.state_queue || console.log('compile', child)
-								}).catch(value => {
-									this.parse_report(value, entry)
-								})
-							}
-					}
+		// builtin modules are bound by the compiler, nothing is loaded
+		if (child.child[0].types == this.token_builtin) {
+			for (var entry of child.child[1].child) {
+				if (entry.child != 'console') {
+					this.parse_report(`unknown sys member ${entry.child}`, entry)
+				}
 			}
+			return
 		}
+
+		return this.parse_report('file imports are not supported yet', child)
+	}
+	// a builtin module is an identifier, i.e sys. It becomes a literal marked as builtin.
+	parse_specifier (child) {
+		if (child.token == this.token_identifier) {
+			if (child.child != 'sys') {
+				this.parse_report(`unknown module ${child.child}`, child)
+			}
+			child.token = this.token_literal
+			child.value = this.token_string
+			child.types = this.token_builtin
+			child.child = [child.child]
+		}
+
+		return child
 	}
 	/*
 	 * Report

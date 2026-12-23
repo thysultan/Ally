@@ -22,6 +22,8 @@ export class Lexer {
 		this.token_statement = 4
 		this.token_identifier = 5
 		this.token_enviroment = 6
+		// marks an import specifier that names a builtin module (sys), see Parser.parse_specifier
+		this.token_builtin = 7
 		this.token_expression = 40
 		this.token_parameters = 41
 		this.token_membership = 91

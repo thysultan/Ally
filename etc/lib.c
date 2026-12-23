@@ -817,4 +817,77 @@ i64 key_of_obj (p64 obj, i64 i) {
 	return mem_to_get(obj, p64)[i];
 }
 
+// builtin sys module: console.print, console.write and console.clear write to standard output
+static void out_char (c32 ch) {
+	if (ch < 0x80) {
+		putchar((int)ch);
+	} else if (ch < 0x800) {
+		putchar(0xC0 | (ch >> 6));
+		putchar(0x80 | (ch & 0x3F));
+	} else if (ch < 0x10000) {
+		putchar(0xE0 | (ch >> 12));
+		putchar(0x80 | ((ch >> 6) & 0x3F));
+		putchar(0x80 | (ch & 0x3F));
+	} else {
+		putchar(0xF0 | (ch >> 18));
+		putchar(0x80 | ((ch >> 12) & 0x3F));
+		putchar(0x80 | ((ch >> 6) & 0x3F));
+		putchar(0x80 | (ch & 0x3F));
+	}
+}
+
+static void out_value (i64 v) {
+	sbuf b = {0};
+	sb_value(&b, v);
+	for (i64 i = 0; i < b.len; i++) out_char(b.data[i]);
+	free(b.data);
+}
+
+static i64 con_print (i64 arc, p64 arv, p64 art) {
+	for (i64 i = 0; i < arc; i++) {
+		if (i) putchar(' ');
+		out_value(arv[i]);
+	}
+	putchar('\n');
+	return IS_NIL;
+}
+
+static i64 con_write (i64 arc, p64 arv, p64 art) {
+	for (i64 i = 0; i < arc; i++) {
+		if (i) putchar(' ');
+		out_value(arv[i]);
+	}
+	return IS_NIL;
+}
+
+static i64 con_clear (i64 arc, p64 arv, p64 art) {
+	return IS_NIL;
+}
+
+// function object wrapping a native function
+static i64 fun_native (x64 native) {
+	p64 f = new_to_get(4, sizeof(i64));
+	fun_to_set(f, native);
+	return fun_to_any(f);
+}
+
+// the console object, created once: keys are the member names
+i64 sys_console (void) {
+	static i64 console = 0;
+	if (console) return console;
+	p64 obj = new_to_get(4, sizeof(i64));
+	p64 mem = new_to_get(6, sizeof(i64));
+	mem[0] = fun_native(con_print);
+	mem[1] = fun_native(con_write);
+	mem[2] = fun_native(con_clear);
+	mem[3] = mkcstr("print");
+	mem[4] = mkcstr("write");
+	mem[5] = mkcstr("clear");
+	len_to_set(obj, 3);
+	mem_to_set(obj, mem);
+	fun_to_set(obj, &fun_of_sub);
+	console = sub_to_any(obj);
+	return console;
+}
+
 #endif
