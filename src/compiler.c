@@ -365,11 +365,29 @@ static Text *compile_key (Text *name) {
 	return compile_literal_string(name);
 }
 
+/* Writes the literal's UTF-16 units as C: each surrogate becomes its own \x escape, so the C compiler
+   stores the pair as two units (a raw astral character would become one 32-bit code point). */
+static void put_literal_units (Buf *buf, Text *text) {
+	put(buf, "U\"");
+	for (int64_t i = 0; text && i < (int64_t)text->length; i++) {
+		uint16_t unit = text->units[i];
+		if (unit >= 0xD800 && unit <= 0xDFFF) {
+			char hex[16];
+			snprintf(hex, sizeof hex, "\" U\"\\x%04X\" U\"", (unsigned)unit);
+			put(buf, hex);
+		} else {
+			put_room(buf, 1);
+			buf->units[buf->length++] = unit;
+		}
+	}
+	put(buf, "\"");
+}
+
 static Text *compile_literal_string (Text *child) {
 	Buf buf = buf_new();
-	put(&buf, "{static c32 str[]=U\"");
-	put_text(&buf, child);
-	put(&buf, "\";static i64 rbp[4];fun_to_set(rbp,&fun_of_str);len_to_set(rbp,(i64)(sizeof(str)/sizeof(c32)-1));env_to_set(rbp,art);mem_to_set(rbp,str);rax=str_to_any(rbp);}");
+	put(&buf, "{static c32 str[]=");
+	put_literal_units(&buf, child);
+	put(&buf, ";static i64 rbp[4];fun_to_set(rbp,&fun_of_str);len_to_set(rbp,(i64)(sizeof(str)/sizeof(c32)-1));env_to_set(rbp,art);mem_to_set(rbp,str);rax=str_to_any(rbp);}");
 	return finish(&buf);
 }
 
@@ -722,6 +740,35 @@ static const TypeMethod type_methods[] = {
 	{token_string, "indexOf", "typ_str_indexOf"},
 	{token_string, "join", "typ_str_join"},
 	{token_string, "trim", "typ_str_trim"},
+	{token_string, "at", "typ_str_at"},
+	{token_string, "charAt", "typ_str_charAt"},
+	{token_string, "codePointAt", "typ_str_codePointAt"},
+	{token_string, "fromCodePoint", "typ_str_fromCodePoint"},
+	{token_string, "includes", "typ_str_includes"},
+	{token_string, "lastIndexOf", "typ_str_lastIndexOf"},
+	{token_string, "startsWith", "typ_str_startsWith"},
+	{token_string, "endsWith", "typ_str_endsWith"},
+	{token_string, "split", "typ_str_split"},
+	{token_string, "replace", "typ_str_replace"},
+	{token_string, "replaceAll", "typ_str_replaceAll"},
+	{token_string, "substring", "typ_str_substring"},
+	{token_string, "substr", "typ_str_substr"},
+	{token_string, "toLowerCase", "typ_str_toLowerCase"},
+	{token_string, "toUpperCase", "typ_str_toUpperCase"},
+	{token_string, "toLocaleLowerCase", "typ_str_toLocaleLowerCase"},
+	{token_string, "toLocaleUpperCase", "typ_str_toLocaleUpperCase"},
+	{token_string, "trimStart", "typ_str_trimStart"},
+	{token_string, "trimEnd", "typ_str_trimEnd"},
+	{token_string, "padStart", "typ_str_padStart"},
+	{token_string, "padEnd", "typ_str_padEnd"},
+	{token_string, "repeat", "typ_str_repeat"},
+	{token_string, "concat", "typ_str_concat"},
+	{token_string, "localeCompare", "typ_str_localeCompare"},
+	{token_string, "normalize", "typ_str_normalize"},
+	{token_string, "toString", "typ_str_toString"},
+	{token_string, "valueOf", "typ_str_valueOf"},
+	{token_string, "isWellFormed", "typ_str_isWellFormed"},
+	{token_string, "toWellFormed", "typ_str_toWellFormed"},
 };
 
 const char *type_method (int64_t type, Text *name) {

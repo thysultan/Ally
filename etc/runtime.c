@@ -1035,28 +1035,45 @@ i64 key_of_obj (p64 obj, i64 i, i64 v) {
 }
 
 // builtin sys module: console.print, console.write and console.clear write to standard output
-static void out_char (c32 ch) {
-	if (ch < 0x80) {
-		putchar((int)ch);
-	} else if (ch < 0x800) {
-		putchar(0xC0 | (ch >> 6));
-		putchar(0x80 | (ch & 0x3F));
-	} else if (ch < 0x10000) {
-		putchar(0xE0 | (ch >> 12));
-		putchar(0x80 | ((ch >> 6) & 0x3F));
-		putchar(0x80 | (ch & 0x3F));
-	} else {
-		putchar(0xF0 | (ch >> 18));
-		putchar(0x80 | ((ch >> 12) & 0x3F));
-		putchar(0x80 | ((ch >> 6) & 0x3F));
-		putchar(0x80 | (ch & 0x3F));
+// UTF-8 for UTF-16 units: a surrogate pair becomes one character, a lone surrogate becomes U+FFFD.
+// buf must hold at least 4 bytes per two units; returns the number of bytes written
+static size_t units_to_utf8 (const c32 *u, i64 n, char *buf) {
+	size_t len = 0;
+	for (i64 i = 0; i < n; i++) {
+		c32 cp = u[i];
+		if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < n && u[i + 1] >= 0xDC00 && u[i + 1] <= 0xDFFF) {
+			cp = 0x10000 + ((cp - 0xD800) << 10) + (u[i + 1] - 0xDC00);
+			i++;
+		} else if (cp >= 0xD800 && cp <= 0xDFFF) {
+			cp = 0xFFFD;
+		}
+		if (cp < 0x80) {
+			buf[len++] = (char)cp;
+		} else if (cp < 0x800) {
+			buf[len++] = (char)(0xC0 | (cp >> 6));
+			buf[len++] = (char)(0x80 | (cp & 0x3F));
+		} else if (cp < 0x10000) {
+			buf[len++] = (char)(0xE0 | (cp >> 12));
+			buf[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+			buf[len++] = (char)(0x80 | (cp & 0x3F));
+		} else {
+			buf[len++] = (char)(0xF0 | (cp >> 18));
+			buf[len++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+			buf[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+			buf[len++] = (char)(0x80 | (cp & 0x3F));
+		}
 	}
+	return len;
 }
+
 
 static void out_value (i64 v) {
 	sbuf b = {0};
 	sb_value(&b, v);
-	for (i64 i = 0; i < b.len; i++) out_char(b.data[i]);
+	char *buf = malloc((size_t)b.len * 4 + 1);
+	size_t len = units_to_utf8(b.data, b.len, buf);
+	fwrite(buf, 1, len, stdout);
+	free(buf);
 	free(b.data);
 }
 
@@ -1145,7 +1162,13 @@ static i64 mkutf8 (const unsigned char *bytes, size_t count) {
 		} else {
 			i += 1;
 		}
-		sb_push(&b, cp);
+		if (cp >= 0x10000) {
+			cp -= 0x10000;
+			sb_push(&b, (c32)(0xD800 + (cp >> 10)));
+			sb_push(&b, (c32)(0xDC00 + (cp & 0x3FF)));
+		} else {
+			sb_push(&b, cp);
+		}
 	}
 	i64 r = mkstr(b.data, b.len);
 	free(b.data);
@@ -1159,25 +1182,7 @@ static char *str_to_utf8 (i64 v, size_t *out_len) {
 	s32 mem = mem_to_get(obj, s32);
 	while (n > 0 && mem[n - 1] == 0) n--;
 	char *buf = malloc((size_t)n * 4 + 1);
-	size_t len = 0;
-	for (i64 i = 0; i < n; i++) {
-		c32 cp = mem[i];
-		if (cp < 0x80) {
-			buf[len++] = (char)cp;
-		} else if (cp < 0x800) {
-			buf[len++] = (char)(0xC0 | (cp >> 6));
-			buf[len++] = (char)(0x80 | (cp & 0x3F));
-		} else if (cp < 0x10000) {
-			buf[len++] = (char)(0xE0 | (cp >> 12));
-			buf[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-			buf[len++] = (char)(0x80 | (cp & 0x3F));
-		} else {
-			buf[len++] = (char)(0xF0 | (cp >> 18));
-			buf[len++] = (char)(0x80 | ((cp >> 12) & 0x3F));
-			buf[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-			buf[len++] = (char)(0x80 | (cp & 0x3F));
-		}
-	}
+	size_t len = units_to_utf8(mem, n, buf);
 	buf[len] = 0;
 	if (out_len) *out_len = len;
 	return buf;
@@ -1557,16 +1562,472 @@ i64 typ_str_join (i64 arc, p64 arv) {
 	return r;
 }
 
-// str.trim(s): removes leading and trailing ASCII whitespace
-i64 typ_str_trim (i64 arc, p64 arv) {
+// str.trim(s): removes leading and trailing whitespace (see typ_space)
+// whitespace as JavaScript defines it: ASCII controls and spaces, plus the Unicode space separators
+static int typ_space (c32 c) {
+	return c == ' ' || (c >= '\t' && c <= '\r') || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
+		c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF;
+}
+
+static i64 typ_trim (i64 arc, p64 arv, int start, int end) {
 	if (arc < 1 || !any_is_str(arv[0])) return IS_NIL;
 	p64 obj = str_obj(arv[0]);
 	i64 n = len_to_get(obj, i64);
 	s32 mem = mem_to_get(obj, s32);
 	i64 a = 0, b = n;
-	while (a < b && (mem[a] == ' ' || mem[a] == '\t' || mem[a] == '\n' || mem[a] == '\r' || mem[a] == '\v' || mem[a] == '\f')) a++;
-	while (b > a && (mem[b - 1] == ' ' || mem[b - 1] == '\t' || mem[b - 1] == '\n' || mem[b - 1] == '\r' || mem[b - 1] == '\v' || mem[b - 1] == '\f')) b--;
+	if (start) {
+		while (a < b && typ_space(mem[a])) a++;
+	}
+	if (end) {
+		while (b > a && typ_space(mem[b - 1])) b--;
+	}
 	return mkstr(mem + a, b - a);
+}
+
+// str.trim(s): removes leading and trailing whitespace
+i64 typ_str_trim (i64 arc, p64 arv) { return typ_trim(arc, arv, 1, 1); }
+
+// str.trimStart(s) and str.trimEnd(s): one side only
+i64 typ_str_trimStart (i64 arc, p64 arv) { return typ_trim(arc, arv, 1, 0); }
+i64 typ_str_trimEnd (i64 arc, p64 arv) { return typ_trim(arc, arv, 0, 1); }
+
+// the string helpers below share these pieces
+
+// characters of a string value, and their count
+static s32 typ_units (i64 v, i64 *n) {
+	p64 obj = str_obj(v);
+	*n = len_to_get(obj, i64);
+	return mem_to_get(obj, s32);
+}
+
+// clamps i into [0, n]
+static i64 typ_bound (i64 i, i64 n) {
+	return i < 0 ? 0 : i > n ? n : i;
+}
+
+// position of needle k (m units) in h (n units), searching from `from`; -1 when absent
+static i64 typ_find (s32 h, i64 n, s32 k, i64 m, i64 from) {
+	from = typ_bound(from, n);
+	for (i64 i = from; i + m <= n; i++) {
+		if (m == 0 || memcmp(h + i, k, (size_t)m * sizeof(c32)) == 0) return i;
+	}
+	return -1;
+}
+
+static void typ_put (sbuf *b, s32 src, i64 n) {
+	for (i64 i = 0; i < n; i++) sb_push(b, src[i]);
+}
+
+// finishes a buffer into a string value and frees it
+static i64 typ_done (sbuf *b) {
+	i64 r = mkstr(b->data, b->len);
+	free(b->data);
+	return r;
+}
+
+// true when the n units of s spell the ASCII text
+static int typ_is (s32 s, i64 n, const char *text) {
+	i64 m = (i64)strlen(text);
+	if (n != m) return 0;
+	for (i64 i = 0; i < n; i++) {
+		if (s[i] != (c32)(unsigned char)text[i]) return 0;
+	}
+	return 1;
+}
+
+// the upper bound on the units a single string method may build
+#define TYP_MAX_UNITS (1LL << 26)
+
+// str.at(s, i): the character at i, a negative i counts from the end; null when out of range
+i64 typ_str_at (i64 arc, p64 arv) {
+	i64 i, n;
+	if (arc < 1 || !any_is_str(arv[0]) || !typ_index(arc, arv, 1, 0, &i)) return IS_NIL;
+	s32 mem = typ_units(arv[0], &n);
+	if (i < 0) i += n;
+	if (i < 0 || i >= n) return IS_NIL;
+	return chr_to_any((i64)mem[i]);
+}
+
+// str.charAt(s, i = 0): the character at i, or "" when out of range (negative i is not from the end)
+i64 typ_str_charAt (i64 arc, p64 arv) {
+	i64 i, n;
+	if (arc < 1 || !any_is_str(arv[0]) || !typ_index(arc, arv, 1, 0, &i)) return IS_NIL;
+	s32 mem = typ_units(arv[0], &n);
+	if (i < 0 || i >= n) return mkstr(mem, 0);
+	return mkstr(mem + i, 1);
+}
+
+// str.codePointAt(s, i = 0): the code point starting at i (a surrogate pair counts as one), null when out of range
+i64 typ_str_codePointAt (i64 arc, p64 arv) {
+	i64 i, n;
+	if (arc < 1 || !any_is_str(arv[0]) || !typ_index(arc, arv, 1, 0, &i)) return IS_NIL;
+	s32 mem = typ_units(arv[0], &n);
+	if (i < 0 || i >= n) return IS_NIL;
+	c32 hi = mem[i];
+	if (hi >= 0xD800 && hi <= 0xDBFF && i + 1 < n && mem[i + 1] >= 0xDC00 && mem[i + 1] <= 0xDFFF) {
+		return any_to_dec(0x10000 + ((i64)(hi - 0xD800) << 10) + (mem[i + 1] - 0xDC00), 0);
+	}
+	return any_to_dec(hi, 0);
+}
+
+// str.fromCodePoint(cp, ...): a string of the given code points; null when one is not 0 to 0x10FFFF
+i64 typ_str_fromCodePoint (i64 arc, p64 arv) {
+	sbuf b = {0};
+	for (i64 i = 0; i < arc; i++) {
+		if (any_is_nan(arv[i])) {
+			free(b.data);
+			return IS_NIL;
+		}
+		i64 cp = dec_int(arv[i]);
+		if (cp < 0 || cp > 0x10FFFF) {
+			free(b.data);
+			return IS_NIL;
+		}
+		if (cp >= 0x10000) {
+			cp -= 0x10000;
+			sb_push(&b, (c32)(0xD800 + (cp >> 10)));
+			sb_push(&b, (c32)(0xDC00 + (cp & 0x3FF)));
+		} else {
+			sb_push(&b, (c32)cp);
+		}
+	}
+	return typ_done(&b);
+}
+
+// str.includes(s, needle, from = 0): true when needle occurs in s at or after from
+i64 typ_str_includes (i64 arc, p64 arv) {
+	i64 from, n, m;
+	if (arc < 2 || !any_is_str(arv[0]) || !any_is_str(arv[1]) || !typ_index(arc, arv, 2, 0, &from)) return IS_NIL;
+	s32 h = typ_units(arv[0], &n);
+	s32 k = typ_units(arv[1], &m);
+	return var_to_any(typ_find(h, n, k, m, from) >= 0);
+}
+
+// str.lastIndexOf(s, needle, from = length): the last position of needle at or before from, -1 when absent
+i64 typ_str_lastIndexOf (i64 arc, p64 arv) {
+	i64 from, n, m;
+	if (arc < 2 || !any_is_str(arv[0]) || !any_is_str(arv[1]) || !typ_index(arc, arv, 2, INT64_MAX, &from)) return IS_NIL;
+	s32 h = typ_units(arv[0], &n);
+	s32 k = typ_units(arv[1], &m);
+	for (i64 i = typ_bound(from, n - m); i >= 0; i--) {
+		if (m == 0 || memcmp(h + i, k, (size_t)m * sizeof(c32)) == 0) return any_to_dec(i, 0);
+	}
+	return any_to_dec(-1, 0);
+}
+
+// str.startsWith(s, prefix, pos = 0): true when s has prefix at pos
+i64 typ_str_startsWith (i64 arc, p64 arv) {
+	i64 pos, n, m;
+	if (arc < 2 || !any_is_str(arv[0]) || !any_is_str(arv[1]) || !typ_index(arc, arv, 2, 0, &pos)) return IS_NIL;
+	s32 h = typ_units(arv[0], &n);
+	s32 k = typ_units(arv[1], &m);
+	pos = typ_bound(pos, n);
+	return var_to_any(pos + m <= n && (m == 0 || memcmp(h + pos, k, (size_t)m * sizeof(c32)) == 0));
+}
+
+// str.endsWith(s, suffix, end = length): true when s has suffix ending at end
+i64 typ_str_endsWith (i64 arc, p64 arv) {
+	i64 end, n, m;
+	if (arc < 2 || !any_is_str(arv[0]) || !any_is_str(arv[1]) || !typ_index(arc, arv, 2, INT64_MAX, &end)) return IS_NIL;
+	s32 h = typ_units(arv[0], &n);
+	s32 k = typ_units(arv[1], &m);
+	end = typ_bound(end, n);
+	i64 start = end - m;
+	return var_to_any(start >= 0 && (m == 0 || memcmp(h + start, k, (size_t)m * sizeof(c32)) == 0));
+}
+
+// pieces of h split by the separator k, at most limit of them; with out == NULL only counts them
+static i64 typ_split (s32 h, i64 n, s32 k, i64 m, i64 limit, p64 out) {
+	i64 count = 0;
+	if (m == 0) {
+		for (i64 i = 0; i < n && count < limit; i++, count++) {
+			if (out) out[count] = mkstr(h + i, 1);
+		}
+		return count;
+	}
+	i64 start = 0;
+	while (count < limit) {
+		i64 at = typ_find(h, n, k, m, start);
+		i64 end = at < 0 ? n : at;
+		if (out) out[count] = mkstr(h + start, end - start);
+		count++;
+		if (at < 0) break;
+		start = at + m;
+	}
+	return count;
+}
+
+// str.split(s, sep, limit): the pieces of s between sep; with no string sep the whole string is one piece
+i64 typ_str_split (i64 arc, p64 arv) {
+	i64 n, limit;
+	if (arc < 1 || !any_is_str(arv[0]) || !typ_index(arc, arv, 2, 4294967295LL, &limit)) return IS_NIL;
+	limit = (i64)(uint32_t)limit;
+	s32 h = typ_units(arv[0], &n);
+	if (arc < 2 || !any_is_str(arv[1])) {
+		p64 one = mkarr_obj(limit > 0 ? 1 : 0);
+		if (limit > 0) mem_to_get(one, p64)[0] = mkstr(h, n);
+		return mem_to_any(one);
+	}
+	i64 m;
+	s32 k = typ_units(arv[1], &m);
+	i64 count = typ_split(h, n, k, m, limit, NULL);
+	p64 obj = mkarr_obj(count);
+	typ_split(h, n, k, m, limit, mem_to_get(obj, p64));
+	return mem_to_any(obj);
+}
+
+// str.replace(s, needle, with): replaces the first occurrence of needle; s unchanged when absent
+i64 typ_str_replace (i64 arc, p64 arv) {
+	i64 n, m, wn;
+	if (arc < 3 || !any_is_str(arv[0]) || !any_is_str(arv[1]) || !any_is_str(arv[2])) return IS_NIL;
+	s32 h = typ_units(arv[0], &n);
+	s32 k = typ_units(arv[1], &m);
+	s32 w = typ_units(arv[2], &wn);
+	i64 at = typ_find(h, n, k, m, 0);
+	if (at < 0) return mkstr(h, n);
+	sbuf b = {0};
+	typ_put(&b, h, at);
+	typ_put(&b, w, wn);
+	typ_put(&b, h + at + m, n - at - m);
+	return typ_done(&b);
+}
+
+// str.replaceAll(s, needle, with): replaces every occurrence; an empty needle goes between every character
+i64 typ_str_replaceAll (i64 arc, p64 arv) {
+	i64 n, m, wn;
+	if (arc < 3 || !any_is_str(arv[0]) || !any_is_str(arv[1]) || !any_is_str(arv[2])) return IS_NIL;
+	s32 h = typ_units(arv[0], &n);
+	s32 k = typ_units(arv[1], &m);
+	s32 w = typ_units(arv[2], &wn);
+	sbuf b = {0};
+	i64 last = 0, start = 0;
+	for (;;) {
+		i64 at = typ_find(h, n, k, m, start);
+		if (at < 0) break;
+		typ_put(&b, h + last, at - last);
+		typ_put(&b, w, wn);
+		last = at + m;
+		start = m == 0 ? at + 1 : at + m;
+		if (start > n) break;
+	}
+	typ_put(&b, h + last, n - last);
+	return typ_done(&b);
+}
+
+// str.substring(s, start = 0, end = length): the part between two positions, out-of-range positions are clamped
+i64 typ_str_substring (i64 arc, p64 arv) {
+	i64 n, a, b;
+	if (arc < 1 || !any_is_str(arv[0])) return IS_NIL;
+	s32 h = typ_units(arv[0], &n);
+	if (!typ_index(arc, arv, 1, 0, &a) || !typ_index(arc, arv, 2, n, &b)) return IS_NIL;
+	a = typ_bound(a, n);
+	b = typ_bound(b, n);
+	if (a > b) {
+		i64 t = a;
+		a = b;
+		b = t;
+	}
+	return mkstr(h + a, b - a);
+}
+
+// str.substr(s, start = 0, length = rest): length characters from start, a negative start counts from the end
+i64 typ_str_substr (i64 arc, p64 arv) {
+	i64 n, a, len;
+	if (arc < 1 || !any_is_str(arv[0])) return IS_NIL;
+	s32 h = typ_units(arv[0], &n);
+	if (!typ_index(arc, arv, 1, 0, &a) || !typ_index(arc, arv, 2, n, &len)) return IS_NIL;
+	a = typ_bound(a < 0 ? n + a : a, n);
+	len = typ_bound(len, n - a);
+	return mkstr(h + a, len);
+}
+
+// case mapping for Latin-1, Latin Extended-A, Greek and Cyrillic; other characters are unchanged
+static c32 typ_lower (c32 c) {
+	if (c >= 'A' && c <= 'Z') return c + 32;
+	if (c < 0x80) return c;
+	if (c >= 0xC0 && c <= 0xDE && c != 0xD7) return c + 32;
+	if (c >= 0x100 && c <= 0x12F && c % 2 == 0) return c + 1;
+	if (c >= 0x132 && c <= 0x137 && c % 2 == 0) return c + 1;
+	if (c >= 0x139 && c <= 0x148 && c % 2 == 1) return c + 1;
+	if (c >= 0x14A && c <= 0x177 && c % 2 == 0) return c + 1;
+	if (c == 0x178) return 0xFF;
+	if (c >= 0x179 && c <= 0x17E && c % 2 == 1) return c + 1;
+	if (c >= 0x391 && c <= 0x3A9 && c != 0x3A2) return c + 32;
+	if (c >= 0x400 && c <= 0x40F) return c + 80;
+	if (c >= 0x410 && c <= 0x42F) return c + 32;
+	return c;
+}
+
+static c32 typ_upper (c32 c) {
+	if (c >= 'a' && c <= 'z') return c - 32;
+	if (c < 0x80) return c;
+	if (c >= 0xE0 && c <= 0xFE && c != 0xF7) return c - 32;
+	if (c == 0xFF) return 0x178;
+	if (c == 0xB5) return 0x39C;
+	if (c == 0x131) return 'I';
+	if (c == 0x17F) return 'S';
+	if (c >= 0x101 && c <= 0x12F && c % 2 == 1) return c - 1;
+	if (c >= 0x133 && c <= 0x137 && c % 2 == 1) return c - 1;
+	if (c >= 0x13A && c <= 0x148 && c % 2 == 0) return c - 1;
+	if (c >= 0x14B && c <= 0x177 && c % 2 == 1) return c - 1;
+	if (c >= 0x17A && c <= 0x17E && c % 2 == 0) return c - 1;
+	if (c == 0x3C2) return 0x3A3;
+	if (c >= 0x3B1 && c <= 0x3C9) return c - 32;
+	if (c >= 0x430 && c <= 0x44F) return c - 32;
+	if (c >= 0x450 && c <= 0x45F) return c - 80;
+	return c;
+}
+
+static i64 typ_map (i64 arc, p64 arv, int upper) {
+	i64 n;
+	if (arc < 1 || !any_is_str(arv[0])) return IS_NIL;
+	s32 h = typ_units(arv[0], &n);
+	sbuf b = {0};
+	for (i64 i = 0; i < n; i++) {
+		if (upper && h[i] == 0xDF) {
+			sb_push(&b, 'S');
+			sb_push(&b, 'S');
+		} else {
+			sb_push(&b, upper ? typ_upper(h[i]) : typ_lower(h[i]));
+		}
+	}
+	return typ_done(&b);
+}
+
+// str.toLowerCase(s), str.toUpperCase(s) and their locale variants (the same mapping for every locale)
+i64 typ_str_toLowerCase (i64 arc, p64 arv) { return typ_map(arc, arv, 0); }
+i64 typ_str_toUpperCase (i64 arc, p64 arv) { return typ_map(arc, arv, 1); }
+i64 typ_str_toLocaleLowerCase (i64 arc, p64 arv) { return typ_map(arc, arv, 0); }
+i64 typ_str_toLocaleUpperCase (i64 arc, p64 arv) { return typ_map(arc, arv, 1); }
+
+// str.padStart(s, length, fill = " ") and str.padEnd(s, length, fill = " ")
+static i64 typ_pad (i64 arc, p64 arv, int start) {
+	i64 n, target, fm = 1;
+	if (arc < 1 || !any_is_str(arv[0])) return IS_NIL;
+	s32 h = typ_units(arv[0], &n);
+	if (!typ_index(arc, arv, 1, 0, &target)) return IS_NIL;
+	static c32 space[1] = {' '};
+	s32 fill = space;
+	if (arc >= 3 && !any_is_nil(arv[2])) {
+		if (!any_is_str(arv[2])) return IS_NIL;
+		fill = typ_units(arv[2], &fm);
+	}
+	if (target <= n || fm == 0) return mkstr(h, n);
+	i64 need = target - n;
+	if (need > TYP_MAX_UNITS) return IS_NIL;
+	sbuf b = {0};
+	if (!start) typ_put(&b, h, n);
+	for (i64 i = 0; i < need; i++) sb_push(&b, fill[i % fm]);
+	if (start) typ_put(&b, h, n);
+	return typ_done(&b);
+}
+
+i64 typ_str_padStart (i64 arc, p64 arv) { return typ_pad(arc, arv, 1); }
+i64 typ_str_padEnd (i64 arc, p64 arv) { return typ_pad(arc, arv, 0); }
+
+// str.repeat(s, count): s joined with itself count times; null when count is negative or too large
+i64 typ_str_repeat (i64 arc, p64 arv) {
+	i64 n, times;
+	if (arc < 1 || !any_is_str(arv[0]) || !typ_index(arc, arv, 1, 0, &times)) return IS_NIL;
+	if (times < 0) return IS_NIL;
+	s32 h = typ_units(arv[0], &n);
+	if (n == 0) return mkstr(h, 0);
+	if (times > TYP_MAX_UNITS / n) return IS_NIL;
+	sbuf b = {0};
+	for (i64 i = 0; i < times; i++) typ_put(&b, h, n);
+	return typ_done(&b);
+}
+
+// str.concat(s, ...): s followed by every argument; null when an argument is not a string
+i64 typ_str_concat (i64 arc, p64 arv) {
+	if (arc < 1) return IS_NIL;
+	sbuf b = {0};
+	for (i64 i = 0; i < arc; i++) {
+		if (!any_is_str(arv[i])) {
+			free(b.data);
+			return IS_NIL;
+		}
+		i64 n;
+		s32 h = typ_units(arv[i], &n);
+		typ_put(&b, h, n);
+	}
+	return typ_done(&b);
+}
+
+// str.localeCompare(a, b): -1, 0 or 1 by comparing code units (not locale collation)
+i64 typ_str_localeCompare (i64 arc, p64 arv) {
+	i64 n, m;
+	if (arc < 2 || !any_is_str(arv[0]) || !any_is_str(arv[1])) return IS_NIL;
+	s32 a = typ_units(arv[0], &n);
+	s32 b = typ_units(arv[1], &m);
+	for (i64 i = 0; i < n && i < m; i++) {
+		if (a[i] != b[i]) return any_to_dec(a[i] < b[i] ? -1 : 1, 0);
+	}
+	return any_to_dec(n < m ? -1 : n > m ? 1 : 0, 0);
+}
+
+// str.normalize(s, form = "NFC"): form must be NFC, NFD, NFKC or NFKD; s is returned unchanged
+// (no Unicode decomposition tables yet, so non-ASCII text is not normalized)
+i64 typ_str_normalize (i64 arc, p64 arv) {
+	i64 n, fm;
+	if (arc < 1 || !any_is_str(arv[0])) return IS_NIL;
+	s32 h = typ_units(arv[0], &n);
+	if (arc >= 2 && !any_is_nil(arv[1])) {
+		if (!any_is_str(arv[1])) return IS_NIL;
+		s32 f = typ_units(arv[1], &fm);
+		if (!typ_is(f, fm, "NFC") && !typ_is(f, fm, "NFD") && !typ_is(f, fm, "NFKC") && !typ_is(f, fm, "NFKD")) return IS_NIL;
+	}
+	return mkstr(h, n);
+}
+
+// str.toString(s) and str.valueOf(s): s itself
+i64 typ_str_toString (i64 arc, p64 arv) {
+	if (arc < 1 || !any_is_str(arv[0])) return IS_NIL;
+	return arv[0];
+}
+
+i64 typ_str_valueOf (i64 arc, p64 arv) { return typ_str_toString(arc, arv); }
+
+// str.isWellFormed(s): true when no surrogate is unpaired
+i64 typ_str_isWellFormed (i64 arc, p64 arv) {
+	i64 n;
+	if (arc < 1 || !any_is_str(arv[0])) return IS_NIL;
+	s32 h = typ_units(arv[0], &n);
+	for (i64 i = 0; i < n; i++) {
+		if (h[i] >= 0xD800 && h[i] <= 0xDBFF) {
+			if (i + 1 < n && h[i + 1] >= 0xDC00 && h[i + 1] <= 0xDFFF) {
+				i++;
+				continue;
+			}
+			return var_to_any(0);
+		}
+		if (h[i] >= 0xDC00 && h[i] <= 0xDFFF) return var_to_any(0);
+	}
+	return var_to_any(1);
+}
+
+// str.toWellFormed(s): replaces every unpaired surrogate with U+FFFD
+i64 typ_str_toWellFormed (i64 arc, p64 arv) {
+	i64 n;
+	if (arc < 1 || !any_is_str(arv[0])) return IS_NIL;
+	s32 h = typ_units(arv[0], &n);
+	sbuf b = {0};
+	for (i64 i = 0; i < n; i++) {
+		if (h[i] >= 0xD800 && h[i] <= 0xDBFF) {
+			if (i + 1 < n && h[i + 1] >= 0xDC00 && h[i + 1] <= 0xDFFF) {
+				sb_push(&b, h[i]);
+				sb_push(&b, h[i + 1]);
+				i++;
+			} else {
+				sb_push(&b, 0xFFFD);
+			}
+		} else if (h[i] >= 0xDC00 && h[i] <= 0xDFFF) {
+			sb_push(&b, 0xFFFD);
+		} else {
+			sb_push(&b, h[i]);
+		}
+	}
+	return typ_done(&b);
 }
 
 #endif
