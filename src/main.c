@@ -1,6 +1,6 @@
-/* allyc: the native driver, the port of ally.mjs build(). It compiles one Ally program to C in
- * <root>/build/<name>.c, then builds that C with cc into <root>/build/<name>. The messages, exit
- * codes, and executable names match ally.mjs. <root> is the parent of the directory holding allyc.
+/* allyc: the native driver. It compiles one Ally program to C in <root>/build/<name>.c, then builds
+ * that C with cc into <root>/build/<name>, and prints the executable path. <root> is the parent of
+ * the directory holding allyc.
  *
  *   allyc [--emit] [--name <name>] <file.ally>
  *
@@ -188,7 +188,7 @@ static Text read_source (const char *path) {
 	return text_trim(raw);
 }
 
-/* the loader for imports: the same as the state_loader in ally.mjs compile() */
+/* the loader for imports: resolves a spec against the importing file, adding .ally when needed */
 static Loaded load_module (Text *spec, Text *from) {
 	char *name = utf8_of(spec);
 	char *base = from ? dirname_of(utf8_of(from)) : cwd_path();
@@ -207,7 +207,7 @@ static Loaded load_module (Text *spec, Text *from) {
 
 /* ------------------------------------------------------------------ build */
 
-/* Runs cc with the arguments ally.mjs uses. Returns 0 when cc exits 0. Its stderr is returned in *errors. */
+/* Runs cc with the arguments the driver uses. Returns 0 when cc exits 0. Its stderr is returned in *errors. */
 static int run_cc (char *const argv[], char **errors) {
 	int pipefd[2];
 	if (pipe(pipefd) != 0) ally_fail();
@@ -242,7 +242,7 @@ static int run_cc (char *const argv[], char **errors) {
 	return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 1;
 }
 
-/* The steps of ally.mjs build(): write <build>/<stem>.c, then cc it into <build>/<stem>. */
+/* Writes <build>/<stem>.c, then cc it into <build>/<stem>. */
 static int build_program (const char *file, const char *name, const char *argv0, Text *code) {
 	char *root = dirname_of(dirname_of(executable_path(argv0)));
 	char *build = cat(root, "/build");
@@ -265,6 +265,7 @@ static int build_program (const char *file, const char *name, const char *argv0,
 		fprintf(stderr, "ally: C compilation failed for %s\n%s\n", file, errors);
 		return 1;
 	}
+	printf("%s\n", executable);
 	return 0;
 }
 
@@ -300,7 +301,7 @@ int main (int argc, char **argv) {
 	ally_init(&arena);
 	ally_source_name = file;
 
-	/* ally.mjs resolves the file first, and reports a missing one with the name as given */
+	/* the file is resolved first, and a missing one is reported with the name as given */
 	char *absolute = resolve_path(cwd_path(), file);
 	if (!exists(absolute)) {
 		fprintf(stderr, "ally: no such file: %s\n", file);
@@ -308,7 +309,7 @@ int main (int argc, char **argv) {
 	}
 	Text source = read_source(absolute);
 
-	/* the same settings as ally.mjs compile() */
+	/* the same settings the golden corpus was generated with */
 	state_files = texts_new();
 	state_count = 1024;
 	state_path = text_ascii(absolute);

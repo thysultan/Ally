@@ -38,7 +38,7 @@ function corpus () {
 	return programs.sort()
 }
 
-// The same settings ally.mjs compile() uses, so golden output matches what a user gets.
+// The settings the golden corpus was generated with, so golden output matches what a user gets.
 function compile (path) {
 	const compiler = new Compiler(readFileSync(path, 'utf8').trim())
 	compiler.state_count = 1024
@@ -110,7 +110,7 @@ function generated (path) {
 
 // Error fixtures are compiled through the CLI, so the golden is the message and exit status a user sees.
 function errors (path) {
-	const result = spawnSync(process.execPath, [join(root, 'ally.mjs'), relative(root, path)], {cwd: root, encoding: 'utf8'})
+	const result = spawnSync(join(root, 'build', 'allyc'), [relative(root, path)], {cwd: root, encoding: 'utf8'})
 	return `exit ${result.status}\n${result.stderr}${result.stdout}`
 }
 

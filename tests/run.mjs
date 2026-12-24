@@ -4,9 +4,17 @@ import {readFileSync, readdirSync, existsSync, statSync} from 'node:fs'
 import {join, relative, dirname} from 'node:path'
 import {spawnSync} from 'node:child_process'
 import {fileURLToPath} from 'node:url'
-import {build} from '../ally.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
+const allyc = join(here, '..', 'build', 'allyc')
+
+// Compiles file with build/allyc and returns the executable path. A failure throws the compiler's stderr.
+function build (file, name) {
+	const result = spawnSync(allyc, ['--name', name, file], {encoding: 'utf8'})
+	if (result.error) throw new Error(`ally: cannot run ${allyc} (run make -C src): ${result.error.message}`)
+	if (result.status !== 0) throw new Error(result.stderr.replace(/\n$/, ''))
+	return result.stdout.replace(/\n$/, '')
+}
 
 function find (dir) {
 	return readdirSync(dir).flatMap(entry => {
