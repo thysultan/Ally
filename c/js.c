@@ -1,4 +1,6 @@
 /* JavaScript-shaped helpers: truthiness, loose equality, ToInt32, arrays, strings, and nodes. */
+#include <limits.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,8 +13,15 @@ void js_init (Arena *arena) {
 	js_arena = arena;
 }
 
+const char *ally_source_name = "";
+
 void js_throw (const char *message) {
 	fprintf(stderr, "%s\n", message);
+	exit(1);
+}
+
+void js_fail (void) {
+	fprintf(stderr, "ally: syntax error in %s\n", ally_source_name);
 	exit(1);
 }
 
@@ -82,12 +91,12 @@ int32_t to_int32 (double d) {
 }
 
 Node *node_of (Value v) {
-	if (v.kind != K_NODE) js_throw("ally: TypeError: cannot read a property of a non-node");
+	if (v.kind != K_NODE) js_fail();
 	return v.as.o;
 }
 
 Arr *arr_of (Value v) {
-	if (v.kind != K_ARR) js_throw("ally: TypeError: expected an array");
+	if (v.kind != K_ARR) js_fail();
 	return v.as.a;
 }
 
@@ -207,4 +216,176 @@ Value lexer_node (Value token, Value value, Value props, Value child) {
 	node->frame = V_null();
 	node->scope = V_null();
 	return V_node(node);
+}
+
+int leq (Value a, Value b) {
+	if (a.kind == K_NUM) return veq_num(b, a.as.n);
+	if (b.kind == K_NUM) return veq_num(a, b.as.n);
+	if ((a.kind == K_UNDEF || a.kind == K_NULL) && (b.kind == K_UNDEF || b.kind == K_NULL)) return 1;
+	if (a.kind != b.kind) return 0;
+	switch (a.kind) {
+		case K_BOOL: return a.as.b == b.as.b;
+		case K_STR: return text_equal(a.as.s, b.as.s);
+		case K_NODE: return a.as.o == b.as.o;
+		case K_ARR: return a.as.a == b.as.a;
+		default: return 0;
+	}
+}
+
+int same (Value a, Value b) {
+	if (a.kind != b.kind) return 0;
+	switch (a.kind) {
+		case K_UNDEF:
+		case K_NULL: return 1;
+		case K_BOOL: return a.as.b == b.as.b;
+		case K_NUM: return a.as.n == b.as.n;
+		case K_STR: return text_equal(a.as.s, b.as.s);
+		case K_NODE: return a.as.o == b.as.o;
+		case K_ARR: return a.as.a == b.as.a;
+	}
+	return 0;
+}
+
+long long js_key (Value v) {
+	if (v.kind != K_NUM || isnan(v.as.n) || v.as.n != trunc(v.as.n)) return LLONG_MIN;
+	return (long long)v.as.n;
+}
+
+Value js_field (Value v, size_t offset) {
+	Node *n = node_opt(v);
+	return n ? *(Value *)((char *)n + offset) : V_undef();
+}
+
+Value js_index (Value v, double index) {
+	if (v.kind == K_UNDEF || v.kind == K_NULL) js_fail();
+	if (v.kind == K_ARR) return arr_get(v.as.a, index);
+	if (v.kind == K_STR) {
+		if (index < 0 || index >= (double)v.as.s->length || index != trunc(index)) return V_undef();
+		return V_str(text_make(v.as.s->units + (size_t)index, 1));
+	}
+	return V_undef();
+}
+
+Value js_length (Value v) {
+	if (v.kind == K_UNDEF || v.kind == K_NULL) js_fail();
+	if (v.kind == K_ARR) return V_num((double)v.as.a->length);
+	if (v.kind == K_STR) return V_num((double)v.as.s->length);
+	return V_undef();
+}
+
+/* JavaScript Number::toString(10), shortest round-trip digits */
+Text *num_text (double d) {
+	if (isnan(d)) return text_ascii("NaN");
+	if (d == 0) return text_ascii("0");
+	if (isinf(d)) return text_ascii(d < 0 ? "-Infinity" : "Infinity");
+	char buffer[64];
+	int precision = 1;
+	for (; precision <= 17; precision++) {
+		snprintf(buffer, sizeof buffer, "%.*e", precision - 1, fabs(d));
+		if (strtod(buffer, NULL) == fabs(d)) break;
+	}
+	/* buffer is d.ddde[+-]xx: collect the digits and the exponent */
+	char digits[32];
+	size_t count = 0;
+	char *at = buffer;
+	for (; *at && *at != 'e'; at++) {
+		if (*at >= '0' && *at <= '9') digits[count++] = *at;
+	}
+	int exponent = atoi(at + 1);
+	while (count > 1 && digits[count - 1] == '0') count--;
+	int n = exponent + 1; /* the decimal point sits after n digits */
+	int k = (int)count;
+	char out[128];
+	size_t length = 0;
+	if (d < 0) out[length++] = '-';
+	if (k <= n && n <= 21) {
+		for (int i = 0; i < k; i++) out[length++] = digits[i];
+		for (int i = 0; i < n - k; i++) out[length++] = '0';
+	} else if (0 < n && n <= 21) {
+		for (int i = 0; i < n; i++) out[length++] = digits[i];
+		out[length++] = '.';
+		for (int i = n; i < k; i++) out[length++] = digits[i];
+	} else if (-6 < n && n <= 0) {
+		out[length++] = '0';
+		out[length++] = '.';
+		for (int i = 0; i < -n; i++) out[length++] = '0';
+		for (int i = 0; i < k; i++) out[length++] = digits[i];
+	} else {
+		out[length++] = digits[0];
+		if (k > 1) {
+			out[length++] = '.';
+			for (int i = 1; i < k; i++) out[length++] = digits[i];
+		}
+		out[length++] = 'e';
+		out[length++] = n - 1 >= 0 ? '+' : '-';
+		length += (size_t)snprintf(out + length, sizeof out - length, "%d", abs(n - 1));
+	}
+	out[length] = 0;
+	return text_ascii(out);
+}
+
+static Text *array_join (Arr *arr) {
+	Text *joined = text_make(NULL, 0);
+	for (size_t i = 0; i < arr->length; i++) {
+		if (i) joined = text_concat(joined, text_ascii(","));
+		Value item = arr->items[i];
+		if (item.kind != K_UNDEF && item.kind != K_NULL) joined = text_concat(joined, to_str(item));
+	}
+	return joined;
+}
+
+Text *to_str (Value v) {
+	switch (v.kind) {
+		case K_UNDEF: return text_ascii("undefined");
+		case K_NULL: return text_ascii("null");
+		case K_BOOL: return text_ascii(v.as.b ? "true" : "false");
+		case K_NUM: return num_text(v.as.n);
+		case K_STR: return v.as.s;
+		case K_NODE: return text_ascii("[object Object]");
+		case K_ARR: return array_join(v.as.a);
+	}
+	return text_ascii("");
+}
+
+static double text_to_number (Text *s) {
+	size_t i = 0;
+	size_t end = s->length;
+	while (i < end && s->units[i] <= 32) i++;
+	while (end > i && s->units[end - 1] <= 32) end--;
+	if (i == end) return 0;
+	char buffer[128];
+	if (end - i >= sizeof buffer) return NAN;
+	for (size_t j = i; j < end; j++) {
+		if (s->units[j] > 127) return NAN;
+		buffer[j - i] = (char)s->units[j];
+	}
+	buffer[end - i] = 0;
+	char *stop = NULL;
+	double parsed = strtod(buffer, &stop);
+	return (stop && *stop == 0) ? parsed : NAN;
+}
+
+double to_num (Value v) {
+	switch (v.kind) {
+		case K_UNDEF: return NAN;
+		case K_NULL: return 0;
+		case K_BOOL: return v.as.b ? 1 : 0;
+		case K_NUM: return v.as.n;
+		case K_STR: return text_to_number(v.as.s);
+		case K_NODE: return NAN;
+		case K_ARR:
+			if (v.as.a->length == 0) return 0;
+			if (v.as.a->length == 1) return to_num(v.as.a->items[0]);
+			return NAN;
+	}
+	return NAN;
+}
+
+Value js_add (Value a, Value b) {
+	/* objects and arrays convert to strings first, so either side being a string makes the + a concatenation */
+	int stringy = a.kind == K_STR || b.kind == K_STR || a.kind == K_NODE || b.kind == K_NODE || a.kind == K_ARR || b.kind == K_ARR;
+	if (stringy) {
+		return V_str(text_concat(to_str(a), to_str(b)));
+	}
+	return V_num(to_num(a) + to_num(b));
 }

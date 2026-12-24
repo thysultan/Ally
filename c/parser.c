@@ -13,50 +13,8 @@
 
 /* ------------------------------------------------------------------ helpers */
 
-/* switch key: strict equality with integer case labels. Non-numbers match no case. */
-static long long sw (Value v) {
-	if (v.kind != K_NUM || isnan(v.as.n)) return LLONG_MIN;
-	return (long long)v.as.n;
-}
-
-/* a == b, JavaScript loose equality */
-static int leq (Value a, Value b) {
-	if (a.kind == K_NUM) return veq_num(b, a.as.n);
-	if (b.kind == K_NUM) return veq_num(a, b.as.n);
-	if ((a.kind == K_UNDEF || a.kind == K_NULL) && (b.kind == K_UNDEF || b.kind == K_NULL)) return 1;
-	if (a.kind != b.kind) return 0;
-	switch (a.kind) {
-		case K_BOOL: return a.as.b == b.as.b;
-		case K_STR: return text_equal(a.as.s, b.as.s);
-		case K_NODE: return a.as.o == b.as.o;
-		case K_ARR: return a.as.a == b.as.a;
-		default: return 0;
-	}
-}
-
-/* a === b, JavaScript strict equality */
-static int same (Value a, Value b) {
-	if (a.kind != b.kind) return 0;
-	switch (a.kind) {
-		case K_UNDEF:
-		case K_NULL: return 1;
-		case K_BOOL: return a.as.b == b.as.b;
-		case K_NUM: return a.as.n == b.as.n;
-		case K_STR: return text_equal(a.as.s, b.as.s);
-		case K_NODE: return a.as.o == b.as.o;
-		case K_ARR: return a.as.a == b.as.a;
-	}
-	return 0;
-}
-
-/* a field read through ?. : undefined when the base is undefined or null */
-static Value opt_field (Value v, size_t offset) {
-	Node *n = node_opt(v);
-	return n ? *(Value *)((char *)n + offset) : V_undef();
-}
-#define OPT(v, field) opt_field((v), offsetof(Node, field))
-
-/* a node, throwing like JavaScript when the base is not a node */
+#define sw(v) js_key(v)
+#define OPT(v, field) FIELD((v), field)
 #define GET(v) node_of(v)
 
 /* value.length through ?. for arrays and strings */
@@ -121,16 +79,24 @@ static void report_name (const char *prefix, Text *name) {
 	js_throw(buffer);
 }
 
-/* String.prototype.join('') on an array of strings */
+/* Array.prototype.join('') : undefined and null items are empty, other items are converted as String() does */
 static Text *join_text (Arr *items) {
-	for (size_t i = 0; i < items->length; i++) {
-		if (items->items[i].kind != K_STR) js_throw("ally: TypeError: join expects strings");
-	}
 	Text *joined = text_make(NULL, 0);
 	for (size_t i = 0; i < items->length; i++) {
-		joined = text_concat(joined, items->items[i].as.s);
+		Value item = items->items[i];
+		if (item.kind != K_UNDEF && item.kind != K_NULL) joined = text_concat(joined, to_str(item));
 	}
 	return joined;
+}
+
+/* a Text as a NUL-terminated UTF-8 string in the arena */
+static char *utf8_text (Text *text) {
+	unsigned char *bytes = NULL;
+	size_t count = text_to_utf8(js_arena, *text, &bytes);
+	char *out = arena_alloc(js_arena, count + 1);
+	memcpy(out, bytes, count);
+	out[count] = 0;
+	return out;
 }
 
 /* src/Lexer.js state_modules: builtin modules and their members */
@@ -1232,7 +1198,7 @@ static Value parse_identifiee (Value value, Value child, Value right, Value prop
 						}
 					}
 					/* the JavaScript reads `index` here, which is not defined in this function: a ReferenceError */
-					js_throw("ally: ReferenceError: index is not defined");
+					js_fail();
 					break;
 				}
 				case token_initialize:
@@ -1557,18 +1523,21 @@ static void parse_import (double value, Node *child, Node *frame) {
 	if (leq(spec->types, NUM(token_builtin))) {
 		Text *name = join_text(arr_of(spec->child));
 		Node *members = node_of(arr_get(arr_of(child->child), 1));
-		Arr *entries = NULL;
 		if (!leq(members->token, NUM(token_identifier))) {
-			entries = arr_of(members->child);
-		}
-		const char **known = module_members(name);
-		if (!known) {
-			js_throw("ally: TypeError: unknown builtin module");
-		}
-		for (size_t i = 0; entries && i < entries->length; i++) {
-			Node *entry = node_of(entries->items[i]);
-			if (!(entry->child.kind == K_STR && text_in_list(known, entry->child.as.s))) {
-				js_throw("ally: unknown builtin member");
+			Arr *entries = arr_of(members->child);
+			const char **known = module_members(name);
+			for (size_t i = 0; i < entries->length; i++) {
+				Node *entry = node_of(entries->items[i]);
+				/* this.state_modules[name] is undefined for an unknown module, so its includes() call throws */
+				if (!known) js_fail();
+				if (!(entry->child.kind == K_STR && text_in_list(known, entry->child.as.s))) {
+					/* unknown ${name} member ${entry.child} */
+					char *head = utf8_text(name);
+					char *tail = utf8_text(to_str(entry->child));
+					char *message = arena_alloc(js_arena, strlen(head) + strlen(tail) + 32);
+					snprintf(message, strlen(head) + strlen(tail) + 32, "ally: unknown %s member %s", head, tail);
+					js_throw(message);
+				}
 			}
 		}
 		return;

@@ -6,6 +6,7 @@
 #define ALLY_JS_H
 
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "ally.h"
@@ -65,6 +66,26 @@ int veq_num (Value v, double n);
 int truthy (Value v);
 /* Numeric value for switch and arithmetic. Non-numbers map to NaN, which no case matches. */
 double dbl (Value v);
+/* JavaScript equality: == (loose) and === (strict) */
+int leq (Value a, Value b);
+int same (Value a, Value b);
+/* switch key: an integer for numbers that are whole, LLONG_MIN for everything else (no case matches) */
+long long js_key (Value v);
+/* property read through ?. : undefined when the base is not a node */
+Value js_field (Value v, size_t offset);
+#define FIELD(v, name) js_field((v), offsetof(Node, name))
+/* property read that throws when the base is not a node, like a JavaScript `.` access */
+#define NFIELD(v, name) (node_of(v)->name)
+/* v[index] for arrays and strings; throws for undefined and null */
+Value js_index (Value v, double index);
+/* v.length for arrays and strings; throws for undefined and null, undefined for other values */
+Value js_length (Value v);
+/* ToString and ToNumber, and the + operator */
+Text *to_str (Value v);
+double to_num (Value v);
+Value js_add (Value a, Value b);
+/* String(number) */
+Text *num_text (double d);
 /* Converts to ToInt32, as the JavaScript << operator does. */
 int32_t to_int32 (double d);
 
@@ -97,8 +118,12 @@ Value lexer_node (Value token, Value value, Value props, Value child);
 void js_init (Arena *arena);
 extern Arena *js_arena;
 
-/* Throws a JavaScript-style error. The message is printed as ally: <message> and the process exits. */
+/* A SyntaxError from the JavaScript (parse_report): prints the message on its own line and exits 1. */
 void js_throw (const char *message);
+/* Any other JavaScript error (TypeError, ReferenceError, failed read): prints ally: syntax error in <file> and exits 1. */
+void js_fail (void);
+/* The program file as given on the command line, used by js_fail. */
+extern const char *ally_source_name;
 
 /* Lexer state, shared with the parser (src/Lexer.js state_*). */
 extern Text state_value;
@@ -119,6 +144,9 @@ extern Loaded (*state_loader) (Text *spec, Text *from);
 
 /* Parses the whole program and returns the top-level node (src/Parser.js parse_program). */
 Value parse_program (double value, Value child);
+
+/* Compiles the parsed program to C text (src/Compiler.js compile_program). */
+Text *compile_program (Value value, Value child, Value frame, Value stack, Value index);
 
 /* Lexer functions (src/Lexer.js), double-valued like their JavaScript counterparts. */
 double lexer_jump (double value);
