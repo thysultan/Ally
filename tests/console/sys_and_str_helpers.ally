@@ -5,5 +5,5 @@ var ok = write(dir + "/a.txt", "  hello  \n")
 console.print(mk, exists(dir), exists(dir + "/a.txt"), exists("/tmp/ally_nope_99999"))
 console.print(run("true"), run("false"))
 var parts = ["a", "b", 3]
-console.print(str.join(parts, "-"), str.join(parts), str.join([], ","), str.join(42))
+console.print(str.join(parts, "-"), str.join(parts), str.join(parts, 99), str.join([], ","), str.join(42))
 console.print(str.trim("  \t hi \n "), str.trim(read(dir + "/a.txt")), str.trim(99))

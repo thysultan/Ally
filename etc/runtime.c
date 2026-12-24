@@ -1537,8 +1537,7 @@ i64 typ_str_join (i64 arc, p64 arv) {
 	if (arc < 1 || !any_is_mem(arv[0])) return IS_NIL;
 	s32 sep = NULL;
 	i64 seplen = 0;
-	if (arc >= 2 && !any_is_nil(arv[1])) {
-		if (!any_is_str(arv[1])) return IS_NIL;
+	if (arc >= 2 && any_is_str(arv[1])) {
 		p64 sobj = str_obj(arv[1]);
 		sep = mem_to_get(sobj, s32);
 		seplen = len_to_get(sobj, i64);
