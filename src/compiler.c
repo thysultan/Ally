@@ -911,6 +911,14 @@ static Text *compile_operator_epilogue (int64_t value, Node *child, Node *frame,
 			put_text(&buf, compile_operator_dispatch(value, child, frame, stack, index));
 			return finish(&buf);
 		}
+		case token_iterable: {
+			Buf buf = buf_new();
+			put(&buf, "{");
+			put_text(&buf, compile_dispatch(value, child, frame, stack, index));
+			put(&buf, "}");
+			put_text(&buf, compile_operator_dispatch(value, child, frame, stack, index));
+			return finish(&buf);
+		}
 		default: {
 			Buf buf = buf_new();
 			put_text(&buf, compile_dispatch(value, child, frame, stack, index));
