@@ -59,11 +59,13 @@ static void report_name (const char *prefix, Text *name) {
 /* Builtin modules and their members. */
 static const char *sys_members[] = {"console", "args", "read", "write", "exit", "exists", "mkdir", "run", NULL};
 static const char *net_members[] = {"stringify", NULL};
+static const char *date_members[] = {"now", NULL};
 static const char *math_members[] = {"random", "abs", "ceil", "floor", "round", "sign", "trunc", "sqrt", "cbrt", "log", "cos", "cosh", "sin", "tan", "max", "min", "hypot", "acos", "acosh", "asin", "asinh", "atan", "atanh", "atan2", "clz32", "exp", "expm1", "fround", "imul", "log1p", "log2", "log10", "pow", "sinh", "tanh", "E", "LN10", "LN2", "LOG10E", "LOG2E", "PI", "SQRT1_2", "SQRT2", NULL};
 
 static const char **module_members (Text *name) {
 	if (text_eq(name, "sys")) return sys_members;
 	if (text_eq(name, "net")) return net_members;
+	if (text_eq(name, "date")) return date_members;
 	if (text_eq(name, "math")) return math_members;
 	return NULL;
 }

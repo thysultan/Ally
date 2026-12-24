@@ -552,6 +552,17 @@ console.clear(...arguments)
 console.yield(...arguments)
 ```
 
+### Date
+
+```
+import date as date
+// or: import date as {now}
+
+date.now() dec
+```
+
+`date.now()` returns the current time as whole milliseconds since the Unix epoch (1970-01-01T00:00:00Z).
+
 ### Math
 
 ```

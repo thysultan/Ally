@@ -2222,6 +2222,23 @@ i64 mod_net (void) {
 	return module;
 }
 
+// builtin date module: wall-clock time in milliseconds since the Unix epoch
+static i64 date_now (i64 arc, p64 arv, p64 art) {
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	i64 ms = (i64)ts.tv_sec * 1000 + (i64)(ts.tv_nsec / 1000000);
+	return any_to_dec(ms, 0);
+}
+
+i64 mod_date (void) {
+	static i64 module = 0;
+	if (module) return module;
+	static const char *names[] = {"now"};
+	static x64 natives[] = {date_now};
+	module = mod_object(1, names, natives);
+	return module;
+}
+
 // type helper methods: str.name(...) compiles to a direct call of typ_str_name(arc, arv), and each
 // checks its argument types first, returning null when they do not match
 

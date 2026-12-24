@@ -1,0 +1,7 @@
+import sys as {console}
+import date as date
+import date as {now}
+
+dec t0 = date.now()
+dec t1 = now()
+console.print(typeof t0, t0 > 1700000000000, t1 >= t0, t0 % 1 == 0)
