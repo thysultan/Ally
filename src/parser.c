@@ -551,7 +551,10 @@ static Node *parse_priority (int64_t value, Node *child, Node *right, int64_t pr
 			}
 			if (props == token_iterable && token_priority(token_generate) > token_priority(value)) {
 				Node *spread = parse_next();
-				Node *range = parse_operation(token_generate, list2(child, parse_dispatch(token_generate, parse_next(), token_expression)));
+				Node *end = parse_next();
+				/* a parenthesised end is taken as-is: a following { ... } belongs to the loop, not to (end) */
+				Node *endValue = end && end->token == token_expression ? end : parse_dispatch(token_generate, end, token_expression);
+				Node *range = parse_operation(token_generate, list2(child, endValue));
 				Node *res = value == token_membership ? parse_operation(props, list2(spread, range)) : range;
 				return parse_dispatch(value, res, props);
 			}

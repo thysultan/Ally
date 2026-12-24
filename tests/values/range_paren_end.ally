@@ -1,0 +1,13 @@
+import sys as {console}
+var s = "hello"
+var c = 0
+for var i of 0...(4) {
+	c += 1
+}
+for var i of 0...(sizeof s - 1) {
+	c += 1
+}
+for var j of (1)...(3) {
+	console.print(j)
+}
+console.print(c)
