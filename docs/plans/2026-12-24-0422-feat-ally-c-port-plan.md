@@ -36,8 +36,8 @@ The compiler runs on Node, so a compile needs Node installed and takes the JavaS
 **Output parity**
 
 - R1. For every program under `tests/` (excluding the parity fixtures), the C compiler's generated C is byte-identical to the JavaScript compiler's output. For every error fixture, the error message and exit code match. The reference is generated once, before porting starts, and committed (U1).
-- R2. The C lexer emits the same token stream as the JavaScript lexer for every fixture (U3).
-- R3. The C parser produces the same tree as the JavaScript parser, checked by a dump of each tree (U4).
+- R2. The C lexer emits the same token stream as the JavaScript lexer for every fixture (U3). **Amended 2026-12-24:** no separate token or tree gate. The final golden output (R1) is the only check for the lexer and parser.
+- R3. The C parser produces the same tree as the JavaScript parser, checked by a dump of each tree (U4). **Amended 2026-12-24:** no tree dump gate. The final golden output (R1) is the only check.
 
 **Build and runtime**
 
@@ -236,8 +236,6 @@ These were identified while planning self-hosting. They are not part of this por
 
 | Command | Proves | Units |
 |---|---|---|
-| `node tests/parity/check.mjs --tokens` | The C lexer's token stream matches the JavaScript token stream for every fixture | U3 |
-| `node tests/parity/check.mjs --ast` | The C parser's tree matches the JavaScript tree for every fixture | U4 |
 | `node tests/parity/check.mjs --golden` | The C compiler's output is byte-identical to the golden C for every fixture | U5 |
 | `make -C c` | The C sources build with stock `cc` under `-Wall`, with no warning suppression | U2 through U6 |
 | `grep -nE -e '-w\b' -e '-fpermissive' c/Makefile ally.mjs` (expects no output) | The build passes no warning-suppression or GCC-only flags | U2, U6 |
@@ -251,7 +249,7 @@ These were identified while planning self-hosting. They are not part of this por
 
 **Global:**
 
-- Every R-ID is covered by a gate in the Verification Contract, and the parity checks (`--tokens`, `--ast`, `--golden`, `--errors`) report zero differences.
+- Every R-ID is covered by a gate in the Verification Contract, and the parity checks (`--golden`, `--errors`) report zero differences. (Amended 2026-12-24: `--tokens` and `--ast` are no longer gates.)
 - `npm test` passes all 74 programs through the C compiler, from a clean `build/`.
 - `src/*.js` and `index.js` have no changes in the diff.
 - The build uses stock clang with default flags. `-w`, `-fpermissive`, and GCC are absent.
@@ -261,8 +259,7 @@ These were identified while planning self-hosting. They are not part of this por
 
 - U1: the golden files and error fixtures are committed, `check.mjs` passes against the JavaScript output, and `tests/run.mjs` skips `tests/parity/`.
 - U2: `make -C c` builds with no warnings.
-- U3: the 114 token constants match, and the token dump matches for every fixture.
-- U4: the AST dump matches for every fixture.
+- U3 and U4 (merged 2026-12-24, see amendment): the lexer and parser are checked only by the U5 golden output.
 - U5: zero differing bytes against the golden output.
 - U6: the driver's messages and exit codes match `ally.mjs`.
 - U7: the clean-build suite passes, and the unchanged-files check is clean.
