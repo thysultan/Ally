@@ -38,9 +38,9 @@ time('closure', () {
 
 time('array', () {
 	var items = []
-	for dec i = 0, i < 2000, i++ { items[i] = i * 2 }
+	for dec i = 0, i < 200000, i++ { items[i] = i * 2 }
 	dec sum = 0
-	for dec i = 0, i < 2000, i++ { sum += items[i] }
+	for dec i = 0, i < 200000, i++ { sum += items[i] }
 	return sum
 })
 
@@ -55,12 +55,20 @@ time('object', () {
 
 time('string', () {
 	str text = ''
-	for dec i = 0, i < 2000, i++ { text += 'x' }
+	for dec i = 0, i < 200000, i++ { text += 'x' }
 	return sizeof text
 })
 
 time('math', () {
 	dec sum = 0
 	for dec i = 1, i < 20000, i++ { sum += math.sqrt(i) }
+	return sum
+})
+
+time('dictionary', () {
+	var table = {}
+	for dec i = 0, i < 20000, i++ { table['k' + i] = i }
+	dec sum = 0
+	for dec i = 0, i < 20000, i++ { sum += table['k' + i] }
 	return sum
 })

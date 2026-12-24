@@ -123,10 +123,14 @@ static p64 are;
 #define true var_to_any(1)
 #define false var_to_any(0)
 
-// heap: one bump allocator over a 64 MB block. Nothing is freed.
-#define ALLY_HEAP_BYTES (64LL << 20)
+// heap: bump allocation from 64 MB chunks, with a dedicated chunk for any block too large to share one.
+// Nothing is freed. Each block is preceded by a 16-byte header: [0] its usable size in bytes and
+// [1] how many of those bytes a string buffer has handed out, so appends can extend it in place.
+#define ALLY_CHUNK_BYTES (64LL << 20)
 static p08 heap_top = 0;
 static p08 heap_end = 0;
+static struct { p08 start, end; } *heap_chunks = 0;
+static i64 heap_count = 0;
 static i64 dummy_slot;
 
 static void ally_fail (const char *msg) {
@@ -134,21 +138,55 @@ static void ally_fail (const char *msg) {
 	exit(1);
 }
 
+static p08 heap_chunk (i64 bytes) {
+	p08 start = malloc(bytes);
+	if (!start) ally_fail("out of memory");
+	if ((heap_count & (heap_count - 1)) == 0) {
+		heap_chunks = realloc(heap_chunks, (heap_count ? heap_count * 2 : 1) * sizeof *heap_chunks);
+		if (!heap_chunks) ally_fail("out of memory");
+	}
+	heap_chunks[heap_count].start = start;
+	heap_chunks[heap_count].end = start + bytes;
+	heap_count++;
+	return start;
+}
+
 p64 new_to_get (i64 count, i64 size) {
 	i64 bytes = count * size;
 	if (bytes < 32) bytes = 32;
 	bytes = (bytes + 15) & ~15LL;
-	if (!heap_top) {
-		heap_top = malloc(ALLY_HEAP_BYTES);
-		if (!heap_top) ally_fail("out of memory");
-		heap_end = heap_top + ALLY_HEAP_BYTES;
+	i64 need = bytes + 16;
+	p08 at;
+	if (need > ALLY_CHUNK_BYTES / 4) {
+		at = heap_chunk(need);
+	} else {
+		if (heap_end - heap_top < need) {
+			heap_top = heap_chunk(ALLY_CHUNK_BYTES);
+			heap_end = heap_top + ALLY_CHUNK_BYTES;
+		}
+		at = heap_top;
+		heap_top += need;
 	}
-	if (heap_end - heap_top < bytes) ally_fail("out of memory");
-	p64 block = (p64)heap_top;
-	heap_top += bytes;
+	p64 block = (p64)(at + 16);
+	block[-2] = bytes;
+	block[-1] = 0;
 	memset(block, 0, bytes);
 	return block;
 }
+
+// usable bytes of a heap block, 0 for anything else (null, static string literals, the stack)
+static i64 heap_size (const void *p) {
+	if (!p) return 0;
+	for (i64 i = heap_count - 1; i >= 0; i--) {
+		if ((p08)p > heap_chunks[i].start && (p08)p < heap_chunks[i].end) return ((p64)p)[-2];
+	}
+	return 0;
+}
+
+// An object's memory block of S bytes holds its values in [0, S/16) and its keys from S/16, so entry i
+// is value mem[i] with key sub_keys(mem)[i], and a key is appended without moving the others
+#define sub_cap(o) (mem_to_get(o, p64) ? mem_to_get(o, p64)[-2] / 16 : 0)
+static p64 sub_keys (p64 mem) { return mem ? mem + mem[-2] / 16 : mem; }
 
 p64 new_to_del (i64 rax, i64 rbx, p64 pax) {
 	return pax;
@@ -180,6 +218,7 @@ static i64 mkstr (const c32 *chars, i64 len) {
 	p64 obj = new_to_get(4, sizeof(i64));
 	s32 mem = (s32)new_to_get(len + 1, sizeof(c32));
 	if (len) memcpy(mem, chars, len * sizeof(c32));
+	((p64)mem)[-1] = len * (i64)sizeof(c32);
 	len_to_set(obj, len);
 	mem_to_set(obj, mem);
 	fun_to_set(obj, &fun_of_str);
@@ -885,11 +924,11 @@ static void sb_value (sbuf *b, i64 v) {
 		case IS_SUB: {
 			p64 obj = any_to_val(v, p64);
 			i64 len = len_to_get(obj, i64);
-			p64 mem = mem_to_get(obj, p64);
+			p64 mem = mem_to_get(obj, p64), keys = sub_keys(mem);
 			sb_push(b, '{');
 			for (i64 i = 0; i < len; i++) {
 				if (i) sb_push(b, ',');
-				sb_value(b, mem[len + i]);
+				sb_value(b, keys[i]);
 				sb_push(b, ':');
 				sb_value(b, mem[i]);
 			}
@@ -917,7 +956,44 @@ i64 any_to_str (i64 v) {
 }
 
 // concatenation of two values as strings
+// characters of a string value; a character is copied into one
+static s32 str_chars (i64 v, c32 *one, i64 *len) {
+	if (any_is_chr(v)) {
+		*one = (c32)(-any_to_val(v, i64));
+		*len = 1;
+		return one;
+	}
+	p64 obj = any_to_val(v, p64);
+	*len = len_to_get(obj, i64);
+	return mem_to_get(obj, s32);
+}
+
+// joins two strings. When a is the newest string in its heap buffer, b goes in place after it and the
+// result shares the buffer; a only ever reads its own prefix. Repeated += then costs amortized linear time.
+static i64 str_cat (i64 a, i64 b) {
+	c32 ca, cb;
+	i64 an, bn;
+	s32 am = str_chars(a, &ca, &an), bm = str_chars(b, &cb, &bn);
+	i64 total = an + bn, size = am == &ca ? 0 : heap_size(am);
+	s32 mem = am;
+	if (!size || ((p64)am)[-1] != an * (i64)sizeof(c32) || (total + 1) * (i64)sizeof(c32) > size) {
+		i64 cap = total * 2 + 1;
+		if (cap < 16) cap = 16;
+		mem = (s32)new_to_get(cap, sizeof(c32));
+		if (an) memcpy(mem, am, an * sizeof(c32));
+	}
+	if (bn) memmove(mem + an, bm, bn * sizeof(c32));
+	mem[total] = 0;
+	((p64)mem)[-1] = total * (i64)sizeof(c32);
+	p64 obj = new_to_get(4, sizeof(i64));
+	len_to_set(obj, total);
+	mem_to_set(obj, mem);
+	fun_to_set(obj, &fun_of_str);
+	return str_to_any(obj);
+}
+
 i64 any_to_seq (i64 a, i64 b) {
+	if (any_is_str(a) && any_is_str(b)) return str_cat(a, b);
 	sbuf s = {0};
 	sb_value(&s, a);
 	sb_value(&s, b);
@@ -1036,10 +1112,10 @@ static int val_deq (i64 a, i64 b) {
 		p64 x = any_to_val(a, p64), y = any_to_val(b, p64);
 		i64 n = len_to_get(x, i64);
 		if (n != len_to_get(y, i64)) return 0;
-		p64 mx = mem_to_get(x, p64), my = mem_to_get(y, p64);
+		p64 mx = mem_to_get(x, p64), my = mem_to_get(y, p64), kx = sub_keys(mx), ky = sub_keys(my);
 		for (i64 i = 0; i < n; i++) {
 			i64 j = 0;
-			while (j < n && !val_eq(mx[n + i], my[n + j])) j++;
+			while (j < n && !val_eq(kx[i], ky[j])) j++;
 			if (j == n || !val_deq(mx[i], my[j])) return 0;
 		}
 		return 1;
@@ -1202,9 +1278,9 @@ i64 any_to_map (i64 a, i64 b) {
 	if (any_is_sub(a)) {
 		p64 obj = any_to_val(a, p64);
 		i64 n = len_to_get(obj, i64);
-		p64 mem = mem_to_get(obj, p64);
+		p64 keys = sub_keys(mem_to_get(obj, p64));
 		p64 out = mkarr_obj(n);
-		for (i64 i = 0; i < n; i++) mem_to_get(out, p64)[i] = mem[n + i];
+		for (i64 i = 0; i < n; i++) mem_to_get(out, p64)[i] = keys[i];
 		return mem_to_any(out);
 	}
 	if (any_is_mem(a)) {
@@ -1232,6 +1308,7 @@ i64 any_to_tof (i64 a, i64 b) {
 }
 
 // membership and classes
+static i64 obj_find (p64 obj, i64 key);
 i64 any_to_has (i64 a, i64 b) {
 	if (any_is_str(b)) {
 		if (!any_is_str(a)) return var_to_any(0);
@@ -1252,13 +1329,7 @@ i64 any_to_has (i64 a, i64 b) {
 		for (i64 i = 0; i < n; i++) if (val_eq(a, mem[i])) return var_to_any(1);
 		return var_to_any(0);
 	}
-	if (any_is_sub(b)) {
-		p64 obj = any_to_val(b, p64);
-		i64 n = len_to_get(obj, i64);
-		p64 mem = mem_to_get(obj, p64);
-		for (i64 i = 0; i < n; i++) if (val_eq(a, mem[n + i])) return var_to_any(1);
-		return var_to_any(0);
-	}
+	if (any_is_sub(b)) return var_to_any(obj_find(any_to_val(b, p64), a) >= 0);
 	return var_to_any(0);
 }
 
@@ -1306,32 +1377,32 @@ void any_to_ext (p64 sub, i64 sup_val) {
 	i64 n = len_to_get(sub, i64);
 	i64 m = len_to_get(sup, i64);
 	if (!m) return;
-	p64 smem = mem_to_get(sub, p64);
-	p64 pmem = mem_to_get(sup, p64);
+	p64 smem = mem_to_get(sub, p64), skeys = sub_keys(smem);
+	p64 pmem = mem_to_get(sup, p64), pkeys = sub_keys(pmem);
 	i64 add = 0;
 	for (i64 j = 0; j < m; j++) {
 		int found = 0;
 		for (i64 i = 0; i < n; i++) {
-			if (val_eq(pmem[m + j], smem[n + i])) { found = 1; break; }
+			if (val_eq(pkeys[j], skeys[i])) { found = 1; break; }
 		}
 		if (!found) add++;
 	}
 	if (!add) return;
 	i64 total = n + add;
-	p64 nmem = new_to_get(total * 2, sizeof(i64));
+	p64 nmem = new_to_get(total * 2, sizeof(i64)), nkeys = sub_keys(nmem);
 	for (i64 i = 0; i < n; i++) {
 		nmem[i] = smem[i];
-		nmem[total + i] = smem[n + i];
+		nkeys[i] = skeys[i];
 	}
 	i64 k = n;
 	for (i64 j = 0; j < m; j++) {
 		int found = 0;
 		for (i64 i = 0; i < n; i++) {
-			if (val_eq(pmem[m + j], smem[n + i])) { found = 1; break; }
+			if (val_eq(pkeys[j], skeys[i])) { found = 1; break; }
 		}
 		if (!found) {
 			nmem[k] = pmem[j];
-			nmem[total + k] = pmem[m + j];
+			nkeys[k] = pkeys[j];
 			k++;
 		}
 	}
@@ -1339,24 +1410,102 @@ void any_to_ext (p64 sub, i64 sup_val) {
 	len_to_set(sub, total);
 }
 
-// set key to val on an object, appending the key when it is new; returns the object length
+// hash consistent with val_eq: numbers by value (trailing zeros stripped), strings by content,
+// anything else by identity
+static u64 key_hash (i64 key) {
+	u64 h;
+	if (!any_is_nan(key)) {
+		__int128 c = dec_c(key);
+		i64 e = dec_e(key);
+		if (c == 0) return 0x9e3779b97f4a7c15ULL;
+		while (c % 10 == 0 && e < 127) { c /= 10; e++; }
+		h = (u64)(i64)c * 0x9e3779b97f4a7c15ULL ^ (u64)(e + 128) * 0xc2b2ae3d27d4eb4fULL;
+	} else if (any_is_str(key)) {
+		c32 one;
+		i64 n;
+		s32 s = str_chars(key, &one, &n);
+		h = 1469598103934665603ULL;
+		for (i64 i = 0; i < n; i++) { h ^= s[i]; h *= 1099511628211ULL; }
+	} else {
+		h = (u64)key * 0x9e3779b97f4a7c15ULL;
+	}
+	return h ^ (h >> 31);
+}
+
+// Objects of OBJ_INDEXED entries or more keep a hash index of key positions, pointed to by their memory
+// block's header word and extended as entries are appended (positions never move). Layout:
+// [0] entries covered, [1] slot mask, [2] count of positions whose key was still raw 0 when indexed
+// (-1 when more than OBJ_ZEROS), then those positions, then the slots (position + 1, 0 when empty).
+// A literal can index before all its keys are written, so those positions are re-checked on a miss.
+#define OBJ_INDEXED 8
+#define OBJ_ZEROS 8
+
+static p64 obj_index (p64 mem, i64 n) {
+	p64 idx = (p64)mem[-1], keys = sub_keys(mem);
+	if (!idx || idx[0] > n || idx[1] + 1 < n * 2) {
+		i64 slots = 16;
+		while (slots < n * 4) slots *= 2;
+		idx = new_to_get(3 + OBJ_ZEROS + slots, sizeof(i64));
+		idx[1] = slots - 1;
+		mem[-1] = (i64)idx;
+	}
+	for (; idx[0] < n; idx[0]++) {
+		i64 pos = idx[0], key = keys[pos];
+		if (key == 0 && idx[2] >= 0) {
+			if (idx[2] == OBJ_ZEROS) idx[2] = -1;
+			else idx[3 + idx[2]++] = pos;
+		}
+		u64 h = key_hash(key) & (u64)idx[1];
+		while (idx[3 + OBJ_ZEROS + h]) h = (h + 1) & (u64)idx[1];
+		idx[3 + OBJ_ZEROS + h] = pos + 1;
+	}
+	return idx;
+}
+
+// position of key among an object's entries, -1 when absent
+static i64 obj_find (p64 obj, i64 key) {
+	i64 n = len_to_get(obj, i64);
+	p64 mem = mem_to_get(obj, p64), keys = sub_keys(mem);
+	p64 idx = n >= OBJ_INDEXED && heap_size(mem) ? obj_index(mem, n) : 0;
+	if (!idx || idx[2] < 0) {
+		for (i64 i = 0; i < n; i++) if (val_eq(key, keys[i])) return i;
+		return -1;
+	}
+	i64 found = -1;
+	for (u64 h = key_hash(key) & (u64)idx[1]; idx[3 + OBJ_ZEROS + h]; h = (h + 1) & (u64)idx[1]) {
+		i64 pos = idx[3 + OBJ_ZEROS + h] - 1;
+		if (val_eq(key, keys[pos])) { found = pos; break; }
+	}
+	for (i64 z = 0; z < idx[2]; z++) {
+		i64 pos = idx[3 + z];
+		if ((found < 0 || pos < found) && val_eq(key, keys[pos])) found = pos;
+	}
+	return found;
+}
+
+// set key to val on an object, appending the key when it is new; returns the object length.
+// A full memory block is replaced by one twice the size
 static i64 obj_put (p64 obj, i64 key, i64 val) {
 	i64 n = len_to_get(obj, i64);
+	i64 at = obj_find(obj, key);
 	p64 mem = mem_to_get(obj, p64);
-	for (i64 i = 0; i < n; i++) {
-		if (val_eq(key, mem[n + i])) {
-			mem[i] = val;
-			return n;
+	if (at >= 0) {
+		mem[at] = val;
+		return n;
+	}
+	if (n + 1 > sub_cap(obj)) {
+		i64 cap = (n + 1) * 2;
+		if (cap < 4) cap = 4;
+		p64 grown = new_to_get(cap * 2, sizeof(i64)), keys = sub_keys(mem), gkeys = sub_keys(grown);
+		for (i64 i = 0; i < n; i++) {
+			grown[i] = mem[i];
+			gkeys[i] = keys[i];
 		}
+		mem_to_set(obj, grown);
+		mem = grown;
 	}
-	p64 grown = new_to_get((n + 1) * 2, sizeof(i64));
-	for (i64 i = 0; i < n; i++) {
-		grown[i] = mem[i];
-		grown[n + 1 + i] = mem[n + i];
-	}
-	grown[n] = val;
-	grown[n + 1 + n] = key;
-	mem_to_set(obj, grown);
+	mem[n] = val;
+	sub_keys(mem)[n] = key;
 	len_to_set(obj, n + 1);
 	return n + 1;
 }
@@ -1373,14 +1522,12 @@ i64 any_to_dic (p64 obj, i64 pair) {
 // when writable is non-zero and the key is absent, appends the key with null and points *slot at it
 i64 any_to_key (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 unused_rsi, i64 writable) {
 	if (!obj) obj = any_to_obj(container, 1);
-	i64 n = len_to_get(obj, i64);
-	p64 mem = mem_to_get(obj, p64);
-	for (i64 i = 0; i < n; i++) {
-		if (val_eq(key, mem[n + i])) {
-			*pos = i;
-			*slot = &mem[i];
-			return mem[i];
-		}
+	i64 at = obj_find(obj, key);
+	if (at >= 0) {
+		p64 mem = mem_to_get(obj, p64);
+		*pos = at;
+		*slot = &mem[at];
+		return mem[at];
 	}
 	if (writable) {
 		i64 len = obj_put(obj, key, IS_NIL);
@@ -1423,11 +1570,17 @@ i64 any_to_idx (i64 index, i64 container, p64 *slot, p64 writable) {
 			*slot = &dummy_slot;
 			return IS_NIL;
 		}
-		p64 old = mem_to_get(obj, p64);
-		p64 grown = new_to_get(i + 1, sizeof(i64));
-		for (i64 k = 0; k < n; k++) grown[k] = old[k];
-		for (i64 k = n; k <= i; k++) grown[k] = IS_NIL;
-		mem_to_set(obj, grown);
+		p64 mem = mem_to_get(obj, p64);
+		if (i >= heap_size(mem) / (i64)sizeof(i64)) {
+			i64 cap = heap_size(mem) / (i64)sizeof(i64) * 2;
+			if (cap < i + 1) cap = i + 1;
+			if (cap < 8) cap = 8;
+			p64 grown = new_to_get(cap, sizeof(i64));
+			for (i64 k = 0; k < n; k++) grown[k] = mem[k];
+			mem_to_set(obj, grown);
+			mem = grown;
+		}
+		for (i64 k = n; k <= i; k++) mem[k] = IS_NIL;
 		len_to_set(obj, i + 1);
 	}
 	p64 mem = mem_to_get(obj, p64);
@@ -1510,8 +1663,8 @@ i64 any_to_sat (i64 src, p64 obj) {
 	if (!any_is_sub(src)) return len_to_get(obj, i64);
 	p64 s = any_to_val(src, p64);
 	i64 m = len_to_get(s, i64);
-	p64 smem = mem_to_get(s, p64);
-	for (i64 i = 0; i < m; i++) obj_put(obj, smem[m + i], smem[i]);
+	p64 smem = mem_to_get(s, p64), skeys = sub_keys(smem);
+	for (i64 i = 0; i < m; i++) obj_put(obj, skeys[i], smem[i]);
 	return len_to_get(obj, i64);
 }
 
@@ -1522,11 +1675,11 @@ i64 any_to_rst (i64 src, p64 keys, i64 n) {
 	if (any_is_sub(src)) {
 		p64 s = any_to_val(src, p64);
 		i64 m = len_to_get(s, i64);
-		p64 smem = mem_to_get(s, p64);
+		p64 smem = mem_to_get(s, p64), skeys = sub_keys(smem);
 		for (i64 i = 0; i < m; i++) {
 			i64 skip = 0;
-			for (i64 k = 0; k < n; k++) if (val_eq(smem[m + i], keys[k])) skip = 1;
-			if (!skip) obj_put(out, smem[m + i], smem[i]);
+			for (i64 k = 0; k < n; k++) if (val_eq(skeys[i], keys[k])) skip = 1;
+			if (!skip) obj_put(out, skeys[i], smem[i]);
 		}
 	}
 	return sub_to_any(out);
@@ -1544,7 +1697,7 @@ i64 any_to_sep (i64 a, i64 b) {
 
 // for-in yields the keys of an object or the indexes of an array, for-of yields the values
 i64 key_in_obj (p64 obj, i64 i, i64 v) {
-	return any_is_sub(v) ? mem_to_get(obj, p64)[len_to_get(obj, i64) + i] : any_to_dec(i, 0);
+	return any_is_sub(v) ? sub_keys(mem_to_get(obj, p64))[i] : any_to_dec(i, 0);
 }
 
 i64 key_of_obj (p64 obj, i64 i, i64 v) {
@@ -1641,13 +1794,13 @@ i64 sys_console (void) {
 	static i64 console = 0;
 	if (console) return console;
 	p64 obj = new_to_get(4, sizeof(i64));
-	p64 mem = new_to_get(6, sizeof(i64));
+	p64 mem = new_to_get(6, sizeof(i64)), keys = sub_keys(mem);
 	mem[0] = fun_native(con_print);
 	mem[1] = fun_native(con_write);
 	mem[2] = fun_native(con_clear);
-	mem[3] = mkcstr("print");
-	mem[4] = mkcstr("write");
-	mem[5] = mkcstr("clear");
+	keys[0] = mkcstr("print");
+	keys[1] = mkcstr("write");
+	keys[2] = mkcstr("clear");
 	len_to_set(obj, 3);
 	mem_to_set(obj, mem);
 	fun_to_set(obj, &fun_of_sub);
@@ -1795,7 +1948,7 @@ i64 mod_sys (void) {
 	static i64 module = 0;
 	if (module) return module;
 	p64 obj = new_to_get(4, sizeof(i64));
-	p64 mem = new_to_get(16, sizeof(i64));
+	p64 mem = new_to_get(16, sizeof(i64)), keys = sub_keys(mem);
 	mem[0] = sys_console();
 	mem[1] = sys_args();
 	mem[2] = fun_native(&sys_read);
@@ -1804,14 +1957,14 @@ i64 mod_sys (void) {
 	mem[5] = fun_native(&sys_exists);
 	mem[6] = fun_native(&sys_mkdir);
 	mem[7] = fun_native(&sys_run);
-	mem[8] = mkcstr("console");
-	mem[9] = mkcstr("args");
-	mem[10] = mkcstr("read");
-	mem[11] = mkcstr("write");
-	mem[12] = mkcstr("exit");
-	mem[13] = mkcstr("exists");
-	mem[14] = mkcstr("mkdir");
-	mem[15] = mkcstr("run");
+	keys[0] = mkcstr("console");
+	keys[1] = mkcstr("args");
+	keys[2] = mkcstr("read");
+	keys[3] = mkcstr("write");
+	keys[4] = mkcstr("exit");
+	keys[5] = mkcstr("exists");
+	keys[6] = mkcstr("mkdir");
+	keys[7] = mkcstr("run");
 	len_to_set(obj, 8);
 	mem_to_set(obj, mem);
 	fun_to_set(obj, &fun_of_sub);
@@ -1822,10 +1975,10 @@ i64 mod_sys (void) {
 // an object of n native functions keyed by name
 static i64 mod_object (i64 n, const char **names, x64 *natives) {
 	p64 obj = new_to_get(4, sizeof(i64));
-	p64 mem = new_to_get(n * 2, sizeof(i64));
+	p64 mem = new_to_get(n * 2, sizeof(i64)), keys = sub_keys(mem);
 	for (i64 i = 0; i < n; i++) {
 		mem[i] = fun_native(natives[i]);
-		mem[n + i] = mkcstr(names[i]);
+		keys[i] = mkcstr(names[i]);
 	}
 	len_to_set(obj, n);
 	mem_to_set(obj, mem);
@@ -1858,11 +2011,28 @@ static i64 math_ceil (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return dec_round
 static i64 math_round (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return dec_round_mode(arv[0], 3); }
 static i64 math_sign (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return dec_pack(dec_c(arv[0]) > 0 ? 1 : dec_c(arv[0]) < 0 ? -1 : 0, 0); }
 
+// square root rounded once into DEC64 using 128-bit integers: the coefficient is scaled to 36 or 37
+// digits with an even exponent, so the integer root has 18 or 19 digits and a nonzero remainder becomes
+// a sticky digit below them
+static i64 dec_sqrt (i64 v) {
+	__int128 c = dec_c(v);
+	i64 e = dec_e(v);
+	if (c < 0) return IS_NIL;
+	if (c == 0) return any_to_dec(0, 0);
+	u128 n = (u128)c;
+	const u128 low = (u128)10000000000000000000ULL * 10000000000000000ULL;
+	while (n < low) { n *= 10; e--; }
+	if (e & 1) { n *= 10; e--; }
+	u128 r = (u128)sqrt((f64)n);
+	for (int i = 0; i < 2; i++) r = (r + n / r) / 2;
+	while (r * r > n) r--;
+	while ((r + 1) * (r + 1) <= n) r++;
+	return dec_pack((__int128)(r * 10 + (r * r != n)), e / 2 - 1);
+}
+
 static i64 math_sqrt (i64 arc, p64 arv, p64 art) {
 	MATH_ARG(1);
-	wd x = wd_from_dec(arv[0]);
-	if (x.c < 0) return IS_NIL;
-	return wd_to_dec(wd_sqrt(x));
+	return dec_sqrt(arv[0]);
 }
 
 static i64 math_cbrt (i64 arc, p64 arv, p64 art) {
@@ -2124,7 +2294,7 @@ i64 mod_math (void) {
 	p64 mem = new_to_get(n * 2, sizeof(i64));
 	for (i64 i = 0; i < fns; i++) mem[i] = fun_native(natives[i]);
 	for (i64 i = 0; i < consts; i++) mem[fns + i] = wd_to_dec(wd_text(math_constants[i]));
-	for (i64 i = 0; i < n; i++) mem[n + i] = mkcstr(names[i]);
+	for (i64 i = 0; i < n; i++) sub_keys(mem)[i] = mkcstr(names[i]);
 	len_to_set(obj, n);
 	mem_to_set(obj, mem);
 	fun_to_set(obj, &fun_of_sub);
@@ -2193,7 +2363,7 @@ static void sb_json (sbuf *b, i64 v, int depth) {
 				if (any_is_nan(mem[i]) && any_to_tag(mem[i], i64) == IS_FUN) continue;
 				if (!first) sb_push(b, ',');
 				first = 0;
-				sb_json_str(b, mem[len + i]);
+				sb_json_str(b, sub_keys(mem)[i]);
 				sb_push(b, ':');
 				sb_json(b, mem[i], depth + 1);
 			}

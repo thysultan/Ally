@@ -310,7 +310,7 @@ static Text *compile_identifier_property (Node *child) {
 	if (text_eq(name, "super")) put(&buf, "rax=_sup;");
 	put(&buf, "*pax=rax;");
 	put_text(&buf, compile_key(name));
-	put(&buf, "pax[rdi]=rax;");
+	put(&buf, "pax[sub_cap(art)]=rax;");
 	return finish(&buf);
 }
 
