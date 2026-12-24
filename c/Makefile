@@ -3,7 +3,7 @@ CC ?= cc
 CFLAGS ?= -std=c11 -Wall -Wextra -O2
 ROOT := $(abspath ..)
 BUILD := $(ROOT)/build
-SOURCES := main.c js.c lexer.c parser.c compiler.c text.c
+SOURCES := main.c lexer.c parser.c compiler.c text.c
 OBJECTS := $(SOURCES:%.c=$(BUILD)/obj/%.o)
 
 all: $(BUILD)/allyc

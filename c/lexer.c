@@ -3,16 +3,16 @@
 #include <math.h>
 #include <string.h>
 
-#include "js.h"
+#include "ally.h"
 
 Text state_value;
-Value state_child;
+Node *state_child = NULL;
 double state_token = 1;
 long state_index = 0;
 double state_caret = 0;
-double state_count = 0;
+int64_t state_count = 0;
 Text *state_path = NULL;
-Arr *state_files = NULL;
+TextList *state_files = NULL;
 Loaded (*state_loader) (Text *spec, Text *from) = NULL;
 
 /* charCodeAt(i): NaN past either end, like JavaScript. */
@@ -106,18 +106,18 @@ double lexer_sign (double value) {
 	return ((value == 33 || value == 37 || value == 38 || value == 94 || value == 124 || value == 126) || (value > 41 && value < 48) || (value > 57 && value < 65)) ? 1 : 0;
 }
 
-Value lexer_next_get (void) {
+Node *lexer_next_get (void) {
 	return state_child;
 }
 
-Value lexer_next_set (Value value) {
+Node *lexer_next_set (Node *value) {
 	state_child = value;
 	return value;
 }
 
 void lexer_open (Text *value) {
 	state_value = *value;
-	state_child = V_null();
+	state_child = NULL;
 	state_token = 1;
 	state_index = 0;
 }
@@ -269,7 +269,7 @@ double lexer_hexadecimal (double value) {
 	return value;
 }
 
-double lexer_template (double value, double index_start, Arr *props) {
+double lexer_template (double value, double index_start, TextList *props) {
 	double index = index_start;
 	while (lexer_char(0)) {
 		if (lexer_scan() == value || value < 0) {
@@ -281,13 +281,13 @@ double lexer_template (double value, double index_start, Arr *props) {
 			double start = index;
 			index = (double)state_index;
 			Text *head = lexer_subs(start, lexer_move(index));
-			arr_push(props, V_str(text_concat(head, text_ascii("\\"))));
+			texts_push(props, text_concat(head, text_ascii("\\")));
 		} else if (scanned == 10) {
 			/* \n */
 			double start = index;
 			index = (double)state_index;
 			Text *head = lexer_subs(start, lexer_move(index));
-			arr_push(props, V_str(text_concat(head, text_ascii("\\n\\"))));
+			texts_push(props, text_concat(head, text_ascii("\\n\\")));
 		} else if (scanned == 64) {
 			/* @ */
 			if (lexer_look(1) == 40) {
@@ -305,7 +305,7 @@ double lexer_template (double value, double index_start, Arr *props) {
 	}
 
 	double end = lexer_move((double)state_index);
-	arr_push(props, V_str(lexer_subs(index, end)));
+	texts_push(props, lexer_subs(index, end));
 	index = end;
 	return value;
 }
@@ -343,10 +343,9 @@ double lexer_operator (double value, double index, double props) {
 	return value;
 }
 
-/* Token table (src/Lexer.js token_priority). Undefined props arrive as NaN and take the default. */
-double token_priority (double value) {
-	if (isnan(value)) return 32;
-	switch ((long long)value) {
+/* Token table (src/Lexer.js token_priority). */
+double token_priority (int64_t value) {
+	switch (value) {
 		case token_expression:
 		case token_membership:
 		case token_subroutine:
@@ -442,7 +441,7 @@ double token_priority (double value) {
 }
 
 /* Right associative operators: a = b = c is a = (b = c). */
-int token_rightward (double value) {
+int token_rightward (int64_t value) {
 	switch ((long long)token_priority(value)) {
 		case 10:
 		case 11:
@@ -455,9 +454,8 @@ int token_rightward (double value) {
 	}
 }
 
-double token_identity (double value) {
-	if (isnan(value)) return token_identifier;
-	switch ((long long)value) {
+int64_t token_identity (int64_t value) {
+	switch (value) {
 		case token_integer:
 		case token_character:
 		case token_decimal:
@@ -509,9 +507,8 @@ double token_identity (double value) {
 	}
 }
 
-double token_identify (double value) {
-	if (isnan(value)) return value;
-	switch ((long long)value) {
+int64_t token_identify (int64_t value) {
+	switch (value) {
 		case token_is:
 			return token_compare;
 		case token_or:
@@ -525,9 +522,8 @@ double token_identify (double value) {
 	}
 }
 
-double token_property (double value) {
-	if (isnan(value)) return 0;
-	switch ((long long)value) {
+int64_t token_property (int64_t value) {
+	switch (value) {
 		case token_properties:
 		case token_properties_optional:
 			return 1;
@@ -536,9 +532,8 @@ double token_property (double value) {
 	}
 }
 
-double token_argument (double value) {
-	if (isnan(value)) return 2;
-	switch ((long long)value) {
+int64_t token_argument (int64_t value) {
+	switch (value) {
 		case token_void:
 		case token_yield:
 		case token_keyof:
@@ -557,13 +552,8 @@ double token_argument (double value) {
 	}
 }
 
-/* token_assignee: src/Lexer.js lists token_assignment_bitwise, which is never defined, so
- * JavaScript matches it against undefined. Undefined arrives here as a non-number. */
-int token_assignee (Value value) {
-	if (value.kind != K_NUM) {
-		return value.kind == K_UNDEF;
-	}
-	switch ((long long)value.as.n) {
+int token_assignee (int64_t value) {
+	switch (value) {
 		case token_assignment:
 		case token_assignment_addition:
 		case token_assignment_subtract:

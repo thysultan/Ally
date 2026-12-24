@@ -23,7 +23,7 @@
 #include <mach-o/dyld.h>
 #endif
 
-#include "js.h"
+#include "ally.h"
 
 extern char **environ;
 
@@ -31,7 +31,7 @@ extern char **environ;
 
 static char *cat (const char *a, const char *b) {
 	size_t la = strlen(a);
-	char *out = arena_alloc(js_arena, la + strlen(b) + 1);
+	char *out = arena_alloc(ally_arena, la + strlen(b) + 1);
 	memcpy(out, a, la);
 	strcpy(out + la, b);
 	return out;
@@ -40,8 +40,8 @@ static char *cat (const char *a, const char *b) {
 /* a Text as a NUL-terminated UTF-8 string in the arena */
 static char *utf8_of (Text *text) {
 	unsigned char *bytes = NULL;
-	size_t count = text_to_utf8(js_arena, *text, &bytes);
-	char *out = arena_alloc(js_arena, count + 1);
+	size_t count = text_to_utf8(ally_arena, *text, &bytes);
+	char *out = arena_alloc(ally_arena, count + 1);
 	memcpy(out, bytes, count);
 	out[count] = 0;
 	return out;
@@ -60,7 +60,7 @@ static int is_file (const char *path) {
 /* path.resolve for an absolute path: removes '.', '..', and repeated slashes */
 static char *normalize (const char *path) {
 	size_t length = strlen(path);
-	char *copy = arena_alloc(js_arena, length + 1);
+	char *copy = arena_alloc(ally_arena, length + 1);
 	memcpy(copy, path, length + 1);
 	char *segments[4096];
 	size_t count = 0;
@@ -72,7 +72,7 @@ static char *normalize (const char *path) {
 		}
 		segments[count++] = token;
 	}
-	char *out = arena_alloc(js_arena, length + 2);
+	char *out = arena_alloc(ally_arena, length + 2);
 	size_t used = 0;
 	out[used++] = '/';
 	for (size_t i = 0; i < count; i++) {
@@ -96,7 +96,7 @@ static char *dirname_of (const char *path) {
 	const char *slash = strrchr(path, '/');
 	if (!slash || slash == path) return cat("/", "");
 	size_t length = (size_t)(slash - path);
-	char *out = arena_alloc(js_arena, length + 1);
+	char *out = arena_alloc(ally_arena, length + 1);
 	memcpy(out, path, length);
 	out[length] = 0;
 	return out;
@@ -104,7 +104,7 @@ static char *dirname_of (const char *path) {
 
 static char *cwd_path (void) {
 	char buffer[PATH_MAX];
-	if (!getcwd(buffer, sizeof buffer)) js_fail();
+	if (!getcwd(buffer, sizeof buffer)) ally_fail();
 	return cat(buffer, "");
 }
 
@@ -123,7 +123,7 @@ static char *executable_path (const char *argv0) {
 	}
 #endif
 	if (realpath(argv0, resolved)) return cat(resolved, "");
-	js_fail();
+	ally_fail();
 	return NULL;
 }
 
@@ -141,7 +141,7 @@ static char *default_name (const char *file) {
 		}
 	}
 	if (dot && named_before) length = (size_t)(dot - base);
-	char *out = arena_alloc(js_arena, length + 1);
+	char *out = arena_alloc(ally_arena, length + 1);
 	memcpy(out, base, length);
 	out[length] = 0;
 	return out;
@@ -149,8 +149,8 @@ static char *default_name (const char *file) {
 
 /* name.replace(/[^A-Za-z0-9_-]/g, '_') over UTF-16 code units, so each unit outside the set becomes one '_' */
 static char *stem_of (const char *name) {
-	Text units = text_from_utf8(js_arena, (const unsigned char *)name, strlen(name));
-	char *out = arena_alloc(js_arena, units.length + 1);
+	Text units = text_from_utf8(ally_arena, (const unsigned char *)name, strlen(name));
+	char *out = arena_alloc(ally_arena, units.length + 1);
 	for (size_t i = 0; i < units.length; i++) {
 		uint16_t unit = units.units[i];
 		int keep = (unit >= 'A' && unit <= 'Z') || (unit >= 'a' && unit <= 'z') || (unit >= '0' && unit <= '9') || unit == '_' || unit == '-';
@@ -172,7 +172,7 @@ static int read_file (const char *path, unsigned char **bytes, size_t *count) {
 		fclose(file);
 		return 0;
 	}
-	unsigned char *buffer = arena_alloc(js_arena, size > 0 ? (size_t)size : 1);
+	unsigned char *buffer = arena_alloc(ally_arena, size > 0 ? (size_t)size : 1);
 	*count = fread(buffer, 1, (size_t)size, file);
 	fclose(file);
 	*bytes = buffer;
@@ -183,8 +183,8 @@ static int read_file (const char *path, unsigned char **bytes, size_t *count) {
 static Text read_source (const char *path) {
 	unsigned char *bytes = NULL;
 	size_t count = 0;
-	if (!is_file(path) || !read_file(path, &bytes, &count)) js_fail();
-	Text raw = text_from_utf8(js_arena, bytes, count);
+	if (!is_file(path) || !read_file(path, &bytes, &count)) ally_fail();
+	Text raw = text_from_utf8(ally_arena, bytes, count);
 	return text_trim(raw);
 }
 
@@ -197,7 +197,7 @@ static Loaded load_module (Text *spec, Text *from) {
 	if (!exists(target) && !(length >= 5 && strcmp(target + length - 5, ".ally") == 0)) {
 		target = cat(target, ".ally");
 	}
-	if (!exists(target)) js_throw(cat("ally: missing module ", name));
+	if (!exists(target)) ally_error(cat("ally: missing module ", name));
 	Loaded loaded;
 	loaded.path = text_ascii(target);
 	Text trimmed = read_source(target);
@@ -210,7 +210,7 @@ static Loaded load_module (Text *spec, Text *from) {
 /* Runs cc with the arguments ally.mjs uses. Returns 0 when cc exits 0. Its stderr is returned in *errors. */
 static int run_cc (char *const argv[], char **errors) {
 	int pipefd[2];
-	if (pipe(pipefd) != 0) js_fail();
+	if (pipe(pipefd) != 0) ally_fail();
 	posix_spawn_file_actions_t actions;
 	posix_spawn_file_actions_init(&actions);
 	posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
@@ -253,9 +253,9 @@ static int build_program (const char *file, const char *name, const char *argv0,
 
 	mkdir(build, 0777);
 	unsigned char *out = NULL;
-	size_t out_count = text_to_utf8(js_arena, *code, &out);
+	size_t out_count = text_to_utf8(ally_arena, *code, &out);
 	FILE *written = fopen(source, "wb");
-	if (!written) js_fail();
+	if (!written) ally_fail();
 	fwrite(out, 1, out_count, written);
 	fclose(written);
 
@@ -297,7 +297,7 @@ int main (int argc, char **argv) {
 
 	Arena arena;
 	arena_init(&arena, (size_t)256 * 1024 * 1024);
-	js_init(&arena);
+	ally_init(&arena);
 	ally_source_name = file;
 
 	/* ally.mjs resolves the file first, and reports a missing one with the name as given */
@@ -309,18 +309,17 @@ int main (int argc, char **argv) {
 	Text source = read_source(absolute);
 
 	/* the same settings as ally.mjs compile() */
-	state_files = arr_new();
+	state_files = texts_new();
 	state_count = 1024;
 	state_path = text_ascii(absolute);
 	state_loader = load_module;
 	lexer_open(&source);
-	Value program = parse_program(0, V_null());
-	/* compile_program(0, program, null, [], 0) */
-	Text *code = compile_program(V_num(0), program, V_null(), V_arr(arr_new()), V_num(0));
+	Node *program = parse_program(0, NULL);
+	Text *code = compile_program(0, program, NULL, 0, 0);
 
 	if (emit) {
 		unsigned char *out = NULL;
-		size_t out_count = text_to_utf8(js_arena, *code, &out);
+		size_t out_count = text_to_utf8(ally_arena, *code, &out);
 		fwrite(out, 1, out_count, stdout);
 		return 0;
 	}

@@ -1,105 +1,62 @@
-/* Port of src/Parser.js. Function names match the JavaScript. Where the JavaScript evaluates
- * several calls in one expression, each call is sequenced into a temporary in the same order,
- * because C leaves argument evaluation order unspecified. Only the parts of the tree that the
- * compiler reads are kept; see js.h. */
-#include <limits.h>
-#include <stddef.h>
+/* Parser: recursive-descent + precedence-climbing parser and scope verifier. */
 #include <stdio.h>
 #include <string.h>
 
-#include "js.h"
+#include "ally.h"
 
-#define TOKEN_SUPER (-678666376LL) /* token_hash('super'), the binding injected into subclass bodies */
+#define TOKEN_SUPER (-678666376LL) /* token_hash("super") */
 
 /* ------------------------------------------------------------------ helpers */
 
-#define sw(v) js_key(v)
-#define OPT(v, field) FIELD((v), field)
-#define GET(v) node_of(v)
-
-/* value.length through ?. for arrays and strings */
-static Value opt_length (Value v) {
-	if (v.kind == K_ARR) return V_num((double)v.as.a->length);
-	if (v.kind == K_STR) return V_num((double)v.as.s->length);
-	return V_undef();
+static NodeList *list0 (void) {
+	return nodes_new();
 }
 
-/* token_property / token_priority / token_argument take a number, and undefined arrives as NaN */
-static int is_property (Value v) {
-	return token_property(dbl(v)) != 0;
+static NodeList *list1 (Node *a) {
+	NodeList *list = nodes_new();
+	nodes_push(list, a);
+	return list;
 }
 
-static Value arr1 (Value a) {
-	Arr *arr = arr_new();
-	arr_push(arr, a);
-	return V_arr(arr);
+static NodeList *list2 (Node *a, Node *b) {
+	NodeList *list = nodes_new();
+	nodes_push(list, a);
+	nodes_push(list, b);
+	return list;
 }
 
-static Value arr2 (Value a, Value b) {
-	Arr *arr = arr_new();
-	arr_push(arr, a);
-	arr_push(arr, b);
-	return V_arr(arr);
+static NodeList *list3 (Node *a, Node *b, Node *c) {
+	NodeList *list = nodes_new();
+	nodes_push(list, a);
+	nodes_push(list, b);
+	nodes_push(list, c);
+	return list;
 }
 
-static Value arr3 (Value a, Value b, Value c) {
-	Arr *arr = arr_new();
-	arr_push(arr, a);
-	arr_push(arr, b);
-	arr_push(arr, c);
-	return V_arr(arr);
-}
-
-static Value arr0 (void) {
-	return V_arr(arr_new());
-}
-
-/* child.child.push(value) for a node's child array */
-static void push (Value array, Value value) {
-	arr_push(arr_of(array), value);
-}
-
-/* src/Parser.js parse_report: throws an error with the message ally: <message> */
-static void report (const char *message) {
-	char buffer[512];
-	snprintf(buffer, sizeof buffer, "ally: %s", message);
-	js_throw(buffer);
-}
-
-/* report with an identifier name appended, i.e `unknown module ${name}` */
-static void report_name (const char *prefix, Text *name) {
-	unsigned char *bytes = NULL;
-	size_t count = text_to_utf8(js_arena, *name, &bytes);
-	size_t prefix_length = strlen(prefix);
-	char *buffer = arena_alloc(js_arena, prefix_length + count + 16);
-	memcpy(buffer, "ally: ", 6);
-	memcpy(buffer + 6, prefix, prefix_length);
-	memcpy(buffer + 6 + prefix_length, bytes, count);
-	buffer[6 + prefix_length + count] = 0;
-	js_throw(buffer);
-}
-
-/* Array.prototype.join('') : undefined and null items are empty, other items are converted as String() does */
-static Text *join_text (Arr *items) {
-	Text *joined = text_make(NULL, 0);
-	for (size_t i = 0; i < items->length; i++) {
-		Value item = items->items[i];
-		if (item.kind != K_UNDEF && item.kind != K_NULL) joined = text_concat(joined, to_str(item));
-	}
-	return joined;
-}
-
-/* a Text as a NUL-terminated UTF-8 string in the arena */
 static char *utf8_text (Text *text) {
 	unsigned char *bytes = NULL;
-	size_t count = text_to_utf8(js_arena, *text, &bytes);
-	char *out = arena_alloc(js_arena, count + 1);
+	size_t count = text_to_utf8(ally_arena, *text, &bytes);
+	char *out = arena_alloc(ally_arena, count + 1);
 	memcpy(out, bytes, count);
 	out[count] = 0;
 	return out;
 }
 
-/* src/Lexer.js state_modules: builtin modules and their members */
+static void report (const char *message) {
+	char buffer[512];
+	snprintf(buffer, sizeof buffer, "ally: %s", message);
+	ally_error(buffer);
+}
+
+static void report_name (const char *prefix, Text *name) {
+	char *tail = utf8_text(name);
+	size_t len = strlen(prefix) + strlen(tail) + 16;
+	char *buffer = arena_alloc(ally_arena, len);
+	snprintf(buffer, len, "ally: %s%s", prefix, tail);
+	ally_error(buffer);
+}
+
+/* Builtin modules and their members. */
 static const char *sys_members[] = {"console", NULL};
 static const char *net_members[] = {"stringify", NULL};
 static const char *math_members[] = {"random", "abs", "ceil", "floor", "round", "sign", "trunc", "sqrt", "cbrt", "log", "cos", "cosh", "sin", "tan", "max", "min", "hypot", NULL};
@@ -111,15 +68,6 @@ static const char **module_members (Text *name) {
 	return NULL;
 }
 
-static int starts_with (Text *text, const char *prefix) {
-	size_t length = strlen(prefix);
-	if (text->length < length) return 0;
-	for (size_t i = 0; i < length; i++) {
-		if (text->units[i] != (unsigned char)prefix[i]) return 0;
-	}
-	return 1;
-}
-
 static int text_in_list (const char **list, Text *text) {
 	for (size_t i = 0; list[i]; i++) {
 		if (text_eq(text, list[i])) return 1;
@@ -127,267 +75,222 @@ static int text_in_list (const char **list, Text *text) {
 	return 0;
 }
 
-/* ------------------------------------------------------------------ prototypes */
+static int starts_with (Text *text, const char *prefix) {
+	size_t len = strlen(prefix);
+	if (text->length < len) return 0;
+	for (size_t i = 0; i < len; i++) {
+		if (text->units[i] != (unsigned char)prefix[i]) return 0;
+	}
+	return 1;
+}
 
-static Value parse_number (Value value);
-static Value parse_string (Value value, Value props, Value child);
-static Value parse_variable (Value value);
-static Value parse_template (Value value, Value props, Value child);
-static Value parse_identity (Value value, Value props, Value child);
-static Value parse_operator (Value value, Value props, Value child);
-static Value parse_function (Value value, Value props, Value child);
-static Value parse_statement (Value value, Value props, Value child);
-static Value parse_procedure (Value value, Value props, Value child);
-static Value parse_operation (Value value, Value props, Value child);
-static Value parse_expression (Value value, Value props, Value child);
-static Value parse_substrings (Value value, Value props, Value child);
-static Value parse_subroutine (Value value, Value props, Value child);
-static Value parse_literal (Value value, Value child);
-static Value parse_property (Value value, Value child);
-static Value parse_indexation (Value value, Value child, Value right, Value props);
-static Value parse_invocation (Value value, Value child, Value right, Value props);
-static Value dispatch_keyword (Value value, Value child);
-static Value parse_node (void);
-static Value parse_peek (void);
-static Value parse_next (void);
-static Value parse_prev (Value value);
-static Value parse_scan (Value value, Value child);
-static Value parse_collection (Value value, Value props, Value child);
-static Value parse_dispatch (Value value, Value child, Value right, Value props);
-static Value parse_priority (Value value, Value child, Value right, Value props);
-static Value parse_children (Value value, Value child, Value right, Value props);
-static Value parse_identifier (Value value, Value child, Value right, Value props);
-static Value parse_identifiee (Value value, Value child, Value right, Value props);
-static void parse_parameters (Value value, Value child, Value right, Value props);
-static Value parse_keywords (Value value, Value child, Value right, Value props);
-static Value parse_typings (Value value, Value child, Value right, Value props);
-static Value parse_bare_function (Value props);
-static Value parse_lambda (Value value, Value child, Value right, Value props);
-static void parse_separate (Value value, Value child, Value right, Value props);
-static Value parse_specifier (Value child);
-static Node *parse_verify (double value, Node *child, Node *frame, Arr *stack, double index, double count, double state, Node *scope, Arr *queue);
-static Node *parse_lookup (double value, Node *child, Node *frame, Arr *stack, double index, double count, double state, Node *scope);
-static Value parse_super (Node *child, Node *frame);
+/* ------------------------------------------------------------------ forward declarations */
+
+static Node *parse_node (void);
+static Node *parse_peek (void);
+static Node *parse_next (void);
+static Node *parse_prev (Node *value);
+static Node *parse_scan (double value);
+static Node *parse_number (double value);
+static Node *parse_string (double props, TextList *child);
+static Node *parse_variable (int64_t value);
+static Node *parse_template (double value, double props, TextList *child);
+static Node *parse_identity (double value, double props, double child);
+static Node *parse_operator (double value);
+static Node *parse_function (NodeList *child);
+static Node *parse_statement (int64_t value, int64_t props, NodeList *child);
+static Node *parse_procedure (int64_t value, NodeList *child);
+static Node *parse_operation (int64_t props, NodeList *child);
+static Node *parse_expression (int64_t value, int64_t props, NodeList *child);
+static Node *parse_substrings (double value, Node *child);
+static Node *parse_subroutine (int64_t value, int64_t props, NodeList *child);
+static Node *parse_collection (int64_t props);
+static Node *parse_literal (int64_t value, Node *child);
+static Node *parse_typings (int64_t value, Node *child, Node *right, int64_t props);
+static Node *parse_bare_function (int64_t props);
+static Node *parse_lambda (int64_t value, Node *child, Node *right, int64_t props);
+static Node *parse_property (int64_t value, Node *child);
+static Node *parse_dispatch (int64_t value, Node *child, int64_t props);
+static Node *parse_children (int64_t value, Node *child, int64_t props);
+static Node *parse_priority (int64_t value, Node *child, Node *right, int64_t props);
+static void parse_separate (Node *child, int64_t props);
+static Node *parse_keywords (int64_t value, Node *child, Node *right, int64_t props);
+static Node *parse_indexation (Node *child, Node *right);
+static Node *parse_invocation (Node *child, Node *right);
+static Node *parse_identifier (int64_t value, Node *child, Node *right, int64_t props);
+static Node *parse_identifiee (int64_t value, Node *child, Node *right, int64_t props);
+static void parse_parameters (int64_t value, Node *child, Node *right, int64_t props);
+static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count, int64_t state, Node *scope, NodeList *queue);
+static Node *parse_lookup (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count);
+static Node *parse_super (Node *child, Node *frame);
 static void parse_export (Node *frame);
-static void parse_import (double value, Node *child, Node *frame);
+static void parse_import (Node *child, Node *frame);
+static Node *parse_specifier (Node *child);
 
 /* ------------------------------------------------------------------ scan */
 
-static Value parse_node (void) {
-	return parse_scan(V_num((double)lexer_char(0)), V_null());
+static Node *parse_node (void) {
+	return parse_scan(lexer_char(0));
 }
 
-static Value parse_peek (void) {
-	Value current = lexer_next_get();
-	if (!truthy(current)) {
-		current = lexer_next_set(parse_node());
-	}
-	return current;
+static Node *parse_peek (void) {
+	Node *next = lexer_next_get();
+	return next ? next : lexer_next_set(parse_node());
 }
 
-static Value parse_next (void) {
-	Value value = parse_peek();
-	lexer_next_set(V_null());
-	return value;
+static Node *parse_next (void) {
+	Node *next = parse_peek();
+	lexer_next_set(NULL);
+	return next;
 }
 
-static Value parse_prev (Value value) {
+static Node *parse_prev (Node *value) {
 	return lexer_next_set(value);
 }
 
-/* lexer_move(value) and return the node the caller already holds */
-static Value move_v (Value value) {
-	lexer_move(0);
-	return value;
-}
-
-static Value parse_scan (Value value, Value child) {
-	(void)child;
-	switch (sw(value)) {
-		/* ] } ) \0 */
+static Node *parse_scan (double value) {
+	switch ((int)value) {
 		case 93: case 125: case 41: case 0:
-			return V_undef();
-		/* [ { ( */
+			return NULL;
 		case 91: case 123: case 40: {
-			double ch = dbl(value);
-			lexer_move(ch);
-			Value collection = parse_collection(V_num(ch), value, arr0());
-			return move_v(collection);
+			lexer_move(value);
+			Node *node = parse_collection((int64_t)value);
+			lexer_move(0);
+			return node;
 		}
-		/* @ */
 		case 64:
-			lexer_move(dbl(value));
+			lexer_move(value);
 			return parse_node();
-		/* \t \n \s */
 		case 9: case 10: case 32:
-			lexer_whitespace(lexer_move(dbl(value)));
+			lexer_whitespace(lexer_move(value));
 			return parse_node();
-		/* " ' and the continuation after an interpolation */
 		case 34: case 39: case -34: case -39: {
-			double quote = dbl(value) < 0 ? -dbl(value) : lexer_move(dbl(value));
+			double delim = value < 0 ? -value : lexer_move(value);
 			double start = (double)state_index;
-			Value parts = arr0();
-			double result = lexer_template(quote, start, arr_of(parts));
-			return parse_template(V_num(result), V_num(start), parts);
+			TextList *parts = texts_new();
+			double result = lexer_template(delim, start, parts);
+			return parse_template(result, start, parts);
 		}
-		/* # */
 		case 35:
 			state_caret = 0;
-			return parse_number(V_num(lexer_number(0)));
-		/* / */
+			return parse_number(lexer_number(0));
 		case 47:
 			if (lexer_comment(lexer_look(1))) {
 				return parse_node();
 			}
-			/* a '/' that starts no comment is an operator: the JavaScript falls through to default */
-			break;
+			/* fall through */
 		default:
-			break;
+			if (lexer_numb(value)) {
+				state_caret = 0;
+				return parse_number(lexer_number(0));
+			}
+			if (lexer_word(value)) {
+				double start = (double)state_index;
+				double hash = lexer_identity(0, start, 0);
+				return parse_identity(hash, start, (double)state_index);
+			}
+			{
+				double start = (double)state_index;
+				double hash = lexer_operator(0, start, 0);
+				return parse_operator(hash);
+			}
 	}
+}
 
-	if (lexer_numb(dbl(value))) {
-		state_caret = 0;
-		return parse_number(V_num(lexer_number(0)));
-	} else if (lexer_word(dbl(value))) {
-		double start = (double)state_index;
-		double hash = lexer_identity(0, start, 0);
-		return parse_identity(V_num(hash), V_num(start), V_num((double)state_index));
-	} else {
-		double start = (double)state_index;
-		double hash = lexer_operator(0, start, 0);
-		return parse_operator(V_num(hash), V_num(start), V_num((double)state_index));
+/* ------------------------------------------------------------------ nodes */
+
+static Node *parse_number (double value) {
+	return lexer_node_num(token_literal, token_number, (int64_t)state_caret, value);
+}
+
+static Node *parse_string (double props, TextList *child) {
+	return lexer_node_strs(token_literal, token_string, (int64_t)(state_index - (long)props - 1), child);
+}
+
+static Node *parse_variable (int64_t value) {
+	return lexer_node_num(token_literal, token_variable, value, (double)value);
+}
+
+static Node *parse_template (double value, double props, TextList *child) {
+	Node *str = parse_string(props, child);
+	return value < 0 ? parse_substrings(value, str) : str;
+}
+
+static Node *parse_identity (double value, double props, double child) {
+	int64_t hash = (int64_t)value;
+	return lexer_node_str(token_identity(hash), token_identifier, token_identify(hash), lexer_subs(props, child));
+}
+
+static Node *parse_operator (double value) {
+	return lexer_node_num(token_operator, token_operator, (int64_t)value, 0);
+}
+
+static Node *parse_function (NodeList *child) {
+	return lexer_node_nodes(token_literal, token_function, token_enviroment, child);
+}
+
+static Node *parse_statement (int64_t value, int64_t props, NodeList *child) {
+	return lexer_node_nodes(token_statement, value, props, child);
+}
+
+static Node *parse_procedure (int64_t value, NodeList *child) {
+	return lexer_node_nodes(token_subroutine, token_enviroment, value, list1(parse_statement(value, value, child)));
+}
+
+static Node *parse_operation (int64_t props, NodeList *child) {
+	return lexer_node_nodes(token_expression, token_operator, props, child);
+}
+
+static Node *parse_expression (int64_t value, int64_t props, NodeList *child) {
+	return lexer_node_nodes(token_expression, value, props, child);
+}
+
+static Node *parse_substrings (double value, Node *child) {
+	Node *left = parse_node();
+	Node *right = parse_scan(value);
+	return lexer_node_nodes(token_expression, token_operator, token_addition, list2(child, parse_operation(token_addition, list2(left, right))));
+}
+
+static Node *parse_subroutine (int64_t value, int64_t props, NodeList *child) {
+	return lexer_node_nodes(token_subroutine, value, props, child);
+}
+
+static Node *parse_collection (int64_t props) {
+	NodeList *items = list0();
+	Node *item;
+	while ((item = parse_next()) != NULL) {
+		item = parse_dispatch(props, item, props);
+		if (item) nodes_push(items, item);
 	}
-}
-
-/* ------------------------------------------------------------------ node */
-
-static Value parse_number (Value value) {
-	return lexer_node(NUM(token_literal), NUM(token_number), V_num((double)state_caret), value);
-}
-
-static Value parse_string (Value value, Value props, Value child) {
-	(void)value;
-	return lexer_node(NUM(token_literal), NUM(token_string), V_num((double)state_index - dbl(props) - 1), child);
-}
-
-static Value parse_variable (Value value) {
-	return lexer_node(NUM(token_literal), NUM(token_variable), value, value);
-}
-
-static Value parse_template (Value value, Value props, Value child) {
-	if (dbl(value) < 0) {
-		Value string = parse_string(value, props, child);
-		return parse_substrings(value, props, string);
-	}
-	return parse_string(value, props, child);
-}
-
-static Value parse_identity (Value value, Value props, Value child) {
-	double hash = dbl(value);
-	Value token = V_num(token_identity(hash));
-	Value identify = V_num(token_identify(hash));
-	Text *name = lexer_subs(dbl(props), dbl(child));
-	return lexer_node(token, NUM(token_identifier), identify, V_str(name));
-}
-
-static Value parse_operator (Value value, Value props, Value child) {
-	(void)props;
-	(void)child;
-	return lexer_node(NUM(token_operator), NUM(token_operator), value, V_num(0));
-}
-
-static Value parse_function (Value value, Value props, Value child) {
-	(void)value;
-	(void)props;
-	return lexer_node(NUM(token_literal), NUM(token_function), NUM(token_enviroment), child);
-}
-
-static Value parse_statement (Value value, Value props, Value child) {
-	return lexer_node(NUM(token_statement), value, props, child);
-}
-
-static Value parse_procedure (Value value, Value props, Value child) {
-	(void)props;
-	Value statement = parse_statement(value, value, child);
-	return lexer_node(NUM(token_subroutine), NUM(token_enviroment), value, arr1(statement));
-}
-
-static Value parse_operation (Value value, Value props, Value child) {
-	(void)value;
-	return lexer_node(NUM(token_expression), NUM(token_operator), props, child);
-}
-
-static Value parse_expression (Value value, Value props, Value child) {
-	return lexer_node(NUM(token_expression), value, props, child);
-}
-
-static Value parse_substrings (Value value, Value props, Value child) {
-	(void)props;
-	Value first = parse_node();
-	Value second = parse_scan(value, child);
-	Value operation = parse_operation(value, NUM(token_addition), arr2(first, second));
-	return lexer_node(NUM(token_expression), NUM(token_operator), NUM(token_addition), arr2(child, operation));
-}
-
-static Value parse_subroutine (Value value, Value props, Value child) {
-	return lexer_node(NUM(token_subroutine), value, props, child);
-}
-
-/* Reads children up to a closing bracket, then wraps them in a node whose token is the bracket. */
-static Value parse_collection (Value value, Value props, Value child) {
-	Arr *children = arr_of(child);
-	while (truthy(value = parse_next())) {
-		value = parse_dispatch(props, value, value, props);
-		if (truthy(value)) {
-			arr_push(children, value);
-		}
-	}
-	return lexer_node(props, props, props, child);
+	return lexer_node_nodes(props, props, props, items);
 }
 
 /* ------------------------------------------------------------------ parse */
 
-Value parse_program (double value, Value child) {
-	(void)child;
-	Value collection = parse_collection(V_num(0), NUM(token_subroutine), arr0());
-	Node *root = node_of(collection);
-	parse_verify(value, root, root, arr_of(arr0()), 0, 0, 0, root, arr_of(arr0()));
-	return collection;
+Node *parse_program (int64_t value, Node *child) {
+	child = parse_collection(token_subroutine);
+	return parse_verify(value, child, child, list0(), 0, 0, 0, child, list0());
 }
 
-static Value parse_literal (Value value, Value child) {
-	Node *node = node_of(child);
-	if (sw(node->token) == token_literal) {
-		value = node->value;
-	}
-	node->types = value;
+static Node *parse_literal (int64_t value, Node *child) {
+	if (child->token == token_literal) value = child->value;
+	child->types = value;
 	return child;
 }
 
-static Value parse_typings (Value value, Value child, Value right, Value props) {
-	/* a type keyword used as a binding name i.e str str = '' */
-	if (leq(OPT(right, token), NUM(token_typings)) && !veq_num(value, (double)token_function) && !veq_num(value, (double)token_definite) && !leq(OPT(parse_peek(), token), NUM(token_expression))) {
-		Node *target = node_of(right);
-		target->token = NUM(token_identifier);
-		target->value = NUM(token_identifier);
+static Node *parse_typings (int64_t value, Node *child, Node *right, int64_t props) {
+	if (right && right->token == token_typings && value != token_function && value != token_definite) {
+		Node *peek = parse_peek();
+		if (!peek || peek->token != token_expression) {
+			right->token = right->value = token_identifier;
+		}
 	}
-
-	/* anonymous functions i.e fun (var a) {}, fun var a, var b {} or fun {} */
-	if (veq_num(value, (double)token_function)) {
-		switch (sw(OPT(right, token))) {
+	if (value == token_function && right) {
+		switch (right->token) {
 			case token_expression: {
-				Value peek = parse_peek();
-				long long kind = sw(OPT(peek, token));
-				if (kind == token_subroutine) {
-					Value next = parse_peek();
-					return parse_identifier(props, right, next, props);
-				}
-				if (kind == token_operator) {
-					Value next = parse_peek();
-					if (leq(GET(next)->props, NUM(token_direction))) {
-						Value again = parse_peek();
-						return parse_identifier(props, right, again, props);
-					}
+				Node *peek = parse_peek();
+				if (peek && (peek->token == token_subroutine || (peek->token == token_operator && peek->props == token_direction))) {
+					return parse_identifier(props, right, peek, props);
 				}
 				break;
 			}
@@ -395,92 +298,67 @@ static Value parse_typings (Value value, Value child, Value right, Value props) 
 			case token_subroutine:
 				parse_prev(right);
 				return parse_bare_function(props);
-			default:
-				break;
 		}
 	}
-
-	switch (sw(OPT(right, token))) {
+	if (!right) {
+		report("invalid variable");
+		return NULL;
+	}
+	switch (right->token) {
 		case token_literal:
 		case token_expression:
-			return parse_operation(value, value, arr2(child, right));
-		case token_identifier: {
-			GET(right)->types = value;
-			switch (sw(value)) {
-				case token_function:
-				case token_definite: {
-					Value superclass = V_null();
-					if (veq_num(value, (double)token_definite) && leq(OPT(parse_peek(), props), NUM(token_extends))) {
-						parse_next();
-						superclass = parse_next();
-					}
-					child = parse_peek();
-					if (truthy(child)) {
-						switch (sw(GET(child)->token)) {
-							case token_expression: {
-								Value next = parse_next();
-								child = parse_dispatch(props, next, child, NUM(token_properties));
-								break;
-							}
-							case token_subroutine: {
-								Value expression = parse_expression(NUM(token_expression), props, arr0());
-								child = parse_identifier(props, expression, child, props);
-								break;
-							}
-							/* parameters without parentheses, i.e fun name var a, var b { ... } */
-							case token_typings:
-							case token_identifier:
-								child = parse_bare_function(props);
-								break;
-							/* no parameters i.e fun name => expr */
-							case token_operator:
-								if (leq(GET(child)->props, NUM(token_direction))) {
-									child = parse_bare_function(props);
-								}
-								break;
-							default:
-								break;
-						}
-
-						switch (sw(GET(child)->value)) {
-							case token_function: {
-								if (truthy(superclass)) {
-									Node *fn = node_of(child);
-									fn->superclass = superclass;
-									/* bind `super` to the parent instance (set in rax before the subclass body runs) */
-									Value supId = lexer_node(NUM(token_identifier), NUM(token_identifier), NUM(TOKEN_SUPER), V_str(text_ascii("super")));
-									node_of(supId)->types = NUM(token_variable);
-									Node *body = node_of(arr_get(arr_of(fn->child), 1));
-									arr_unshift(arr_of(body->child), supId);
-								}
-								return parse_operation(value, NUM(token_assignment), arr2(right, child));
-							}
-							default:
-								parse_prev(child);
-						}
-					}
-					break;
+			return parse_operation(value, list2(child, right));
+		case token_identifier:
+			right->types = value;
+			if (value == token_function || value == token_definite) {
+				Node *superclass = NULL;
+				if (value == token_definite && parse_peek() && parse_peek()->props == token_extends) {
+					parse_next();
+					superclass = parse_next();
 				}
-				/* array annotation i.e int arr[] = [1, 2] */
-				default: {
-					Value peek = parse_peek();
-					if (leq(OPT(peek, token), NUM(token_membership))) {
-						Value length = opt_length(GET(parse_peek())->child);
-						if (!truthy(length)) {
-							parse_next();
-						}
+				Node *body = parse_peek();
+				if (body) {
+					switch (body->token) {
+						case token_expression:
+							body = parse_dispatch(props, parse_next(), token_properties);
+							break;
+						case token_subroutine:
+							body = parse_identifier(props, parse_expression(token_expression, props, list0()), body, props);
+							break;
+						case token_typings:
+						case token_identifier:
+							body = parse_bare_function(props);
+							break;
+						case token_operator:
+							if (body->props == token_direction) {
+								body = parse_bare_function(props);
+							}
+							break;
 					}
-					break;
+					if (body && body->value == token_function) {
+						if (superclass) {
+							body->superclass = superclass;
+							Node *sup = lexer_node_str(token_identifier, token_identifier, TOKEN_SUPER, text_ascii("super"));
+							sup->types = token_variable;
+							nodes_unshift(nodes_req(node_at(body, 1)), sup);
+						}
+						return parse_operation(token_assignment, list2(right, body));
+					}
+					parse_prev(body);
+				}
+			} else {
+				Node *peek = parse_peek();
+				if (peek && peek->token == token_membership && !(peek->child_kind == CHILD_NODES && peek->child.nodes && peek->child.nodes->length)) {
+					parse_next();
 				}
 			}
 			break;
-		}
 		case token_operator:
-			if (leq(GET(right)->props, NUM(token_iterable))) {
-				Value id = parse_next();
-				if (leq(OPT(id, token), NUM(token_identifier))) {
-					GET(id)->types = value;
-					return parse_operation(value, NUM(token_iterable), arr2(right, id));
+			if (right->props == token_iterable) {
+				Node *id = parse_next();
+				if (id && id->token == token_identifier) {
+					id->types = value;
+					return parse_operation(token_iterable, list2(right, id));
 				}
 			}
 			report("invalid variable");
@@ -493,144 +371,91 @@ static Value parse_typings (Value value, Value child, Value right, Value props) 
 			report("invalid variable");
 			break;
 	}
-
 	return right;
 }
 
-/* function literal from parameters that have no parentheses, the parameters are read up to the body */
-static Value parse_bare_function (Value props) {
-	Value params = lexer_node(NUM(token_expression), NUM(token_expression), NUM(token_expression), arr0());
-	for (;;) {
-		Value peek = parse_peek();
-		if (!(truthy(peek) && !leq(GET(peek)->token, NUM(token_subroutine)) && !leq(GET(peek)->props, NUM(token_direction)))) {
-			break;
-		}
-		Value next = parse_next();
-		Value entry = parse_dispatch(NUM(token_expression), next, V_null(), NUM(token_expression));
-		if (truthy(entry)) {
-			push(GET(params)->child, entry);
-		}
+static Node *parse_bare_function (int64_t props) {
+	Node *params = lexer_node_nodes(token_expression, token_expression, token_expression, list0());
+	while (parse_peek() && parse_peek()->token != token_subroutine && parse_peek()->props != token_direction) {
+		Node *entry = parse_dispatch(token_expression, parse_next(), token_expression);
+		if (entry) nodes_push(params->child.nodes, entry);
 	}
-
-	Value body;
-	Value peek = parse_peek();
-	if (leq(OPT(peek, props), NUM(token_direction))) {
-		/* expression body i.e fun name var a => a */
-		Value first = parse_next();
-		if (truthy(first)) {
-			Value next = parse_next();
-			first = parse_dispatch(NUM(token_expression), next, V_null(), NUM(token_expression));
-		}
-		body = parse_subroutine(props, props, arr1(first));
+	Node *body;
+	if (parse_peek() && parse_peek()->props == token_direction) {
+		Node *arrow = parse_next();
+		Node *expr = arrow ? parse_dispatch(token_expression, parse_next(), token_expression) : NULL;
+		body = parse_subroutine(props, props, list1(expr));
 	} else {
 		body = parse_next();
 	}
-
-	/* same shape as the parenthesized form, see parse_identifier */
-	GET(params)->props = NUM(token_parameters);
-	parse_parameters(NUM(token_parameters), params, body, props);
-	Node *bodyNode = node_of(body);
-	bodyNode->token = NUM(token_expression);
-	bodyNode->props = NUM(token_expression);
-	bodyNode->value = NUM(token_expression);
-	return parse_function(V_undef(), NUM(token_expression), arr2(params, body));
+	params->props = token_parameters;
+	parse_parameters(token_parameters, params, body, props);
+	node_req(body)->token = body->props = body->value = token_expression;
+	return parse_function(list2(params, body));
 }
 
-/* a default parameter without parentheses i.e var f = a = 1 => a is var f = (a = 1) => a */
-static Value parse_lambda (Value value, Value child, Value right, Value props) {
-	Value parent = V_null();
-	Value node = child;
-	for (;;) {
-		Value second = V_undef();
-		Value nodeChild = OPT(node, child);
-		if (nodeChild.kind == K_ARR && nodeChild.as.a->length > 1) {
-			second = nodeChild.as.a->items[1];
-		}
-		if (!leq(OPT(second, value), NUM(token_operator))) {
+static Node *parse_lambda (int64_t value, Node *child, Node *right, int64_t props) {
+	Node *parent = NULL;
+	Node *node = child;
+	while (node->child_kind == CHILD_NODES) {
+		Node *second = nodes_get(node->child.nodes, 1);
+		if (second && second->value == token_operator && second->props == token_assignment) {
+			parent = node;
+			node = second;
+		} else {
 			break;
 		}
-		Node *current = node_of(node);
-		Node *pair = node_of(arr_get(arr_of(current->child), 1));
-		if (!leq(pair->props, NUM(token_assignment))) {
-			break;
-		}
-		parent = node;
-		node = arr_get(arr_of(current->child), 1);
 	}
-
-	Node *candidate = node_of(node);
-	if (!leq(candidate->value, NUM(token_operator)) || !leq(candidate->props, NUM(token_assignment)) || !leq(node_of(arr_get(arr_of(candidate->child), 0))->token, NUM(token_identifier))) {
-		return V_undef();
+	if (node->value != token_operator || node->props != token_assignment || node_req(node_at(node, 0))->token != token_identifier) {
+		return NULL;
 	}
-
-	Value params = parse_expression(NUM(token_expression), value, arr1(node));
-	Value first = parse_next();
-	Value bodyArg = first;
-	if (truthy(first)) {
-		bodyArg = parse_next();
-	}
-	Value body = parse_dispatch(value, bodyArg, right, props);
-	Value after = parse_peek();
-	Value prev = parse_prev(body);
-	Value subroutine = parse_subroutine(value, value, arr1(prev));
-	Value lambda = parse_identifier(value, params, subroutine, props);
+	Node *params = parse_expression(token_expression, value, list1(node));
+	Node *arrow = parse_next();
+	Node *body = parse_dispatch(value, arrow ? parse_next() : NULL, props);
+	Node *after = parse_peek();
+	(void)right;
+	Node *lambda = parse_identifier(value, params, parse_subroutine(value, value, list1(parse_prev(body))), props);
 	parse_prev(after);
-	if (truthy(parent)) {
-		arr_set(arr_of(node_of(parent)->child), 1, lambda);
+	if (parent) {
+		nodes_set(parent->child.nodes, 1, lambda);
 		return child;
 	}
 	return lambda;
 }
 
-/* keywords are plain names after . i.e o.str */
-static Value parse_property (Value value, Value child) {
-	if (is_property(value) && OPT(child, child).kind == K_STR) {
-		GET(child)->token = NUM(token_identifier);
-		GET(child)->value = NUM(token_identifier);
+static Node *parse_property (int64_t value, Node *child) {
+	if (token_property(value) && child && child->child_kind == CHILD_STR) {
+		child->token = child->value = token_identifier;
 	}
 	return child;
 }
 
-static Value parse_dispatch (Value value, Value child, Value right, Value props) {
-	(void)right;
-	Value children = parse_children(value, child, child, props);
-	Value peek = parse_peek();
-	return parse_priority(value, children, peek, props);
+static Node *parse_dispatch (int64_t value, Node *child, int64_t props) {
+	Node *inner = parse_children(value, child, props);
+	return parse_priority(value, inner, parse_peek(), props);
 }
 
-static Value parse_children (Value value, Value child, Value right, Value props) {
-	(void)right;
-	switch (sw(OPT(child, token))) {
+static Node *parse_children (int64_t value, Node *child, int64_t props) {
+	if (!child) return NULL;
+	switch (child->token) {
 		case token_literal:
 			return parse_literal(value, child);
-		case token_typings: {
-			Value childProps = GET(child)->props;
-			Value next = parse_next();
-			return parse_typings(childProps, child, next, props);
-		}
+		case token_typings:
+			return parse_typings(child->props, child, parse_next(), props);
 		case token_keyword:
-			return parse_keywords(GET(child)->props, child, child, value);
+			return parse_keywords(child->props, child, child, value);
 		case token_operator:
 			return parse_priority(value, child, child, props);
 		case token_expression:
-		case token_identifier: {
-			Value peek = parse_peek();
-			return parse_identifier(value, child, peek, props);
-		}
+		case token_identifier:
+			return parse_identifier(value, child, parse_peek(), props);
 		case token_membership:
 		case token_subroutine:
-			switch (sw(props)) {
-				case token_membership:
-				case token_expression:
-					GET(child)->types = GET(child)->token;
-					/* index into a literal i.e [5, 6][1] */
-					if (leq(OPT(parse_peek(), token), NUM(token_membership))) {
-						Value peek = parse_peek();
-						return parse_identifier(value, child, peek, props);
-					}
-					break;
-				default:
-					break;
+			if (props == token_membership || props == token_expression) {
+				child->types = child->token;
+				if (parse_peek() && parse_peek()->token == token_membership) {
+					return parse_identifier(value, child, parse_peek(), props);
+				}
 			}
 			return child;
 		default:
@@ -638,596 +463,355 @@ static Value parse_children (Value value, Value child, Value right, Value props)
 	}
 }
 
-static Value parse_priority (Value value, Value child, Value right, Value props) {
-	int enter = 0;
-	long long rightValue = sw(OPT(right, value));
-	if (rightValue == token_identifier) {
-		if (leq(GET(right)->token, NUM(token_operator))) {
-			if (is_property(value)) {
-				GET(child)->token = NUM(token_identifier);
-				return parse_children(value, child, child, props);
+static Node *parse_priority (int64_t value, Node *child, Node *right, int64_t props) {
+	if (!right) return child;
+	int is_op = 0;
+	if (right->value == token_identifier) {
+		if (right->token == token_operator) {
+			if (token_property(value)) {
+				node_req(child)->token = token_identifier;
+				return parse_children(value, child, props);
 			}
-			enter = 1;
+			is_op = 1;
 		}
-	} else if (rightValue == token_operator) {
-		enter = 1;
+	} else if (right->value == token_operator) {
+		is_op = 1;
 	}
-	if (!enter) {
+	if (!is_op) return child;
+
+	if (props == token_keyword) value = props;
+	props = right->props;
+	if (props == token_terminate || props == token_separator) {
+		if (child != right) {
+			if (value != props) {
+				if (value == token_keyword) {
+					child = parse_expression(token_expression, props, list1(child));
+					parse_separate(child, props);
+				} else if (value == token_expression || value == token_membership || value == token_subroutine) {
+					parse_next();
+				}
+			}
+		} else {
+			return parse_expression(token_expression, token_expression, list1(parse_prev(right)));
+		}
 		return child;
 	}
 
-	/* the keyword prefix of an operator is the operator's context */
-	if (sw(props) == token_keyword) {
-		value = props;
+	if (child == right) {
+		if (props == token_iterable || props == token_direction) {
+			return parse_operation(props, list2(child, parse_dispatch(props, parse_next(), token_expression)));
+		}
+		int64_t prec = token_priority(props) < 28 ? token_logical_not : props;
+		return parse_operation(props, list2(child, parse_dispatch(prec, parse_next(), token_expression)));
 	}
-	props = GET(right)->props;
 
-	switch (sw(props)) {
-		case token_terminate:
-		case token_separator:
-			if (!same(child, right)) {
-				if (!leq(value, props)) {
-					switch (sw(value)) {
-						case token_keyword: {
-							child = parse_expression(NUM(token_expression), props, arr1(child));
-							parse_separate(value, child, right, props);
-							break;
-						}
-						/* only consume ,/; at collection level so operators inside a `for` header leave `,` for parse_separate */
-						case token_expression:
-						case token_membership:
-						case token_subroutine:
-							parse_next();
-							break;
-						default:
-							break;
-					}
-				}
-			} else {
-				Value prev = parse_prev(right);
-				value = NUM(token_expression);
-				return parse_expression(value, value, arr1(prev));
+	switch (token_argument(props)) {
+		case 0:
+			if (props == token_direction) {
+				Node *lambda = parse_lambda(value, child, right, props);
+				if (lambda) return parse_priority(value, lambda, parse_peek(), props);
+			}
+			if (props == token_iterable && token_priority(token_generate) > token_priority(value)) {
+				Node *spread = parse_next();
+				Node *range = parse_operation(token_generate, list2(child, parse_dispatch(token_generate, parse_next(), token_expression)));
+				Node *res = value == token_membership ? parse_operation(props, list2(spread, range)) : range;
+				return parse_dispatch(value, res, props);
 			}
 			break;
-		default:
-			if (same(child, right)) {
-				/* spread and => take the whole operand i.e ...4..6 is ...(4..6) and => a.b() is => (a.b()) */
-				if (leq(props, NUM(token_iterable)) || leq(props, NUM(token_direction))) {
-					Value next = parse_next();
-					Value operand = parse_dispatch(props, next, child, NUM(token_expression));
-					return parse_operation(value, props, arr2(child, operand));
-				}
-				/* the operand keeps operators that bind tighter i.e sizeof a.b is sizeof (a.b), -a.b is -(a.b) */
-				Value next = parse_next();
-				Value operandProps = token_priority(dbl(props)) < 28 ? NUM(token_logical_not) : props;
-				Value operand = parse_dispatch(operandProps, next, child, NUM(token_expression));
-				return parse_operation(value, props, arr2(child, operand));
-			}
-			switch ((long long)token_argument(dbl(props))) {
-				/* infix ... is a range that spreads into arrays i.e [0, 4...6] is [0, 4, 5, 6] */
-				case 0:
-					if (leq(props, NUM(token_direction))) {
-						Value lambda = parse_lambda(value, child, right, props);
-						if (truthy(lambda)) {
-							Value peek = parse_peek();
-							return parse_priority(value, lambda, peek, props);
-						}
-					}
-					if (leq(props, NUM(token_iterable)) && token_priority((double)token_generate) > token_priority(dbl(value))) {
-						Value spread = parse_next();
-						Value next = parse_next();
-						Value rangeEnd = parse_dispatch(NUM(token_generate), next, child, NUM(token_expression));
-						Value range = parse_operation(value, NUM(token_generate), arr2(child, rangeEnd));
-						Value operand = leq(value, NUM(token_membership)) ? parse_operation(value, props, arr2(spread, range)) : range;
-						return parse_dispatch(value, operand, child, props);
-					}
-					break;
-				case 1:
-					switch ((long long)lexer_look(-3)) {
-						/* \t \n \s */
-						case 9: case 10: case 32:
-							return child;
-						default:
-							break;
-					}
-					{
-						Value next = parse_next();
-						Value operation = parse_operation(value, props, arr2(child, next));
-						return parse_dispatch(value, operation, child, props);
-					}
-				case 2:
-					if (token_priority(dbl(props)) > token_priority(dbl(value)) || (token_priority(dbl(props)) == token_priority(dbl(value)) && token_rightward(dbl(props)))) {
-						Value first = parse_next();
-						Value operandRight = first;
-						if (truthy(first)) {
-							Value property = parse_property(props, parse_next());
-							operandRight = parse_dispatch(props, property, child, NUM(token_expression));
-						}
-						Value operation = parse_operation(value, props, arr2(child, operandRight));
-						return parse_dispatch(value, operation, child, props);
-					}
-					break;
-				default:
-					break;
+		case 1: {
+			int prev_ch = (int)lexer_look(-3);
+			if (prev_ch == 9 || prev_ch == 10 || prev_ch == 32) return child;
+			return parse_dispatch(value, parse_operation(props, list2(child, parse_next())), props);
+		}
+		case 2:
+			if (token_priority(props) > token_priority(value) || (token_priority(props) == token_priority(value) && token_rightward(props))) {
+				Node *op = parse_next();
+				Node *rhs = op ? parse_dispatch(props, parse_property(props, parse_next()), token_expression) : NULL;
+				return parse_dispatch(value, parse_operation(props, list2(child, rhs)), props);
 			}
 			break;
 	}
-
 	return child;
 }
 
-static void parse_separate (Value value, Value child, Value right, Value props) {
-	(void)right;
+static void parse_separate (Node *child, int64_t props) {
 	do {
-		value = parse_next();
-		if (truthy(value)) {
-			Value next = parse_next();
-			value = parse_dispatch(props, next, child, NUM(token_expression));
-			if (truthy(value)) {
-				push(GET(child)->child, value);
-			}
+		if (parse_next()) {
+			Node *item = parse_dispatch(props, parse_next(), token_expression);
+			if (item) nodes_push(nodes_req(child), item);
 		}
-	} while (leq(props, OPT(parse_peek(), props)));
+	} while (parse_peek() && props == parse_peek()->props);
 }
 
-/* parse_dispatch(value, parse_next(), child, token_keyword), the common keyword continuation */
-static Value dispatch_keyword (Value value, Value child) {
-	Value next = parse_next();
-	return parse_dispatch(value, next, child, NUM(token_keyword));
-}
-
-static Value parse_keywords (Value value, Value child, Value right, Value props) {
-	switch (sw(value)) {
-		case token_do: {
-			child = dispatch_keyword(value, child);
-			if (truthy(child)) {
-				right = parse_next();
-				if (truthy(right)) {
-					switch (sw(GET(right)->props)) {
-						case token_while: {
-							right = dispatch_keyword(value, child);
-							if (truthy(right)) {
-								Value peek = parse_peek();
-								if (sw(OPT(peek, props)) == token_else) {
-									Value third = dispatch_keyword(value, child);
-									return parse_procedure(value, value, arr3(child, right, third));
-								}
-								return parse_procedure(value, value, arr2(child, right));
-							}
-							break;
+static Node *parse_keywords (int64_t value, Node *child, Node *right, int64_t props) {
+	switch (value) {
+		case token_do:
+			if ((child = parse_dispatch(value, parse_next(), token_keyword)) != NULL) {
+				if ((right = parse_next()) != NULL && right->props == token_while) {
+					if ((right = parse_dispatch(value, parse_next(), token_keyword)) != NULL) {
+						if (parse_peek() && parse_peek()->props == token_else) {
+							return parse_procedure(value, list3(child, right, parse_dispatch(value, parse_next(), token_keyword)));
 						}
-						default:
-							break;
+						return parse_procedure(value, list2(child, right));
 					}
 				}
 			}
 			break;
-		}
-
 		case token_if:
 		case token_for:
 		case token_while:
-		case token_switch: {
-			child = dispatch_keyword(value, child);
-			if (truthy(child)) {
-				long long childKind = sw(GET(child)->token);
-				if (childKind == token_statement || childKind == token_subroutine) {
+		case token_switch:
+			if ((child = parse_dispatch(value, parse_next(), token_keyword)) != NULL) {
+				if (child->token == token_statement || child->token == token_subroutine) {
 					right = child;
-					child = parse_variable(NUM(token_true));
+					child = parse_variable(token_true);
 				}
-				/* the default branch, reached by both paths above */
-				Value condition = right;
-				if (leq(GET(right)->token, NUM(token_keyword))) {
-					right = dispatch_keyword(value, child);
-					condition = right;
+				if (right->token == token_keyword) {
+					right = parse_dispatch(value, parse_next(), token_keyword);
 				}
-				if (truthy(condition)) {
-					Value peek = parse_peek();
-					if (sw(OPT(peek, props)) == token_else) {
-						Value third = dispatch_keyword(value, child);
-						return parse_procedure(value, value, arr3(child, right, third));
+				if (right) {
+					if (parse_peek() && parse_peek()->props == token_else) {
+						return parse_procedure(value, list3(child, right, parse_dispatch(value, parse_next(), token_keyword)));
 					}
-					return parse_procedure(value, value, arr2(child, right));
+					return parse_procedure(value, list2(child, right));
 				}
 			}
 			break;
-		}
-
-		case token_case: {
-			child = dispatch_keyword(value, child);
-			if (truthy(child)) {
-				right = dispatch_keyword(value, child);
-				if (truthy(right)) {
-					if (sw(GET(child)->props) == token_separator) {
-						Arr *items = arr_of(GET(child)->child);
-						Value mapped = arr0();
+		case token_case:
+			if ((child = parse_dispatch(value, parse_next(), token_keyword)) != NULL) {
+				if ((right = parse_dispatch(value, parse_next(), token_keyword)) != NULL) {
+					if (child->props == token_separator) {
+						NodeList *items = nodes_req(child);
+						NodeList *mapped = list0();
 						for (size_t i = 0; i < items->length; i++) {
-							Value statement = parse_statement(value, value, arr1(items->items[i]));
-							push(mapped, statement);
+							nodes_push(mapped, parse_statement(value, value, list1(items->items[i])));
 						}
-						child = parse_expression(NUM(token_expression), value, mapped);
+						child = parse_expression(token_expression, value, mapped);
 					}
-					Value peek = parse_peek();
-					long long peekKind = sw(OPT(peek, props));
-					if (peekKind == token_case || peekKind == token_else) {
-						Value third = dispatch_keyword(value, child);
-						return parse_statement(value, value, arr3(child, right, third));
+					if (parse_peek() && (parse_peek()->props == token_case || parse_peek()->props == token_else)) {
+						return parse_statement(value, value, list3(child, right, parse_dispatch(value, parse_next(), token_keyword)));
 					}
-					return parse_statement(value, value, arr2(child, right));
+					return parse_statement(value, value, list2(child, right));
 				}
 			}
 			break;
-		}
-
 		case token_else:
-			child = dispatch_keyword(value, child);
-			if (truthy(child)) {
-				return parse_statement(value, value, arr1(child));
+			if ((child = parse_dispatch(value, parse_next(), token_keyword)) != NULL) {
+				return parse_statement(value, value, list1(child));
 			}
 			break;
-
-		case token_try: {
-			child = dispatch_keyword(value, child);
-			if (truthy(child)) {
-				long long childProps = sw(GET(child)->props);
-				if (childProps != token_catch && childProps != token_finally) {
-					right = dispatch_keyword(value, child);
-					if (truthy(right)) {
-						switch (sw(GET(right)->props)) {
-							case token_catch: {
-								Value peek = parse_peek();
-								if (sw(OPT(peek, props)) == token_finally) {
-									Value third = dispatch_keyword(value, child);
-									return parse_procedure(value, value, arr3(child, right, third));
-								}
-								return parse_procedure(value, value, arr2(child, right));
+		case token_try:
+			if ((child = parse_dispatch(value, parse_next(), token_keyword)) != NULL) {
+				if (child->props != token_catch && child->props != token_finally) {
+					if ((right = parse_dispatch(value, parse_next(), token_keyword)) != NULL) {
+						if (right->props == token_catch) {
+							if (parse_peek() && parse_peek()->props == token_finally) {
+								return parse_procedure(value, list3(child, right, parse_dispatch(value, parse_next(), token_keyword)));
 							}
-							case token_finally:
-								return parse_procedure(value, value, arr2(child, right));
-							default:
-								break;
+							return parse_procedure(value, list2(child, right));
+						}
+						if (right->props == token_finally) {
+							return parse_procedure(value, list2(child, right));
 						}
 					}
 				}
 			}
 			break;
-		}
-
-		case token_catch: {
-			long long context = sw(props);
-			if (context == token_try || context == token_catch) {
-				child = dispatch_keyword(value, child);
-				if (truthy(child)) {
-					/* a bare catch binding declares it, i.e catch a {} is catch var a {}, catch b = 1 {} is catch var b = 1 {} */
-					Value bound = child;
-					if (leq(GET(child)->token, NUM(token_expression)) && leq(GET(child)->props, NUM(token_assignment))) {
-						bound = arr_get(arr_of(GET(child)->child), 0);
+		case token_catch:
+			if (props == token_try || props == token_catch) {
+				if ((child = parse_dispatch(value, parse_next(), token_keyword)) != NULL) {
+					Node *bound = (child->token == token_expression && child->props == token_assignment) ? node_at(child, 0) : child;
+					if (bound && bound->token == token_identifier && !bound->types) {
+						bound->types = token_variable;
 					}
-					if (leq(GET(bound)->token, NUM(token_identifier)) && !truthy(GET(bound)->types)) {
-						GET(bound)->types = NUM(token_variable);
-					}
-					long long childKind = sw(GET(child)->token);
-					if (childKind == token_statement || childKind == token_subroutine) {
+					if (child->token == token_statement || child->token == token_subroutine) {
 						right = child;
-						child = parse_expression(NUM(token_expression), value, arr0());
+						child = parse_expression(token_expression, value, list0());
 					}
-					Value condition = right;
-					if (leq(GET(right)->token, NUM(token_keyword))) {
-						right = dispatch_keyword(value, child);
-						condition = right;
+					if (right->token == token_keyword) {
+						right = parse_dispatch(value, parse_next(), token_keyword);
 					}
-					if (truthy(condition)) {
-						Value peek = parse_peek();
-						if (sw(OPT(peek, props)) == token_catch) {
-							Value third = dispatch_keyword(value, child);
-							return parse_statement(value, value, arr3(child, right, third));
+					if (right) {
+						if (parse_peek() && parse_peek()->props == token_catch) {
+							return parse_statement(value, value, list3(child, right, parse_dispatch(value, parse_next(), token_keyword)));
 						}
-						return parse_statement(value, value, arr2(child, right));
+						return parse_statement(value, value, list2(child, right));
 					}
 				}
 			}
 			break;
-		}
-
-		case token_finally: {
-			child = dispatch_keyword(value, child);
-			if (truthy(child)) {
-				long long context = sw(props);
-				if (context == token_try || context == token_finally) {
-					Value peek = parse_peek();
-					if (leq(OPT(peek, props), NUM(token_finally))) {
-						Value next = dispatch_keyword(value, child);
-						return parse_statement(value, value, arr2(child, next));
+		case token_finally:
+			if ((child = parse_dispatch(value, parse_next(), token_keyword)) != NULL) {
+				if (props == token_try || props == token_finally) {
+					if (parse_peek() && parse_peek()->props == token_finally) {
+						return parse_statement(value, value, list2(child, parse_dispatch(value, parse_next(), token_keyword)));
 					}
-					return parse_statement(value, value, arr1(child));
+					return parse_statement(value, value, list1(child));
 				}
 			}
 			break;
-		}
-
-		case token_export: {
-			child = parse_next();
-			if (truthy(child)) {
-				long long childKind = sw(GET(child)->token);
-				if (childKind == token_identifier) {
-					Value next = dispatch_keyword(value, child);
-					child = parse_subroutine(value, value, arr1(next));
-					childKind = token_subroutine;
+		case token_export:
+			if ((child = parse_next()) != NULL) {
+				if (child->token == token_identifier) {
+					child = parse_subroutine(value, value, list1(parse_dispatch(value, parse_next(), token_keyword)));
 				}
-				if (childKind == token_subroutine) {
-					GET(child)->types = NUM(token_subroutine);
-					Value peek = parse_peek();
-					if (leq(OPT(peek, props), NUM(token_from))) {
+				if (child->token == token_subroutine) {
+					child->types = token_subroutine;
+					if (parse_peek() && parse_peek()->props == token_from) {
 						parse_next();
-						right = parse_next();
-						if (truthy(right)) {
-							long long rightKind = sw(GET(right)->token);
-							if (rightKind == token_literal || rightKind == token_identifier) {
-								Value identifiee = parse_identifiee(value, child, right, props);
-								Value importStatement = parse_statement(NUM(token_import), NUM(token_import), arr2(right, identifiee));
-								/* {...child, child: child.child.filter(...).map(copy)} */
-								Node *original = node_of(child);
-								Arr *items = arr_of(original->child);
-								Value kept = arr0();
-								for (size_t i = 0; i < items->length; i++) {
-									Node *entry = node_of(items->items[i]);
-									if (leq(entry->token, NUM(token_identifier))) {
-										push(kept, V_node(node_copy(entry)));
-									}
+						if ((right = parse_next()) != NULL && (right->token == token_literal || right->token == token_identifier)) {
+							Node *imp = parse_statement(token_import, token_import, list2(right, parse_identifiee(value, child, right, props)));
+							Node *copy = node_copy(child);
+							NodeList *kept = list0();
+							NodeList *items = nodes_req(child);
+							for (size_t i = 0; i < items->length; i++) {
+								if (items->items[i] && items->items[i]->token == token_identifier) {
+									nodes_push(kept, node_copy(items->items[i]));
 								}
-								Node *copy = node_copy(original);
-								copy->child = kept;
-								return parse_statement(value, value, arr2(importStatement, V_node(copy)));
 							}
+							copy->child.nodes = kept;
+							return parse_statement(value, value, list2(imp, copy));
 						}
 					} else {
-						Value expression = parse_expression(NUM(token_expression), value, arr0());
-						return parse_statement(value, value, arr2(expression, child));
+						return parse_statement(value, value, list2(parse_expression(token_expression, value, list0()), child));
 					}
 				}
 			}
 			break;
-		}
-
-		/* import sys as {console}, import sys as sys, import './file' as {name}, import './file' as name */
-		case token_import: {
-			child = parse_next();
-			if (truthy(child)) {
-				long long childKind = sw(GET(child)->token);
-				if (childKind == token_literal || childKind == token_identifier) {
-					Value next = parse_next();
-					if (leq(OPT(next, props), NUM(token_as))) {
-						right = parse_next();
-						if (truthy(right)) {
-							long long rightKind = sw(GET(right)->token);
-							if (rightKind == token_identifier || rightKind == token_subroutine) {
-								parse_identifiee(value, right, right, props);
-								Value specifier = parse_specifier(child);
-								return parse_statement(value, value, arr2(specifier, right));
-							}
-						}
+		case token_import:
+			if ((child = parse_next()) != NULL && (child->token == token_literal || child->token == token_identifier)) {
+				Node *as_tok = parse_next();
+				if (as_tok && as_tok->props == token_as) {
+					if ((right = parse_next()) != NULL && (right->token == token_identifier || right->token == token_subroutine)) {
+						parse_identifiee(value, right, right, props);
+						return parse_statement(value, value, list2(parse_specifier(child), right));
 					}
 				}
 			}
 			break;
-		}
-
 		case token_throw:
 		case token_break:
 		case token_return:
-		case token_continue: {
-			if (veq_num(value, lexer_whitespace(dbl(value)))) {
-				child = parse_peek();
-				if (truthy(child)) {
-					switch (sw(GET(child)->token)) {
-						case token_keyword:
-							switch (sw(GET(child)->props)) {
-								case token_else:
-								case token_case:
-								case token_catch:
-								case token_finally:
-									child = right;
-									break;
-								default:
-									break;
-							}
-							break;
-						case token_operator:
-							switch (sw(GET(child)->props)) {
-								case token_terminate:
-								case token_separator:
-									child = right;
-									parse_next();
-									break;
-								case token_properties:
-									parse_next();
-									break;
-								default:
-									break;
-							}
-							break;
-						default:
-							break;
+		case token_continue:
+			if (lexer_whitespace((double)value) == (double)value) {
+				if ((child = parse_peek()) != NULL) {
+					if (child->token == token_keyword) {
+						if (child->props == token_else || child->props == token_case || child->props == token_catch || child->props == token_finally) {
+							child = right;
+						}
+					} else if (child->token == token_operator) {
+						if (child->props == token_terminate || child->props == token_separator) {
+							child = right;
+							parse_next();
+						} else if (child->props == token_properties) {
+							parse_next();
+						}
 					}
 				} else {
 					child = right;
 				}
 			}
-
-			/* the operand is an expression, so its operators bind to it (a keyword would bind nothing) */
-			if (same(child, right)) {
-				return parse_statement(value, value, arr0());
+			if (child == right) {
+				return parse_statement(value, value, list0());
 			}
-			Value next = parse_next();
-			Value operand = parse_dispatch(NUM(token_expression), next, child, NUM(token_expression));
-			return parse_statement(value, value, arr1(operand));
-		}
-
-		default:
-			break;
+			return parse_statement(value, value, list1(parse_dispatch(token_expression, parse_next(), token_expression)));
 	}
-
 	report("keyword syntax");
-	return V_undef();
+	return NULL;
 }
 
-static Value parse_indexation (Value value, Value child, Value right, Value props) {
-	(void)props;
-	/* operands are [container, index], the same order as other operators */
-	Arr *indexes = arr_of(GET(right)->child);
-	Value accumulated = child;
+static Node *parse_indexation (Node *child, Node *right) {
+	NodeList *indexes = nodes_req(right);
+	Node *acc = child;
 	for (size_t i = 0; i < indexes->length; i++) {
-		Value index = indexes->items[i];
-		accumulated = parse_operation(value, NUM(token_membership), arr2(accumulated, index));
+		acc = parse_operation(token_membership, list2(acc, indexes->items[i]));
 	}
-	return accumulated;
+	return acc;
 }
 
-static Value parse_invocation (Value value, Value child, Value right, Value props) {
-	(void)value;
-	(void)props;
-	GET(right)->props = NUM(token_membership);
-	return parse_operation(NUM(token_membership), NUM(token_expression), arr2(child, right));
+static Node *parse_invocation (Node *child, Node *right) {
+	node_req(right)->props = token_membership;
+	return parse_operation(token_expression, list2(child, right));
 }
 
-static Value parse_identifier (Value value, Value child, Value right, Value props) {
-	switch (sw(OPT(right, token))) {
+static Node *parse_identifier (int64_t value, Node *child, Node *right, int64_t props) {
+	if (!right) return child;
+	switch (right->token) {
 		case token_operator:
-			if (sw(props) == token_keyword) {
-				break;
-			}
-			/* parse arrow functions i.e a => ... */
-			if (leq(GET(right)->props, NUM(token_direction)) && !leq(value, NUM(token_iterable))) {
-				long long childValue = sw(GET(child)->value);
-				if (childValue == token_identifier) {
-					child = parse_expression(NUM(token_expression), value, arr1(child));
-					childValue = token_expression;
+			if (props != token_keyword && right->props == token_direction && value != token_iterable) {
+				if (child->value == token_identifier) {
+					child = parse_expression(token_expression, value, list1(child));
 				}
-				if (childValue == token_expression) {
-					/* the body is handed to the function literal as its next token, which displaces the lookahead, so keep the lookahead and restore it after */
-					Value skipped = parse_next();
-					Value bodyTarget = parse_next();
-					(void)skipped;
-					Value body = parse_dispatch(value, bodyTarget, right, props);
-					Value after = parse_peek();
-					Value prev = parse_prev(body);
-					Value subroutine = parse_subroutine(value, value, arr1(prev));
-					child = parse_identifier(value, child, subroutine, props);
+				if (child->value == token_expression) {
+					parse_next();
+					Node *body = parse_dispatch(value, parse_next(), props);
+					Node *after = parse_peek();
+					child = parse_identifier(value, child, parse_subroutine(value, value, list1(parse_prev(body))), props);
 					parse_prev(after);
 				}
 			}
 			break;
-
 		case token_subroutine:
-			/* parse functions i.e () {} or (a) {} but avoid keyword prefixed i.e if (a) {} */
-			if (leq(GET(child)->value, NUM(token_expression))) {
-				if (sw(props) == token_keyword) {
-					return child;
-				}
-				GET(child)->props = NUM(token_parameters);
-				parse_parameters(NUM(token_parameters), child, right, props);
-				GET(right)->token = NUM(token_expression);
-				GET(right)->props = NUM(token_expression);
-				GET(right)->value = NUM(token_expression);
-				Value next = parse_next();
-				return parse_function(V_undef(), NUM(token_expression), arr2(child, next));
+			if (child->value == token_expression) {
+				if (props == token_keyword) return child;
+				child->props = token_parameters;
+				parse_parameters(token_parameters, child, right, props);
+				right->token = right->props = right->value = token_expression;
+				return parse_function(list2(child, parse_next()));
 			}
 			break;
-
-		/* either single access or multiplex access i.e a[0] or a[0,1,2] which is unrolled to a[0][1][2] */
 		case token_membership:
-			if (is_property(value)) {
-				break;
-			} else {
-				Value next = parse_next();
-				Value indexed = parse_indexation(value, child, next, props);
-				Value peek = parse_peek();
-				return parse_identifier(value, indexed, peek, props);
-			}
-
-		/* either method invocation or something else i.e a.b vs a.b() */
+			if (token_property(value)) break;
+			return parse_identifier(value, parse_indexation(child, parse_next()), parse_peek(), props);
 		case token_expression:
-			if (is_property(value)) {
-				break;
-			} else {
-				Value next = parse_next();
-				Value invoked = parse_invocation(value, child, next, props);
-				Value peek = parse_peek();
-				return parse_identifier(value, invoked, peek, props);
-			}
-
-		default:
-			break;
+			if (token_property(value)) break;
+			return parse_identifier(value, parse_invocation(child, parse_next()), parse_peek(), props);
 	}
-
 	return child;
 }
 
-static Value parse_identifiee (Value value, Value child, Value right, Value props) {
-	switch (sw(GET(child)->token)) {
+static Node *parse_identifiee (int64_t value, Node *child, Node *right, int64_t props) {
+	node_req(child);
+	switch (child->token) {
 		case token_membership:
 		case token_subroutine:
-			/* a pattern i.e ({a, b = 1}) => a, not an object or array literal */
-			GET(child)->token = NUM(token_expression);
-			GET(child)->types = V_num(0);
-			parse_parameters(value, child, NUM(token_expression), props);
+			child->token = token_expression;
+			child->types = 0;
+			parse_parameters(value, child, child, props);
 			break;
-
 		case token_identifier:
-			if (truthy(value) && !truthy(GET(child)->types)) {
-				GET(child)->types = NUM(token_variable);
-			}
+			if (value && !child->types) child->types = token_variable;
 			break;
-
 		case token_expression:
-			switch (sw(GET(child)->props)) {
-				/* rest parameter i.e (...args) */
-				case token_iterable: {
-					Value second = arr_get(arr_of(GET(child)->child), 1);
-					parse_identifiee(value, second, right, props);
+			switch (child->props) {
+				case token_iterable:
+					parse_identifiee(value, node_at(child, 1), right, props);
 					break;
-				}
 				case token_as: {
-					Arr *items = arr_of(GET(child)->child);
+					NodeList *items = nodes_req(child);
 					for (size_t i = 0; i < items->length; i++) {
-						Value entry = items->items[i];
-						if (leq(GET(entry)->token, NUM(token_identifier))) {
-							right = entry;
-						} else {
-							return V_undef();
-						}
+						if (!items->items[i] || items->items[i]->token != token_identifier) return NULL;
 					}
-					/* the JavaScript reads `index` here, which is not defined in this function: a ReferenceError */
-					js_fail();
+					ally_fail();
 					break;
 				}
 				case token_initialize:
 				case token_assignment:
-					GET(child)->props = NUM(token_assignment_optional);
-					/* falls through to the assignee check, as the JavaScript does */
-					if (token_assignee(GET(child)->props)) {
-						Value item = arr_get(arr_of(GET(child)->child), dbl(value) - dbl(value));
-						parse_identifiee(value, item, right, props);
-					}
-					break;
+					child->props = token_assignment_optional;
+					/* fall through */
 				default:
-					if (token_assignee(GET(child)->props)) {
-						Value item = arr_get(arr_of(GET(child)->child), dbl(value) - dbl(value));
-						parse_identifiee(value, item, right, props);
+					if (token_assignee(child->props)) {
+						parse_identifiee(value, node_at(child, 0), right, props);
 					}
 					break;
 			}
 			break;
-
-		default:
-			break;
 	}
-
 	return child;
 }
 
-static void parse_parameters (Value value, Value child, Value right, Value props) {
-	Arr *items = arr_of(GET(child)->child);
+static void parse_parameters (int64_t value, Node *child, Node *right, int64_t props) {
+	NodeList *items = nodes_req(child);
 	for (size_t i = 0; i < items->length; i++) {
 		parse_identifiee(value, items->items[i], right, props);
 	}
@@ -1235,161 +819,101 @@ static void parse_parameters (Value value, Value child, Value right, Value props
 
 /* ------------------------------------------------------------------ verify */
 
-static Node *parse_verify (double value, Node *child, Node *frame, Arr *stack, double index, double count, double state, Node *scope, Arr *queue) {
-	Arr *items = arr_of(child->child);
+static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count, int64_t state, Node *scope, NodeList *queue) {
+	NodeList *items = nodes_req(child);
 	for (size_t i = 0; i < items->length; i++) {
-		Node *entry = node_of(items->items[i]);
-		entry->frame = V_node(frame);
-		entry->scope = V_node(scope);
-		entry->state = V_num(state);
-		entry->stack = V_num(count);
-		entry->index = V_num(count - dbl(frame->stack));
+		Node *entry = node_req(items->items[i]);
+		entry->frame = frame;
+		entry->scope = scope;
+		entry->state = state;
+		entry->stack = count;
+		entry->index = count - frame->stack;
 
-		switch (sw(entry->token)) {
-			/* the type keyword of a cast i.e int(x) */
+		switch (entry->token) {
 			case token_typings:
-				break;
-
-			case token_literal:
-				if (sw(entry->value) == token_function) {
-					push(V_arr(queue), V_node(entry));
-					if (truthy(entry->superclass)) {
-						Node *superclass = node_of(entry->superclass);
-						superclass->frame = V_node(frame);
-						superclass->scope = V_node(scope);
-						superclass->state = V_num(state);
-						if (!parse_lookup(value, superclass, frame, stack, 0, count, state, scope)) {
-							report_name("unknown superclass ", superclass->child.kind == K_STR ? superclass->child.as.s : text_ascii(""));
-						}
-					}
-					if (index) {
-						switch (sw(child->props)) {
-							case token_initialize:
-							case token_assignment: {
-								Node *first = node_of(arr_get(arr_of(child->child), 0));
-								Value declared = first->declared;
-								if (!truthy(declared)) {
-									declared = first->types;
-								}
-								/* convert classes to functions that return an object i.e def bar (a) { var b = a } is converted to fun bar (a) return {a, b: a} */
-								if (sw(declared) == token_definite) {
-									Node *target = node_of(arr_get(arr_of(entry->child), index));
-									target->types = NUM(token_subroutine);
-									entry->types = NUM(token_subroutine);
-								}
-								break;
-							}
-							default:
-								break;
-						}
-					}
-				}
-				break;
-
 			case token_operator:
 				break;
-
-			case token_identifier: {
-				int skip = 0;
-				if (!truthy(entry->types)) {
-					/* ignore if a property access i.e access.property */
-					if (index && (is_property(child->props) || is_property(V_num(-dbl(child->props))))) {
-						skip = 1;
-					} else if (parse_lookup(value, entry, frame, stack, 0, count, state, scope)) {
-						/* found variable, if object namespace convert i.e {a, b, c} to {a: a, b: b, c: c} */
-						if (leq(child->types, NUM(token_subroutine))) {
-							Node *copy = node_copy(entry);
-							copy->index = V_num(index);
-							copy->state = V_num(state);
-							copy->global = V_bool(0);
-							entry = copy;
-							Value existing = arr_get(arr_of(child->child), index);
-							Value operation = parse_operation(V_node(entry), NUM(token_assignment), arr2(V_node(entry), existing));
-							arr_set(arr_of(child->child), index, operation);
-						} else {
-							skip = 1;
-						}
-					} else if (entry->child.kind == K_STR && text_eq(entry->child.as.s, "super") && truthy(parse_super(entry, frame))) {
-						skip = 1;
-					} else {
-						/* only error if not implicit assignment, i.e a = 1 is valid if a is not in any scope; a is created within scope i.e a = 1 converted to var a = 1 */
-						switch (sw(child->props)) {
-							/* for step of children {} assigns step each iteration */
-							case token_for_in:
-							case token_for_of:
-							case token_initialize:
-							case token_assignment:
-								if (!index) {
-									entry->value = V_num(value + dbl(entry->index));
-									break;
-								}
-								report("undefined variable");
-								break;
-							default:
-								report("undefined variable");
-								break;
+			case token_literal:
+				if (entry->value == token_function) {
+					nodes_push(queue, entry);
+					if (entry->superclass) {
+						entry->superclass->frame = frame;
+						entry->superclass->scope = scope;
+						entry->superclass->state = state;
+						if (!parse_lookup(value, entry->superclass, frame, stack, 0, count)) {
+							report_name("unknown superclass ", entry->superclass->child_kind == CHILD_STR ? entry->superclass->child.str : text_ascii(""));
 						}
 					}
-				} else if (parse_lookup(value, entry, frame, stack, leq(child->types, NUM(token_subroutine)) ? dbl(frame->stack) : count, count, state, scope)) {
-					skip = 1;
-				} else {
-					/* value is the stack reference offset of the current module */
-					entry->value = V_num(value + dbl(entry->index));
+					if (index && (child->props == token_initialize || child->props == token_assignment)) {
+						Node *first = node_req(node_at(child, 0));
+						int64_t declared = first->declared ? first->declared : first->types;
+						if (declared == token_definite) {
+							Node *target = node_req(node_at(entry, (long)index));
+							target->types = token_subroutine;
+							entry->types = token_subroutine;
+						}
+					}
 				}
-
-				if (!skip) {
+				break;
+			case token_identifier: {
+				int declare = 1;
+				if (!entry->types) {
+					if (index && (token_property(child->props) || token_property(-child->props))) {
+						declare = 0;
+					} else if (parse_lookup(value, entry, frame, stack, 0, count)) {
+						if (child->types == token_subroutine) {
+							Node *copy = node_copy(entry);
+							copy->index = index;
+							copy->state = state;
+							copy->global = 0;
+							Node *existing = items->items[index];
+							items->items[index] = parse_operation(token_assignment, list2(copy, existing));
+							entry = copy;
+						} else {
+							declare = 0;
+						}
+					} else if (entry->child_kind == CHILD_STR && text_eq(entry->child.str, "super") && parse_super(entry, frame)) {
+						declare = 0;
+					} else {
+						if (!index && (child->props == token_for_in || child->props == token_for_of || child->props == token_initialize || child->props == token_assignment)) {
+							entry->value = value + entry->index;
+						} else {
+							report("undefined variable");
+						}
+					}
+				} else if (parse_lookup(value, entry, frame, stack, child->types == token_subroutine ? frame->stack : count, count)) {
+					declare = 0;
+				} else {
+					entry->value = value + entry->index;
+				}
+				if (declare) {
 					entry->declared = entry->types;
-					/* stack[count++] = entry.types = entry */
-					entry->types = V_node(entry);
-					arr_set(stack, count, V_node(entry));
-					count += 1;
+					entry->types = TYPE_DECLARED;
+					nodes_set(stack, (long)count++, entry);
 				}
 				break;
 			}
-
 			case token_subroutine:
-				parse_verify(value, entry, entry, stack, 0, count, state + 1, scope, arr_of(arr0()));
+				parse_verify(value, entry, entry, stack, 0, count, state + 1, scope, list0());
 				break;
-
-			default: {
-				switch (sw(entry->props)) {
-					/* upgrade reference identifier to declaration */
+			default:
+				switch (entry->props) {
 					case token_as:
-						parse_identifiee(V_num(value), V_node(entry), V_node(child), V_num(value));
+						parse_identifiee(value, entry, child, value);
 						break;
 					case token_in:
 					case token_of:
-						/* upgrade to special in/of operator used in for statements i.e for var a in b {} */
-						if (leq(child->props, NUM(token_for))) {
-							entry->props = V_num(-dbl(entry->props));
-						}
-						/* falls through */
+						if (child->props == token_for) entry->props = -entry->props;
+						/* fall through */
 					case token_initialize:
 					case token_assignment:
 					case token_assignment_optional: {
-						Node *first = node_of(arr_get(arr_of(entry->child), 0));
-						switch (sw(first->value)) {
-							/* update destructuring syntax i.e {a, b} = c */
-							case token_membership:
-							case token_subroutine:
-								entry->value = entry->props;
-								parse_identifiee(V_num(0), V_node(first), V_node(child), entry->value);
-								break;
-							/* a = 1 */
-							case token_identifier:
-								switch (sw(child->types)) {
-									/* upgrade assignment identifier to declaration if not already */
-									case token_subroutine:
-										if (!truthy(first->types)) {
-											first->types = NUM(token_variable);
-										}
-										break;
-									default:
-										break;
-								}
-								break;
-							default:
-								break;
+						Node *first = node_req(node_at(entry, 0));
+						if (first->value == token_membership || first->value == token_subroutine) {
+							entry->value = entry->props;
+							parse_identifiee(0, first, child, entry->value);
+						} else if (first->value == token_identifier && child->types == token_subroutine && !first->types) {
+							first->types = token_variable;
 						}
 						break;
 					}
@@ -1397,153 +921,108 @@ static Node *parse_verify (double value, Node *child, Node *frame, Arr *stack, d
 						parse_export(frame);
 						break;
 					case token_import:
-						parse_import(value, entry, frame);
+						parse_import(entry, frame);
 						break;
 					case token_membership:
 					case token_properties:
 					case token_properties_optional:
-						/* if the left hand side of an assigment variant */
 						if (token_assignee(child->props) && index == 0) {
-							entry->props = V_num(-dbl(entry->props));
+							entry->props = -entry->props;
 						}
 						break;
-					default:
-						break;
 				}
-
-				/* recurse on subexpressions, updating the count after in case where there are more declaration */
-				count = dbl(parse_verify(value, entry, frame, stack, 0, count, state, scope, queue)->count);
+				count = parse_verify(value, entry, frame, stack, 0, count, state, scope, queue)->count;
 				break;
-			}
 		}
-
-		/* mostly 0 or 1 for expressions, where 0 denotes the left hand side of an expression and 1 is the right */
-		index += 1;
+		index++;
 	}
 
 	if (child == frame) {
-		/* traverse into function scopes */
 		for (size_t i = 0; i < queue->length; i++) {
-			Node *fn = node_of(queue->items[i]);
-			/* parameters start at the current count, declarations after the function were counted since it was queued */
-			fn->stack = V_num(count);
-			parse_verify(value, fn, fn, stack, 0, count, state + 1, fn, arr_of(arr0()));
+			Node *fn = queue->items[i];
+			fn->stack = count;
+			parse_verify(value, fn, fn, stack, 0, count, state + 1, fn, list0());
 		}
-		child->count = V_num(count - dbl(child->stack));
+		child->count = count - child->stack;
 	} else {
-		child->count = V_num(count);
+		child->count = count;
 	}
 	return child;
 }
 
-static Node *parse_lookup (double value, Node *child, Node *frame, Arr *stack, double index, double count, double state, Node *scope) {
-	(void)state;
-	(void)scope;
+static Node *parse_lookup (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count) {
 	while (count > index) {
-		count -= 1;
-		Value found = arr_get(stack, count);
-		if (!truthy(found)) {
-			continue;
-		}
-		Node *entry = node_of(found);
-		if (!leq(child->props, entry->props)) {
-			continue;
-		}
-
-		/* found reference */
-		child->types = V_num(0);
-		child->index = entry->index;
-		child->state = V_num(dbl(frame->state) - dbl(entry->state));
-
-		/* not a global variable or stack variable i.e is closure/object variable */
-		if (truthy(entry->state)) {
-			/* if entry is in an outer scope, upgrade its defining frame (and any intermediate frames) to heap-allocated */
-			if (!same(entry->frame, V_node(frame))) {
-				Value s = V_node(frame);
-				while (truthy(s) && !same(s, entry->frame)) {
-					s = node_of(s)->frame;
-					if (truthy(s)) {
-						Node *holder = node_of(s);
-						if (!truthy(holder->types)) {
-							holder->types = NUM(token_enviroment);
-						}
+		Node *entry = nodes_get(stack, (long)--count);
+		if (entry && child->props == entry->props) {
+			child->types = 0;
+			child->index = entry->index;
+			child->state = frame->state - entry->state;
+			if (entry->state) {
+				if (entry->frame != frame) {
+					Node *s = frame;
+					while (s && s != entry->frame) {
+						s = s->frame;
+						if (s && !s->types) s->types = token_enviroment;
 					}
 				}
+				child->target = entry->frame;
+			} else {
+				child->value = value + entry->index;
+				child->global = 1;
 			}
-			child->target = entry->frame;
-		} else {
-			/* offset by the current modules offset */
-			child->value = V_num(value + dbl(entry->index));
-			child->global = V_bool(1);
+			return entry;
 		}
-
-		return entry;
 	}
 	return NULL;
 }
 
-/* super in a plain object refers to the enclosing object i.e {fun get var key => super[key]} */
-static Value parse_super (Node *child, Node *frame) {
-	Value target = frame->frame;
-	while (truthy(target) && !leq(node_of(target)->types, NUM(token_subroutine))) {
-		target = node_of(target)->frame;
+static Node *parse_super (Node *child, Node *frame) {
+	Node *target = frame ? frame->frame : NULL;
+	while (target && target->types != token_subroutine) {
+		target = target->frame;
 	}
-	if (truthy(target)) {
-		Value s = V_node(frame);
-		while (truthy(s) && !same(s, target)) {
-			s = node_of(s)->frame;
-			if (truthy(s)) {
-				Node *holder = node_of(s);
-				if (!truthy(holder->types)) {
-					holder->types = NUM(token_enviroment);
-				}
-			}
+	if (target) {
+		for (Node *s = frame; s && s != target;) {
+			s = s->frame;
+			if (s && !s->types) s->types = token_enviroment;
 		}
 		child->target = target;
-		child->self = V_bool(1);
+		child->self = 1;
 	}
 	return target;
 }
 
-/* top-level export only */
 static void parse_export (Node *frame) {
-	if (truthy(frame->frame)) {
-		report("invalid export");
-	}
+	if (frame->frame) report("invalid export");
 }
 
-/* top-level import only. Builtin modules are bound by the compiler, nothing is loaded. */
-static void parse_import (double value, Node *child, Node *frame) {
-	(void)value;
-	if (truthy(frame->frame)) {
-		report("invalid import");
-	}
+static void parse_import (Node *child, Node *frame) {
+	if (frame->frame) report("invalid import");
 
-	Node *spec = node_of(arr_get(arr_of(child->child), 0));
-	if (leq(spec->types, NUM(token_builtin))) {
-		Text *name = join_text(arr_of(spec->child));
-		Node *members = node_of(arr_get(arr_of(child->child), 1));
-		if (!leq(members->token, NUM(token_identifier))) {
-			Arr *entries = arr_of(members->child);
+	Node *spec = node_req(node_at(child, 0));
+	if (spec->types == token_builtin) {
+		Text *name = texts_join(strs_req(spec));
+		Node *members = node_req(node_at(child, 1));
+		if (members->token != token_identifier) {
+			NodeList *entries = nodes_req(members);
 			const char **known = module_members(name);
 			for (size_t i = 0; i < entries->length; i++) {
-				Node *entry = node_of(entries->items[i]);
-				/* this.state_modules[name] is undefined for an unknown module, so its includes() call throws */
-				if (!known) js_fail();
-				if (!(entry->child.kind == K_STR && text_in_list(known, entry->child.as.s))) {
-					/* unknown ${name} member ${entry.child} */
+				Node *entry = node_req(entries->items[i]);
+				if (!known) ally_fail();
+				if (!(entry->child_kind == CHILD_STR && text_in_list(known, entry->child.str))) {
 					char *head = utf8_text(name);
-					char *tail = utf8_text(to_str(entry->child));
-					char *message = arena_alloc(js_arena, strlen(head) + strlen(tail) + 32);
-					snprintf(message, strlen(head) + strlen(tail) + 32, "ally: unknown %s member %s", head, tail);
-					js_throw(message);
+					char *tail = utf8_text(entry->child_kind == CHILD_STR ? entry->child.str : text_ascii(""));
+					size_t len = strlen(head) + strlen(tail) + 32;
+					char *message = arena_alloc(ally_arena, len);
+					snprintf(message, len, "ally: unknown %s member %s", head, tail);
+					ally_error(message);
 				}
 			}
 		}
 		return;
 	}
 
-	Text *path = join_text(arr_of(spec->child));
+	Text *path = texts_join(strs_req(spec));
 	if (starts_with(path, "http://") || starts_with(path, "https://")) {
 		report("URL imports are not supported");
 	}
@@ -1551,56 +1030,54 @@ static void parse_import (double value, Node *child, Node *frame) {
 		report("file imports require a loader");
 	}
 	Loaded loaded = state_loader(path, state_path);
-
 	long idx = -1;
 	for (size_t i = 0; i < state_files->length; i++) {
-		Value file = state_files->items[i];
-		if (file.kind == K_STR && text_equal(file.as.s, loaded.path)) {
+		if (text_equal(state_files->items[i], loaded.path)) {
 			idx = (long)i;
 			break;
 		}
 	}
-
 	if (idx == -1) {
 		idx = (long)state_files->length;
-		arr_push(state_files, V_str(loaded.path));
-		Text savedValue = state_value;
-		Value savedChild = state_child;
-		double savedToken = state_token;
-		long savedIndex = state_index;
-		Text *savedPath = state_path;
+		texts_push(state_files, loaded.path);
+		Text saved_value = state_value;
+		Node *saved_child = state_child;
+		double saved_token = state_token;
+		long saved_index = state_index;
+		Text *saved_path = state_path;
 
 		state_path = loaded.path;
 		lexer_open(loaded.source);
-		Node *module = node_of(parse_program(state_count, V_null()));
-		state_count += dbl(module->count);
+		Node *module = parse_program(state_count, NULL);
+		state_count += module->count;
 
-		state_value = savedValue;
-		state_child = savedChild;
-		state_token = savedToken;
-		state_index = savedIndex;
-		state_path = savedPath;
+		state_value = saved_value;
+		state_child = saved_child;
+		state_token = saved_token;
+		state_index = saved_index;
+		state_path = saved_path;
 
-		child->module = V_node(module);
-		child->first_load = V_bool(1);
+		child->module = module;
+		child->first_load = 1;
 	} else {
-		child->first_load = V_bool(0);
+		child->first_load = 0;
 	}
-	child->module_index = V_num((double)idx);
+	child->module_index = idx;
 }
 
-/* a builtin module is an identifier, i.e sys. It becomes a literal marked as builtin. */
-static Value parse_specifier (Value child) {
-	Node *node = node_of(child);
-	if (leq(node->token, NUM(token_identifier))) {
-		if (node->child.kind != K_STR || !module_members(node->child.as.s)) {
-			report_name("unknown module ", node->child.kind == K_STR ? node->child.as.s : text_ascii(""));
+static Node *parse_specifier (Node *child) {
+	if (child->token == token_identifier) {
+		if (child->child_kind != CHILD_STR || !module_members(child->child.str)) {
+			report_name("unknown module ", child->child_kind == CHILD_STR ? child->child.str : text_ascii(""));
 		}
-		Value name = node->child;
-		node->token = NUM(token_literal);
-		node->value = NUM(token_string);
-		node->types = NUM(token_builtin);
-		node->child = arr1(name);
+		Text *name = child->child.str;
+		child->token = token_literal;
+		child->value = token_string;
+		child->types = token_builtin;
+		TextList *list = texts_new();
+		texts_push(list, name);
+		child->child_kind = CHILD_STRS;
+		child->child.strs = list;
 	}
 	return child;
 }
