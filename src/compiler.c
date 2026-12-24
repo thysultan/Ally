@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "ally.h"
+#include "shared.h"
 
 /* ------------------------------------------------------------------ text builder */
 

@@ -1,8 +1,8 @@
-/* allyc: the native driver. It compiles one Ally program to C in <root>/builds/<name>.c, then builds
+/* ally: the native driver. It compiles one Ally program to C in <root>/builds/<name>.c, then builds
  * that C with cc into <root>/builds/<name>, and prints the executable path. <root> is the parent of
- * the directory holding allyc.
+ * the directory holding ally.
  *
- *   allyc [--emit] [--name <name>] <file.ally>
+ *   ally [--emit] [--name <name>] <file.ally>
  *
  * --emit writes the generated C to stdout instead of building. The golden comparison uses it. */
 /* -std=c11 hides the POSIX calls used here (realpath, readlink, posix_spawnp, getcwd) unless this is set */
@@ -23,7 +23,7 @@
 #include <mach-o/dyld.h>
 #endif
 
-#include "ally.h"
+#include "shared.h"
 
 extern char **environ;
 
@@ -272,7 +272,7 @@ static int build_program (const char *file, const char *name, const char *argv0,
 /* ------------------------------------------------------------------ main */
 
 static void usage (void) {
-	fprintf(stderr, "usage: allyc [--emit] [--name <name>] <file.ally>\n");
+	fprintf(stderr, "usage: ally [--emit] [--name <name>] <file.ally>\n");
 }
 
 int main (int argc, char **argv) {

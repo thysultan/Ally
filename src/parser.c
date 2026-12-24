@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "ally.h"
+#include "shared.h"
 
 #define TOKEN_SUPER TOKEN_H5('s','u','p','e','r')
 

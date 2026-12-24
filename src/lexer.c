@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "ally.h"
+#include "shared.h"
 
 /* ------------------------------------------------------------------ arena, errors, text */
 

@@ -1,6 +1,6 @@
 /* Shared types and declarations for the native Ally compiler. */
-#ifndef ALLY_H
-#define ALLY_H
+#ifndef SHARED_H
+#define SHARED_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -327,4 +327,4 @@ int64_t token_property (int64_t value);
 int64_t token_argument (int64_t value);
 int token_assignee (int64_t value);
 
-#endif
+#endif /* SHARED_H */
