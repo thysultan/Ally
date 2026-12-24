@@ -264,7 +264,7 @@ int number = 64_000
 flt number = 64.000
 dec number = 128.000
 
-obj object = {int len = 0, str str = ''}
+obj object = {int len = 0, str text = ''}
 str string = 'hello'
 
 obj array = ['hello']

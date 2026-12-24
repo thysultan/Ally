@@ -1423,4 +1423,73 @@ i64 mod_net (void) {
 	return module;
 }
 
+// type helper methods: str.name(...) compiles to a direct call of typ_str_name(arc, arv), and each
+// checks its argument types first, returning null when they do not match
+
+// integer argument at, or fallback when it is missing or null; 0 when it is not a number
+static int typ_index (i64 arc, p64 arv, i64 at, i64 fallback, i64 *out) {
+	if (arc <= at || any_is_nil(arv[at])) {
+		*out = fallback;
+		return 1;
+	}
+	if (any_is_nan(arv[at])) return 0;
+	*out = dec_int(arv[at]);
+	return 1;
+}
+
+static i64 typ_clamp (i64 i, i64 n) {
+	if (i < 0) i += n;
+	return i < 0 ? 0 : i > n ? n : i;
+}
+
+// str.charCodeAt(s, i = 0): the character code at i, null when out of range
+i64 typ_str_charCodeAt (i64 arc, p64 arv) {
+	i64 i;
+	if (arc < 1 || !any_is_str(arv[0]) || !typ_index(arc, arv, 1, 0, &i)) return IS_NIL;
+	p64 obj = str_obj(arv[0]);
+	if (i < 0 || i >= len_to_get(obj, i64)) return IS_NIL;
+	return any_to_dec(mem_to_get(obj, s32)[i], 0);
+}
+
+// str.fromCharCode(c, ...): a string of the given character codes
+i64 typ_str_fromCharCode (i64 arc, p64 arv) {
+	c32 *chars = malloc((size_t)(arc > 0 ? arc : 1) * sizeof(c32));
+	for (i64 i = 0; i < arc; i++) {
+		if (any_is_nan(arv[i])) {
+			free(chars);
+			return IS_NIL;
+		}
+		chars[i] = (c32)dec_int(arv[i]);
+	}
+	i64 r = mkstr(chars, arc);
+	free(chars);
+	return r;
+}
+
+// str.slice(s, start = 0, end = length): negative positions count from the end
+i64 typ_str_slice (i64 arc, p64 arv) {
+	if (arc < 1 || !any_is_str(arv[0])) return IS_NIL;
+	p64 obj = str_obj(arv[0]);
+	i64 n = len_to_get(obj, i64), a, b;
+	if (!typ_index(arc, arv, 1, 0, &a) || !typ_index(arc, arv, 2, n, &b)) return IS_NIL;
+	a = typ_clamp(a, n);
+	b = typ_clamp(b, n);
+	return mkstr(mem_to_get(obj, s32) + a, b > a ? b - a : 0);
+}
+
+// str.indexOf(s, needle, from = 0): position of needle in s, -1 when absent
+i64 typ_str_indexOf (i64 arc, p64 arv) {
+	i64 from;
+	if (arc < 2 || !any_is_str(arv[0]) || !any_is_str(arv[1]) || !typ_index(arc, arv, 2, 0, &from)) return IS_NIL;
+	p64 hay = str_obj(arv[0]), needle = str_obj(arv[1]);
+	i64 n = len_to_get(hay, i64), m = len_to_get(needle, i64);
+	s32 h = mem_to_get(hay, s32), k = mem_to_get(needle, s32);
+	if (from < 0) from = 0;
+	if (from > n) from = n;
+	for (i64 i = from; i + m <= n; i++) {
+		if (m == 0 || memcmp(h + i, k, (size_t)m * sizeof(c32)) == 0) return any_to_dec(i, 0);
+	}
+	return any_to_dec(-1, 0);
+}
+
 #endif

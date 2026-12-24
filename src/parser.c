@@ -110,6 +110,7 @@ static Node *parse_typings (int64_t value, Node *child, Node *right, int64_t pro
 static Node *parse_bare_function (int64_t props);
 static Node *parse_lambda (int64_t value, Node *child, Node *right, int64_t props);
 static Node *parse_property (int64_t value, Node *child);
+static Node *parse_method (int64_t value, Node *child, int64_t props);
 static Node *parse_dispatch (int64_t value, Node *child, int64_t props);
 static Node *parse_children (int64_t value, Node *child, int64_t props);
 static Node *parse_priority (int64_t value, Node *child, Node *right, int64_t props);
@@ -282,7 +283,9 @@ static Node *parse_typings (int64_t value, Node *child, Node *right, int64_t pro
 	if (right && right->token == token_typings && value != token_function && value != token_definite) {
 		Node *peek = parse_peek();
 		if (!peek || peek->token != token_expression) {
-			right->token = right->value = token_identifier;
+			char message[64];
+			snprintf(message, sizeof message, "%s is a type keyword and cannot be a name", type_name(right->props));
+			report(message);
 		}
 	}
 	if (value == token_function && right) {
@@ -423,7 +426,37 @@ static Node *parse_lambda (int64_t value, Node *child, Node *right, int64_t prop
 	return lambda;
 }
 
+/* <type>.<name>(args), i.e str.charCodeAt(s, 0): a helper method of a type keyword, checked here
+ * so an unknown method is a compile error and the compiler can emit a direct call */
+static Node *parse_method (int64_t value, Node *child, int64_t props) {
+	parse_next();
+	Node *name = parse_next();
+	if (!name || name->child_kind != CHILD_STR) {
+		report("invalid variable");
+		return NULL;
+	}
+	if (!type_method(child->props, name->child.str)) {
+		char prefix[64];
+		snprintf(prefix, sizeof prefix, "unknown %s method ", type_name(child->props));
+		report_name(prefix, name->child.str);
+	}
+	Node *peek = parse_peek();
+	if (!peek || peek->token != token_expression) {
+		char prefix[64];
+		snprintf(prefix, sizeof prefix, "%s method must be called: ", type_name(child->props));
+		report_name(prefix, name->child.str);
+	}
+	Node *method = lexer_node_str(token_method, token_method, child->props, name->child.str);
+	method->caret = child->caret;
+	return parse_identifier(value, method, peek, props);
+}
+
 static Node *parse_property (int64_t value, Node *child) {
+	if (token_property(value) && child && child->token == token_typings) {
+		char message[64];
+		snprintf(message, sizeof message, "%s is a type keyword and cannot be a name", type_name(child->props));
+		report(message);
+	}
 	if (token_property(value) && child && child->child_kind == CHILD_STR) {
 		child->token = child->value = token_identifier;
 	}
@@ -440,8 +473,13 @@ static Node *parse_children (int64_t value, Node *child, int64_t props) {
 	switch (child->token) {
 		case token_literal:
 			return parse_literal(value, child);
-		case token_typings:
+		case token_typings: {
+			Node *peek = parse_peek();
+			if (peek && peek->token == token_operator && peek->props == token_properties) {
+				return parse_method(value, child, props);
+			}
 			return parse_typings(child->props, child, parse_next(), props);
+		}
 		case token_keyword:
 			return parse_keywords(child->props, child, child, value);
 		case token_operator:
@@ -832,6 +870,7 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 		switch (entry->token) {
 			case token_typings:
 			case token_operator:
+			case token_method:
 				break;
 			case token_literal:
 				if (entry->value == token_function) {

@@ -1,0 +1,11 @@
+import sys as {console}
+var s = "hello"
+console.print(str.charCodeAt(s, 0), str.charCodeAt(s), str.charCodeAt(s, 4), str.charCodeAt(s, 9), str.charCodeAt(42, 0))
+console.print(str.fromCharCode(104, 105), str.fromCharCode(), str.fromCharCode("x"))
+console.print(str.slice(s, 1, 3), str.slice(s, 2), str.slice(s, -3), str.slice(s, -3, -1), str.slice(s, 4, 1), str.slice(7))
+console.print(str.indexOf(s, "l"), str.indexOf(s, "l", 3), str.indexOf(s, "z"), str.indexOf(s, ""), str.indexOf(s, 1))
+var code = 0
+for var i of 0...4 {
+	code += str.charCodeAt(s, i)
+}
+console.print(code, str.charCodeAt(s[1], 0))

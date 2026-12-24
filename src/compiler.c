@@ -726,7 +726,59 @@ static Text *compile_destruct_dispatch (int64_t value, Node *child, Node *frame,
 
 /* ------------------------------------------------------------------ operator */
 
+/* ------------------------------------------------------------------ type methods */
+
+typedef struct TypeMethod {
+	int64_t type;
+	const char *name;
+	const char *function;
+} TypeMethod;
+
+static const TypeMethod type_methods[] = {
+	{token_string, "charCodeAt", "typ_str_charCodeAt"},
+	{token_string, "fromCharCode", "typ_str_fromCharCode"},
+	{token_string, "slice", "typ_str_slice"},
+	{token_string, "indexOf", "typ_str_indexOf"},
+};
+
+const char *type_method (int64_t type, Text *name) {
+	for (size_t i = 0; i < sizeof type_methods / sizeof type_methods[0]; i++) {
+		if (type_methods[i].type == type && text_eq(name, type_methods[i].name)) return type_methods[i].function;
+	}
+	return NULL;
+}
+
+const char *type_name (int64_t type) {
+	switch (type) {
+		case token_integer: return "int";
+		case token_character: return "chr";
+		case token_decimal: return "dec";
+		case token_float: return "flt";
+		case token_string: return "str";
+		case token_object: return "obj";
+		case token_definite: return "def";
+		case token_function: return "fun";
+		case token_variable: return "var";
+		default: return "type";
+	}
+}
+
+/* str.name(args) calls the runtime function directly: no lookup of the callee at runtime */
+static Text *compile_method (Node *method, Node *args, Node *frame, int64_t stack, int64_t index) {
+	Buf buf = buf_new();
+	put(&buf, "{{");
+	put_text(&buf, compile_dispatch(token_expression, args, frame, stack, index));
+	put(&buf, "rax=");
+	put(&buf, type_method(method->props, method->child.str));
+	put(&buf, "(rdi,rsp);}}");
+	return finish(&buf);
+}
+
 static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
+	Node *callee = nodes_get(child, 0);
+	if (value == token_expression && callee && callee->token == token_method) {
+		return compile_method(callee, nodes_get(child, 1), frame, stack, index);
+	}
 	Buf buf = buf_new();
 	put(&buf, "{");
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 0), frame, stack, index));

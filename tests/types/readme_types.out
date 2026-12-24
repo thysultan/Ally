@@ -1,1 +1,1 @@
-q {len:0,str:q} [[hello],[world]] return1 8
+q {len:0,text:q} [[hello],[world]] return1 8

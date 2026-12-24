@@ -32,6 +32,7 @@
 #define token_identifier (5LL)
 #define token_enviroment (6LL)
 #define token_builtin (7LL)
+#define token_method (8LL)
 #define token_expression (40LL)
 #define token_parameters (41LL)
 #define token_membership (91LL)
@@ -286,6 +287,11 @@ typedef struct Loaded {
 	Text *source;
 } Loaded;
 extern Loaded (*state_loader) (Text *spec, Text *from);
+
+/* Type helper methods, i.e str.charCodeAt(s, i): the runtime C function for a type keyword and
+ * method name, or NULL when the type has no such method. */
+const char *type_method (int64_t type, Text *name);
+const char *type_name (int64_t type);
 
 /* Pipeline entry points. */
 Node *parse_program (int64_t value, Node *child);
