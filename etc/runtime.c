@@ -16,6 +16,8 @@
 #include <unistd.h>   // access
 
 // typings
+// a fast path the generated code should contain inline rather than call
+#define hot static inline __attribute__((always_inline))
 // char32_t for U"..." strings. macOS does not ship <uchar.h>, so the type is declared here.
 typedef uint_least32_t char32_t;
 typedef char32_t c32;
@@ -79,7 +81,7 @@ static p64 are;
 #define mem_to_any(a) (any_to_nan(IS_MEM,a))
 #define sub_to_any(a) (any_to_nan(IS_SUB,a))
 #define chr_to_any(a) (str_to_any(-((i64)(a))))
-#define cof_to_dec(a) (((i64)(a))<<8)
+#define cof_to_dec(a) ((i64)((u64)(i64)(a)<<8))
 #define exp_to_dec(a) (((i64)(a))&0xFF)
 #define any_to_dec(a,b) (cof_to_dec(a)|exp_to_dec(b))
 
@@ -151,21 +153,26 @@ static p08 heap_chunk (i64 bytes) {
 	return start;
 }
 
-p64 new_to_get (i64 count, i64 size) {
+static p08 heap_alloc_slow (i64 need) {
+	if (need > ALLY_CHUNK_BYTES / 4) return heap_chunk(need);
+	heap_top = heap_chunk(ALLY_CHUNK_BYTES);
+	heap_end = heap_top + ALLY_CHUNK_BYTES;
+	p08 at = heap_top;
+	heap_top += need;
+	return at;
+}
+
+static inline p64 new_to_get (i64 count, i64 size) {
 	i64 bytes = count * size;
 	if (bytes < 32) bytes = 32;
 	bytes = (bytes + 15) & ~15LL;
 	i64 need = bytes + 16;
 	p08 at;
-	if (need > ALLY_CHUNK_BYTES / 4) {
-		at = heap_chunk(need);
-	} else {
-		if (heap_end - heap_top < need) {
-			heap_top = heap_chunk(ALLY_CHUNK_BYTES);
-			heap_end = heap_top + ALLY_CHUNK_BYTES;
-		}
+	if (__builtin_expect(heap_end - heap_top >= need && need <= ALLY_CHUNK_BYTES / 4, 1)) {
 		at = heap_top;
 		heap_top += need;
+	} else {
+		at = heap_alloc_slow(need);
 	}
 	p64 block = (p64)(at + 16);
 	block[-2] = bytes;
@@ -187,6 +194,28 @@ static i64 heap_size (const void *p) {
 // is value mem[i] with key sub_keys(mem)[i], and a key is appended without moving the others
 #define sub_cap(o) (mem_to_get(o, p64) ? mem_to_get(o, p64)[-2] / 16 : 0)
 static p64 sub_keys (p64 mem) { return mem ? mem + mem[-2] / 16 : mem; }
+
+// a function frame on the C stack that is about to become a value (a constructor's result) moves to
+// the heap; a frame already there is returned as it is
+p64 frame_to_heap (p64 frame) {
+	if (heap_size(frame)) return frame;
+	p64 obj = new_to_get(4, sizeof(i64));
+	i64 n = len_to_get(frame, i64);
+	obj[0] = frame[0];
+	len_to_set(obj, n);
+	fun_to_set(obj, fun_to_get(frame, i64));
+	p64 mem = mem_to_get(frame, p64);
+	if (mem) {
+		i64 cap = sub_cap(frame);
+		p64 moved = new_to_get(cap * 2, sizeof(i64)), keys = sub_keys(mem), mkeys = sub_keys(moved);
+		for (i64 i = 0; i < cap; i++) {
+			moved[i] = mem[i];
+			mkeys[i] = keys[i];
+		}
+		mem_to_set(obj, moved);
+	}
+	return obj;
+}
 
 p64 new_to_del (i64 rax, i64 rbx, p64 pax) {
 	return pax;
@@ -338,7 +367,25 @@ static int num_align (i64 a, i64 b, __int128 *x, __int128 *y, i64 *e) {
 	return 1;
 }
 
-static i64 num_add (i64 a, i64 b, i64 sign) {
+static i64 num_add_wide (i64 a, i64 b, i64 sign);
+
+// equal exponents, the usual case for integers, add the coefficients in place: the exponent byte is
+// masked off, so the i64 sum overflows exactly when the coefficient leaves 56 bits. A fraction sum
+// ending in zero still needs normalizing, so it takes the general path
+hot i64 num_add (i64 a, i64 b, i64 sign) {
+	if (((a ^ b) & 0xFF) == 0) {
+		i64 r;
+		int over = sign > 0 ? __builtin_add_overflow(a & ~0xFFLL, b & ~0xFFLL, &r)
+			: __builtin_sub_overflow(a & ~0xFFLL, b & ~0xFFLL, &r);
+		if (!over) {
+			if (r == 0) return 0;
+			if ((i08)(a & 0xFF) >= 0 || (r >> 8) % 10 != 0) return r | (a & 0xFF);
+		}
+	}
+	return num_add_wide(a, b, sign);
+}
+
+static i64 num_add_wide (i64 a, i64 b, i64 sign) {
 	if (dec_c(a) == 0) return dec_pack(sign * dec_c(b), dec_e(b));
 	if (dec_c(b) == 0) return dec_pack(dec_c(a), dec_e(a));
 	__int128 x, y;
@@ -383,7 +430,15 @@ static i64 num_mod (i64 a, i64 b) {
 	return dec_pack(ca < 0 ? -r : r, dec_e(b));
 }
 
-static i64 num_cmp (i64 a, i64 b) {
+static i64 num_cmp_wide (i64 a, i64 b);
+
+// equal exponents compare as plain integers, since the exponent byte is the same
+hot i64 num_cmp (i64 a, i64 b) {
+	if (((a ^ b) & 0xFF) == 0) return a < b ? -1 : a > b;
+	return num_cmp_wide(a, b);
+}
+
+static i64 num_cmp_wide (i64 a, i64 b) {
 	__int128 x, y;
 	i64 e;
 	if (!num_align(a, b, &x, &y, &e)) {
@@ -1034,7 +1089,7 @@ static i64 str_to_num (i64 v) {
 }
 
 // type casts i.e dec(x), kind: 3 dec, 5 str, 6 obj, 7 var, 8 nil
-i64 any_truthy (i64 v);
+static i64 any_truthy (i64 v);
 
 i64 any_to_cast (i64 v, i64 kind) {
 	switch (kind) {
@@ -1066,14 +1121,22 @@ i64 any_to_cast (i64 v, i64 kind) {
 }
 
 static int str_eq (i64 a, i64 b) {
+	if (!any_is_chr(a) && !any_is_chr(b)) {
+		p64 x = any_to_val(a, p64), y = any_to_val(b, p64);
+		i64 n = len_to_get(x, i64);
+		if (n != len_to_get(y, i64)) return 0;
+		s32 p = mem_to_get(x, s32), q = mem_to_get(y, s32);
+		if (p == q) return 1;
+		for (i64 i = 0; i < n; i++) if (p[i] != q[i]) return 0;
+		return 1;
+	}
 	p64 x = str_obj(a), y = str_obj(b);
 	i64 n = len_to_get(x, i64);
 	if (n != len_to_get(y, i64)) return 0;
 	return n == 0 || memcmp(mem_to_get(x, s32), mem_to_get(y, s32), n * sizeof(c32)) == 0;
 }
 
-static int val_order (i64 a, i64 b) {
-	if (!any_is_nan(a) && !any_is_nan(b)) return (int)num_cmp(a, b);
+static int str_order (i64 a, i64 b) {
 	if (any_is_str(a) && any_is_str(b)) {
 		p64 x = str_obj(a), y = str_obj(b);
 		i64 nx = len_to_get(x, i64), ny = len_to_get(y, i64);
@@ -1086,8 +1149,13 @@ static int val_order (i64 a, i64 b) {
 	return 0;
 }
 
+hot int val_order (i64 a, i64 b) {
+	if (!any_is_nan(a) && !any_is_nan(b)) return (int)num_cmp(a, b);
+	return str_order(a, b);
+}
+
 // equality: numbers by value, strings by content, everything else by identity
-static int val_eq (i64 a, i64 b) {
+static inline int val_eq (i64 a, i64 b) {
 	if (a == b) return 1;
 	int na = any_is_nan(a), nb = any_is_nan(b);
 	if (na || nb) return na && nb && any_is_str(a) && any_is_str(b) && str_eq(a, b);
@@ -1124,7 +1192,7 @@ static int val_deq (i64 a, i64 b) {
 }
 
 // truthiness: null and false are falsy, zero is falsy, everything else is truthy
-i64 any_truthy (i64 v) {
+hot i64 any_truthy (i64 v) {
 	if (any_is_nan(v)) {
 		switch (any_to_tag(v, i64)) {
 			case IS_NIL: return 0;
@@ -1157,15 +1225,15 @@ p64 any_to_obj (i64 v, i64 writable) {
 }
 
 // operators: numbers
-i64 any_to_add (i64 a, i64 b) {
-	if (any_is_nan(a) || any_is_nan(b)) {
+hot i64 any_to_add (i64 a, i64 b) {
+	if (__builtin_expect(any_is_nan(a) || any_is_nan(b), 0)) {
 		if (any_is_str(a) || any_is_str(b)) return any_to_seq(a, b);
 		return IS_NIL;
 	}
 	return num_add(a, b, 1);
 }
 
-i64 any_to_sub (i64 a, i64 b) {
+hot i64 any_to_sub (i64 a, i64 b) {
 	if (any_is_nan(a) || any_is_nan(b)) return IS_NIL;
 	return num_add(a, b, -1);
 }
@@ -1261,10 +1329,10 @@ i64 any_to_cmp (i64 a, i64 b) { return var_to_any(val_eq(a, b)); }
 i64 any_to_ump (i64 a, i64 b) { return var_to_any(!val_eq(a, b)); }
 i64 any_to_cmq (i64 a, i64 b) { return var_to_any(val_deq(a, b)); }
 i64 any_to_umq (i64 a, i64 b) { return var_to_any(!val_deq(a, b)); }
-i64 any_to_ltn (i64 a, i64 b) { return var_to_any(val_order(a, b) < 0); }
-i64 any_to_gtn (i64 a, i64 b) { return var_to_any(val_order(a, b) > 0); }
-i64 any_to_lte (i64 a, i64 b) { return var_to_any(val_order(a, b) <= 0); }
-i64 any_to_gte (i64 a, i64 b) { return var_to_any(val_order(a, b) >= 0); }
+hot i64 any_to_ltn (i64 a, i64 b) { return var_to_any(val_order(a, b) < 0); }
+hot i64 any_to_gtn (i64 a, i64 b) { return var_to_any(val_order(a, b) > 0); }
+hot i64 any_to_lte (i64 a, i64 b) { return var_to_any(val_order(a, b) <= 0); }
+hot i64 any_to_gte (i64 a, i64 b) { return var_to_any(val_order(a, b) >= 0); }
 
 // sizeof, keyof, typeof
 // size of an array, object, string or the parameter count of a function, nan for anything else
@@ -1518,13 +1586,14 @@ i64 any_to_dic (p64 obj, i64 pair) {
 	return obj_put(obj, m > 0 ? smem[0] : IS_NIL, m > 1 ? smem[1] : IS_NIL);
 }
 
-// property of an object, by key; pos receives the property index or -1
+// property of an object, by key; pos receives the property index or -1, and hint is the index this
+// access site found last time, checked first
 // when writable is non-zero and the key is absent, appends the key with null and points *slot at it
-i64 any_to_key (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 unused_rsi, i64 writable) {
+i64 any_to_key (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 hint, i64 writable) {
 	if (!obj) obj = any_to_obj(container, 1);
-	i64 at = obj_find(obj, key);
+	p64 mem = mem_to_get(obj, p64);
+	i64 at = hint >= 0 && hint < len_to_get(obj, i64) && val_eq(key, sub_keys(mem)[hint]) ? hint : obj_find(obj, key);
 	if (at >= 0) {
-		p64 mem = mem_to_get(obj, p64);
 		*pos = at;
 		*slot = &mem[at];
 		return mem[at];

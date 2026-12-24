@@ -91,7 +91,9 @@ static Text *compile_children_prologue (int64_t value, Node *child, int64_t stac
 static Text *compile_children_epilogue (int64_t value, Node *child);
 static Text *compile_children_iterator (int64_t value, Node *child, int64_t stack);
 static Text *compile_children_dispatch (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
-static Text *compile_children_allocate (int64_t value, int64_t index);
+static int frame_escapes (Node *node);
+static int frame_on_stack (int64_t kind, Node *child);
+static Text *compile_children_allocate (int64_t value, int64_t index, int on_stack);
 static Text *compile_children_relocate (int64_t value, int64_t stack, int64_t index);
 static Text *compile_destruct (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
 static Text *compile_destruct_iterator (int64_t value, Node *child, int64_t stack);
@@ -391,11 +393,22 @@ static void put_literal_units (Buf *buf, Text *text) {
 	put(buf, "\"");
 }
 
+/* String literals, each emitted once as a static string object _sN, so equal literals share one object
+   (property keys then match by identity) and using one is a single assignment. */
+static TextList *state_strings;
+
 static Text *compile_literal_string (Text *child) {
+	if (!state_strings) state_strings = texts_new();
+	size_t index = 0;
+	for (; index < state_strings->length; index++) {
+		Text *seen = state_strings->items[index];
+		if (seen->length == child->length && (!child->length || memcmp(seen->units, child->units, child->length * sizeof(uint16_t)) == 0)) break;
+	}
+	if (index == state_strings->length) texts_push(state_strings, child);
 	Buf buf = buf_new();
-	put(&buf, "{static c32 str[]=");
-	put_literal_units(&buf, child);
-	put(&buf, ";static i64 rbp[4];fun_to_set(rbp,&fun_of_str);len_to_set(rbp,(i64)(sizeof(str)/sizeof(c32)-1));env_to_set(rbp,art);mem_to_set(rbp,str);rax=str_to_any(rbp);}");
+	put(&buf, "rax=str_to_any(_s");
+	put_i64(&buf, (int64_t)index);
+	put(&buf, ");");
 	return finish(&buf);
 }
 
@@ -464,17 +477,17 @@ static Text *compile_children_prologue (int64_t value, Node *child, int64_t stac
 	switch (value) {
 		case token_enviroment:
 			return child->types
-				? compile_children_allocate(value, index)
+				? compile_children_allocate(value, index, frame_on_stack(value, child))
 				: compile_children_relocate(value, child->index, index);
 		case token_subroutine:
 			if (child->types) {
 				int64_t kind = child->types == token_enviroment ? child->types : value;
-				return compile_children_allocate(kind, index);
+				return compile_children_allocate(kind, index, frame_on_stack(kind, child));
 			}
 			return compile_children_relocate(value, child->index, index);
 		case token_membership:
 			return child->types
-				? compile_children_allocate(value, index)
+				? compile_children_allocate(value, index, 0)
 				: compile_children_relocate(value, max_i64(child->index, stack), index);
 		case token_parameters: {
 			int64_t length = (int64_t)nodes_req(child)->length;
@@ -494,7 +507,8 @@ static Text *compile_children_prologue (int64_t value, Node *child, int64_t stac
 static Text *compile_children_epilogue (int64_t value, Node *child) {
 	switch (value) {
 		case token_subroutine:
-			return (child->types && child->types != token_enviroment) ? text_ascii("rax=sub_to_any(rbp);") : text_ascii("");
+			if (!child->types || child->types == token_enviroment) return text_ascii("");
+			return frame_on_stack(token_subroutine, child) ? text_ascii("rbp=frame_to_heap(rbp);rax=sub_to_any(rbp);") : text_ascii("rax=sub_to_any(rbp);");
 		case token_membership:
 			return child->types ? text_ascii("rax=mem_to_any(rbp);") : text_ascii("");
 		default:
@@ -573,18 +587,65 @@ static Text *compile_children_dispatch (int64_t value, Node *child, Node *frame,
 	}
 }
 
-static Text *compile_children_allocate (int64_t value, int64_t index) {
+/* Whether something inside a scope may keep a pointer to its frame after the scope ends: functions and
+   object literals capture the frame they are created in, `self` makes a frame a value, and imports,
+   yield and await run code that may do either. A frame nothing can keep lives on the C stack. */
+static int frame_escapes (Node *node);
+
+static int frame_escapes_inside (Node *node) {
+	if (node->child_kind == CHILD_NODES && node->child.nodes) {
+		for (size_t i = 0; i < node->child.nodes->length; i++) {
+			if (frame_escapes(node->child.nodes->items[i])) return 1;
+		}
+	}
+	return 0;
+}
+
+static int frame_escapes (Node *node) {
+	if (!node) return 0;
+	if (node->self) return 1;
+	if (node->token == token_literal && node->value == token_function) return 1;
+	if (node->token == token_subroutine && node->types && node->types != token_enviroment) return 1;
+	if (node->value == token_import || node->value == token_yield || node->value == token_await) return 1;
+	if (node->token == token_import || node->token == token_yield || node->token == token_await) return 1;
+	if (node->superclass || node->module) return 1;
+	return frame_escapes_inside(node);
+}
+
+/* A block's or function's frame goes on the C stack when nothing inside can keep it. Object literals
+   are values and never do. A function frame that ends up returned as an object is copied to the heap
+   then (frame_to_heap). */
+static int frame_on_stack (int64_t kind, Node *child) {
+	if (child->token == token_literal && child->value == token_function) {
+		return !child->superclass && !frame_escapes_inside(child);
+	}
+	return kind == token_enviroment && child->token == token_subroutine && !frame_escapes(child);
+}
+
+static Text *compile_children_allocate (int64_t value, int64_t index, int on_stack) {
 	switch (value) {
 		case token_enviroment:
 		case token_subroutine: {
 			Buf buf = buf_new();
 			put(&buf, "i64 rsi=0;i64 rdi=");
 			put_i64(&buf, index);
-			put(&buf, ";p64 rbp=new_to_get(0,8);");
-			if (index) {
-				put(&buf, value == token_subroutine
-					? "p64 rsp=new_to_get(rdi*2,8);mem_to_set(rbp,rsp);"
-					: "p64 rsp=new_to_get(rdi*1,8);mem_to_set(rbp,rsp);");
+			if (on_stack) {
+				int64_t slots = value == token_subroutine ? index * 2 : index;
+				put(&buf, ";i64 rbq[");
+				put_i64(&buf, 6 + slots);
+				put(&buf, "]={0};p64 rbp=rbq;");
+				if (index) {
+					put(&buf, "rbq[4]=");
+					put_i64(&buf, slots * 8);
+					put(&buf, ";p64 rsp=rbq+6;mem_to_set(rbp,rsp);");
+				}
+			} else {
+				put(&buf, ";p64 rbp=new_to_get(0,8);");
+				if (index) {
+					put(&buf, value == token_subroutine
+						? "p64 rsp=new_to_get(rdi*2,8);mem_to_set(rbp,rsp);"
+						: "p64 rsp=new_to_get(rdi*1,8);mem_to_set(rbp,rsp);");
+				}
 			}
 			put(&buf, "len_to_set(rbp,rdi);env_to_set(rbp,art);p64 art=rbp;");
 			return finish(&buf);
@@ -1365,6 +1426,19 @@ static Text *compile_assemble (Text *body) {
 	put(&buf, "#include \"runtime.c\"\nstatic i64 _re[");
 	put_i64(&buf, state_files->length ? (int64_t)state_files->length : 1);
 	put(&buf, "];\nstatic i64 _rs[8388608];\n");
+	for (size_t i = 0; state_strings && i < state_strings->length; i++) {
+		put(&buf, "static c32 _c");
+		put_i64(&buf, (int64_t)i);
+		put(&buf, "[]=");
+		put_literal_units(&buf, state_strings->items[i]);
+		put(&buf, ";static i64 _s");
+		put_i64(&buf, (int64_t)i);
+		put(&buf, "[4]={0,(i64)_c");
+		put_i64(&buf, (int64_t)i);
+		put(&buf, ",(i64)(sizeof(_c");
+		put_i64(&buf, (int64_t)i);
+		put(&buf, ")/sizeof(c32)-1),(i64)&fun_of_str};\n");
+	}
 	for (size_t i = 0; i < state_stack->length; i++) {
 		put(&buf, "static i64 fun");
 		put_i64(&buf, (int64_t)i);

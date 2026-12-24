@@ -1,19 +1,24 @@
 // Runs every tests/**/*.ally program and compares its stdout with the sibling .out file.
 // A program passes when it compiles, exits with status 0 and prints exactly the expected text.
+// Programs build and run in parallel, one per CPU, since compiling the runtime dominates the time.
 import {readFileSync, readdirSync, existsSync, statSync} from 'node:fs'
 import {join, relative, dirname} from 'node:path'
-import {spawnSync} from 'node:child_process'
+import {spawn} from 'node:child_process'
 import {fileURLToPath} from 'node:url'
+import {availableParallelism} from 'node:os'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const ally = join(here, '..', 'builds', 'ally')
 
-// Compiles file with builds/ally and returns the executable path. A failure throws the compiler's stderr.
-function build (file, name) {
-	const result = spawnSync(ally, ['--name', name, file], {encoding: 'utf8'})
-	if (result.error) throw new Error(`ally: cannot run ${ally} (run make -C src): ${result.error.message}`)
-	if (result.status !== 0) throw new Error(result.stderr.replace(/\n$/, ''))
-	return result.stdout.replace(/\n$/, '')
+function run (command, args, timeout) {
+	return new Promise(resolve => {
+		const child = spawn(command, args, {timeout})
+		let stdout = '', stderr = ''
+		child.stdout.on('data', chunk => stdout += chunk)
+		child.stderr.on('data', chunk => stderr += chunk)
+		child.on('error', error => resolve({error, stdout, stderr}))
+		child.on('close', (status, signal) => resolve({status, signal, stdout, stderr}))
+	})
 }
 
 function find (dir) {
@@ -25,47 +30,45 @@ function find (dir) {
 	}).sort()
 }
 
-const failures = []
-const programs = find(here)
-for (const program of programs) {
+// the failure message for one program, or null when it passes
+async function check (program) {
 	const name = relative(here, program).replace(/\.ally$/, '').replace(/[\\/]/g, '__')
 	const expectedPath = program.replace(/\.ally$/, '.out')
-	const label = relative(here, program)
-
-	if (!existsSync(expectedPath)) {
-		failures.push(`${label}: missing ${relative(here, expectedPath)}`)
-		console.log(`FAIL ${label} (missing .out)`)
-		continue
-	}
+	if (!existsSync(expectedPath)) return {short: 'missing .out', long: `missing ${relative(here, expectedPath)}`}
 	const expected = readFileSync(expectedPath, 'utf8')
 
-	let executable
-	try {
-		executable = build(program, name)
-	} catch (error) {
-		failures.push(`${label}: ${error.message}`)
-		console.log(`FAIL ${label} (did not compile)`)
-		continue
-	}
+	const build = await run(ally, ['--name', name, program])
+	if (build.error) return {short: 'did not compile', long: `cannot run ${ally} (run make -C src): ${build.error.message}`}
+	if (build.status !== 0) return {short: 'did not compile', long: build.stderr.replace(/\n$/, '')}
 
-	const run = spawnSync(executable, {encoding: 'utf8', timeout: 5000})
-	if (run.error || run.signal) {
-		failures.push(`${label}: killed (${run.signal || run.error.code})`)
-		console.log(`FAIL ${label} (killed)`)
-		continue
-	}
-	if (run.status !== 0) {
-		failures.push(`${label}: exit status ${run.status}\n${run.stderr}`)
-		console.log(`FAIL ${label} (exit ${run.status})`)
-		continue
-	}
-	if (run.stdout !== expected) {
-		failures.push(`${label}: output differs\n--- expected\n${expected}--- actual\n${run.stdout}`)
-		console.log(`FAIL ${label} (output)`)
-		continue
-	}
-	console.log(`ok   ${label}`)
+	// generous, since the OS checks each freshly built binary on first launch and parallel launches queue
+	const result = await run(build.stdout.replace(/\n$/, ''), [], 30000)
+	if (result.error || result.signal) return {short: 'killed', long: `killed (${result.signal || result.error.code})`}
+	if (result.status !== 0) return {short: `exit ${result.status}`, long: `exit status ${result.status}\n${result.stderr}`}
+	if (result.stdout !== expected) return {short: 'output', long: `output differs\n--- expected\n${expected}--- actual\n${result.stdout}`}
+	return null
 }
+
+const programs = find(here)
+const outcomes = new Array(programs.length)
+let next = 0
+await Promise.all(Array.from({length: availableParallelism()}, async () => {
+	while (next < programs.length) {
+		const i = next++
+		outcomes[i] = await check(programs[i])
+	}
+}))
+
+const failures = []
+programs.forEach((program, i) => {
+	const label = relative(here, program)
+	if (outcomes[i]) {
+		failures.push(`${label}: ${outcomes[i].long}`)
+		console.log(`FAIL ${label} (${outcomes[i].short})`)
+	} else {
+		console.log(`ok   ${label}`)
+	}
+})
 
 console.log(`\n${programs.length - failures.length}/${programs.length} passed`)
 if (failures.length) {

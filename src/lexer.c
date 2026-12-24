@@ -174,8 +174,8 @@ double lexer_comment (double value) {
 double lexer_number (double value) {
 	if (lexer_scan() > 48) {
 		return lexer_decimal(0, 0);
-	} else if (lexer_scan() == 48 && raw_char(state_index + 1) == 46) {
-		/* 0.4 is a decimal, not an octal prefix */
+	} else if (lexer_scan() == 48 && (raw_char(state_index + 1) == 46 || raw_char(state_index + 1) == 101 || raw_char(state_index + 1) == 69)) {
+		/* 0.4 and 0e-2 are decimals, not an octal prefix */
 		return lexer_decimal(0, 0);
 	} else if (lexer_scan() == 35) {
 		return lexer_hexadecimal(lexer_move(0));
@@ -767,7 +767,7 @@ int lexer_exact_number (long start, long end, int64_t *coef, int64_t *exponent) 
 	if (start >= end || start < 0 || (size_t)end > state_value.length) return 0;
 	uint16_t first = state_value.units[start];
 	if (first < '0' || first > '9') return 0;
-	if (first == '0' && start + 1 < end && state_value.units[start + 1] != '.') return 0;
+	if (first == '0' && start + 1 < end && state_value.units[start + 1] != '.' && state_value.units[start + 1] != 'e' && state_value.units[start + 1] != 'E') return 0;
 	__int128 c = 0;
 	int64_t e = 0;
 	int digits = 0, point = 0;
