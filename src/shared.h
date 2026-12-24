@@ -291,6 +291,7 @@ extern Loaded (*state_loader) (Text *spec, Text *from);
 /* Type helper methods, i.e str.charCodeAt(s, i): the runtime C function for a type keyword and
  * method name, or NULL when the type has no such method. */
 const char *type_method (int64_t type, Text *name);
+const char *type_property (int64_t type, Text *name);
 const char *type_name (int64_t type);
 
 /* Pipeline entry points. */

@@ -5,7 +5,7 @@ Pronounced L-I, Ally is a static programming language with semi-optional types. 
 ## Reserved
 
 ```
-int, flt, str, obj, def, fun, var,
+int, flt, dec, str, obj, def, fun, var, nil,
 true, false, null,
 import, export, as,
 continue, break, return, throw, keyof, typeof, sizeof, instanceof,
@@ -563,4 +563,64 @@ math.tan(flt target) flt
 math.max(flt ...arguments) flt
 math.min(flt ...arguments) flt
 math.hypot(flt ...arguments) flt
+math.acos(flt target) flt
+math.acosh(flt target) flt
+math.asin(flt target) flt
+math.asinh(flt target) flt
+math.atan(flt target) flt
+math.atanh(flt target) flt
+math.atan2(flt y, flt x) flt
+math.clz32(flt target) flt
+math.exp(flt target) flt
+math.expm1(flt target) flt
+math.fround(flt target) flt
+math.imul(flt a, flt b) flt
+math.log1p(flt target) flt
+math.log2(flt target) flt
+math.log10(flt target) flt
+math.pow(flt base, flt exponent) flt
+math.sinh(flt target) flt
+math.tanh(flt target) flt
+
+math.E
+math.LN10
+math.LN2
+math.LOG10E
+math.LOG2E
+math.PI
+math.SQRT1_2
+math.SQRT2
 ```
+
+Results are computed as doubles and stored as DEC64, so results with more than 16 significant digits are rounded. A result or argument that DEC64 cannot hold (infinities, magnitudes past about 1e143 or below 1e-128) is `nan` (null), and `math.max()` with no arguments is `nan`.
+
+### Number
+
+The number types `int`, `flt` and `dec` share these helpers. Each is called as `flt.name(...)`.
+
+```
+flt.isNaN(flt value) bool
+flt.isFinite(flt value) bool
+flt.isInteger(flt value) bool
+flt.isSafeInteger(flt value) bool
+flt.parseFloat(str text) flt
+flt.parseInt(str text, int radix) flt
+
+flt.valueOf(flt value) flt
+flt.toString(flt value, int radix) str
+flt.toFixed(flt value, int digits) str
+flt.toPrecision(flt value, int digits) str
+flt.toExponential(flt value, int digits) str
+flt.toLocaleString(flt value) str
+
+flt.EPSILON
+flt.MAX_SAFE_INTEGER
+flt.MIN_SAFE_INTEGER
+flt.MAX_VALUE
+flt.MIN_VALUE
+flt.NaN
+flt.POSITIVE_INFINITY
+flt.NEGATIVE_INFINITY
+```
+
+Numbers are DEC64, so `flt.MAX_VALUE`, `flt.MIN_VALUE`, `flt.POSITIVE_INFINITY` and `flt.NEGATIVE_INFINITY` are `nan` (null), and `flt.NaN` is `null`. `flt.isNaN` is true for `null` only, so a string is not NaN. Rounding follows JavaScript: a tie rounds up. `toLocaleString` formats for en-US with at most three fraction digits.

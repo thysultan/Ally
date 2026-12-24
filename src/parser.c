@@ -59,7 +59,7 @@ static void report_name (const char *prefix, Text *name) {
 /* Builtin modules and their members. */
 static const char *sys_members[] = {"console", "args", "read", "write", "exit", "exists", "mkdir", "run", NULL};
 static const char *net_members[] = {"stringify", NULL};
-static const char *math_members[] = {"random", "abs", "ceil", "floor", "round", "sign", "trunc", "sqrt", "cbrt", "log", "cos", "cosh", "sin", "tan", "max", "min", "hypot", NULL};
+static const char *math_members[] = {"random", "abs", "ceil", "floor", "round", "sign", "trunc", "sqrt", "cbrt", "log", "cos", "cosh", "sin", "tan", "max", "min", "hypot", "acos", "acosh", "asin", "asinh", "atan", "atanh", "atan2", "clz32", "exp", "expm1", "fround", "imul", "log1p", "log2", "log10", "pow", "sinh", "tanh", "E", "LN10", "LN2", "LOG10E", "LOG2E", "PI", "SQRT1_2", "SQRT2", NULL};
 
 static const char **module_members (Text *name) {
 	if (text_eq(name, "sys")) return sys_members;
@@ -435,12 +435,25 @@ static Node *parse_method (int64_t value, Node *child, int64_t props) {
 		report("invalid variable");
 		return NULL;
 	}
-	if (!type_method(child->props, name->child.str)) {
+	int is_method = type_method(child->props, name->child.str) != NULL;
+	int is_property = type_property(child->props, name->child.str) != NULL;
+	if (!is_method && !is_property) {
 		char prefix[64];
 		snprintf(prefix, sizeof prefix, "unknown %s method ", type_name(child->props));
 		report_name(prefix, name->child.str);
 	}
 	Node *peek = parse_peek();
+	if (is_property && !is_method) {
+		if (peek && peek->token == token_expression) {
+			char prefix[64];
+			snprintf(prefix, sizeof prefix, "%s property cannot be called: ", type_name(child->props));
+			report_name(prefix, name->child.str);
+		}
+		/* a static property is read by calling its function with no arguments */
+		Node *read = lexer_node_str(token_method, token_method, child->props, name->child.str);
+		read->caret = child->caret;
+		return parse_invocation(read, parse_expression(token_expression, token_membership, list0()));
+	}
 	if (!peek || peek->token != token_expression) {
 		char prefix[64];
 		snprintf(prefix, sizeof prefix, "%s method must be called: ", type_name(child->props));

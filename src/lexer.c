@@ -228,7 +228,7 @@ double lexer_decimal (double value, double index) {
 	do {
 		if (lexer_numb(lexer_scan())) {
 			double digit = lexer_scan();
-			value = lexer_move(value * 10 + digit - 48);
+			value = lexer_move(value * 10 + (digit - 48));
 		} else if (lexer_scan() == 46 && lexer_numb(lexer_look(1))) {
 			index = lexer_move((double)(state_index + 1));
 		} else if (lexer_scan() == 95) {

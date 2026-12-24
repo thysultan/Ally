@@ -769,11 +769,81 @@ static const TypeMethod type_methods[] = {
 	{token_string, "valueOf", "typ_str_valueOf"},
 	{token_string, "isWellFormed", "typ_str_isWellFormed"},
 	{token_string, "toWellFormed", "typ_str_toWellFormed"},
+	{token_integer, "isNaN", "typ_num_isNaN"},
+	{token_integer, "isFinite", "typ_num_isFinite"},
+	{token_integer, "isInteger", "typ_num_isInteger"},
+	{token_integer, "isSafeInteger", "typ_num_isSafeInteger"},
+	{token_integer, "parseFloat", "typ_num_parseFloat"},
+	{token_integer, "parseInt", "typ_num_parseInt"},
+	{token_integer, "valueOf", "typ_num_valueOf"},
+	{token_integer, "toString", "typ_num_toString"},
+	{token_integer, "toFixed", "typ_num_toFixed"},
+	{token_integer, "toPrecision", "typ_num_toPrecision"},
+	{token_integer, "toExponential", "typ_num_toExponential"},
+	{token_integer, "toLocaleString", "typ_num_toLocaleString"},
+	{token_float, "isNaN", "typ_num_isNaN"},
+	{token_float, "isFinite", "typ_num_isFinite"},
+	{token_float, "isInteger", "typ_num_isInteger"},
+	{token_float, "isSafeInteger", "typ_num_isSafeInteger"},
+	{token_float, "parseFloat", "typ_num_parseFloat"},
+	{token_float, "parseInt", "typ_num_parseInt"},
+	{token_float, "valueOf", "typ_num_valueOf"},
+	{token_float, "toString", "typ_num_toString"},
+	{token_float, "toFixed", "typ_num_toFixed"},
+	{token_float, "toPrecision", "typ_num_toPrecision"},
+	{token_float, "toExponential", "typ_num_toExponential"},
+	{token_float, "toLocaleString", "typ_num_toLocaleString"},
+	{token_decimal, "isNaN", "typ_num_isNaN"},
+	{token_decimal, "isFinite", "typ_num_isFinite"},
+	{token_decimal, "isInteger", "typ_num_isInteger"},
+	{token_decimal, "isSafeInteger", "typ_num_isSafeInteger"},
+	{token_decimal, "parseFloat", "typ_num_parseFloat"},
+	{token_decimal, "parseInt", "typ_num_parseInt"},
+	{token_decimal, "valueOf", "typ_num_valueOf"},
+	{token_decimal, "toString", "typ_num_toString"},
+	{token_decimal, "toFixed", "typ_num_toFixed"},
+	{token_decimal, "toPrecision", "typ_num_toPrecision"},
+	{token_decimal, "toExponential", "typ_num_toExponential"},
+	{token_decimal, "toLocaleString", "typ_num_toLocaleString"},
+};
+
+static const TypeMethod type_properties[] = {
+	{token_integer, "EPSILON", "typ_num_EPSILON"},
+	{token_integer, "MAX_SAFE_INTEGER", "typ_num_MAX_SAFE_INTEGER"},
+	{token_integer, "MIN_SAFE_INTEGER", "typ_num_MIN_SAFE_INTEGER"},
+	{token_integer, "MAX_VALUE", "typ_num_MAX_VALUE"},
+	{token_integer, "MIN_VALUE", "typ_num_MIN_VALUE"},
+	{token_integer, "NaN", "typ_num_NaN"},
+	{token_integer, "POSITIVE_INFINITY", "typ_num_POSITIVE_INFINITY"},
+	{token_integer, "NEGATIVE_INFINITY", "typ_num_NEGATIVE_INFINITY"},
+	{token_float, "EPSILON", "typ_num_EPSILON"},
+	{token_float, "MAX_SAFE_INTEGER", "typ_num_MAX_SAFE_INTEGER"},
+	{token_float, "MIN_SAFE_INTEGER", "typ_num_MIN_SAFE_INTEGER"},
+	{token_float, "MAX_VALUE", "typ_num_MAX_VALUE"},
+	{token_float, "MIN_VALUE", "typ_num_MIN_VALUE"},
+	{token_float, "NaN", "typ_num_NaN"},
+	{token_float, "POSITIVE_INFINITY", "typ_num_POSITIVE_INFINITY"},
+	{token_float, "NEGATIVE_INFINITY", "typ_num_NEGATIVE_INFINITY"},
+	{token_decimal, "EPSILON", "typ_num_EPSILON"},
+	{token_decimal, "MAX_SAFE_INTEGER", "typ_num_MAX_SAFE_INTEGER"},
+	{token_decimal, "MIN_SAFE_INTEGER", "typ_num_MIN_SAFE_INTEGER"},
+	{token_decimal, "MAX_VALUE", "typ_num_MAX_VALUE"},
+	{token_decimal, "MIN_VALUE", "typ_num_MIN_VALUE"},
+	{token_decimal, "NaN", "typ_num_NaN"},
+	{token_decimal, "POSITIVE_INFINITY", "typ_num_POSITIVE_INFINITY"},
+	{token_decimal, "NEGATIVE_INFINITY", "typ_num_NEGATIVE_INFINITY"},
 };
 
 const char *type_method (int64_t type, Text *name) {
 	for (size_t i = 0; i < sizeof type_methods / sizeof type_methods[0]; i++) {
 		if (type_methods[i].type == type && text_eq(name, type_methods[i].name)) return type_methods[i].function;
+	}
+	return NULL;
+}
+
+const char *type_property (int64_t type, Text *name) {
+	for (size_t i = 0; i < sizeof type_properties / sizeof type_properties[0]; i++) {
+		if (type_properties[i].type == type && text_eq(name, type_properties[i].name)) return type_properties[i].function;
 	}
 	return NULL;
 }
@@ -799,7 +869,9 @@ static Text *compile_method (Node *method, Node *args, Node *frame, int64_t stac
 	put(&buf, "{{");
 	put_text(&buf, compile_dispatch(token_expression, args, frame, stack, index));
 	put(&buf, "rax=");
-	put(&buf, type_method(method->props, method->child.str));
+	const char *function = type_method(method->props, method->child.str);
+	if (!function) function = type_property(method->props, method->child.str);
+	put(&buf, function);
 	put(&buf, "(rdi,rsp);}}");
 	return finish(&buf);
 }
