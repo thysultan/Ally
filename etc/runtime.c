@@ -1412,9 +1412,33 @@ i64 any_to_gen (i64 a, i64 b) {
 	return mem_to_any(obj);
 }
 
+// units of the code point at i: 2 for a surrogate pair, else 1
+static i64 spread_width (s32 h, i64 i, i64 units) {
+	int pair = h[i] >= 0xD800 && h[i] <= 0xDBFF && i + 1 < units && h[i + 1] >= 0xDC00 && h[i + 1] <= 0xDFFF;
+	return pair ? 2 : 1;
+}
+
 // array spread: splice elements of src into arr_obj at pos, growing its backing store
 i64 any_to_mat (i64 src, i64 unused, p64 arr_obj, p64 old_mem, i64 pos, i64 old_len) {
-	p64 s = any_to_obj(src, 0);
+	p64 s;
+	if (any_is_str(src)) {
+		// a string spreads into its code points, one single-character string each
+		p64 str = str_obj(src);
+		i64 units = len_to_get(str, i64);
+		s32 h = mem_to_get(str, s32);
+		i64 count = 0;
+		for (i64 i = 0; i < units; i++, count++) i += spread_width(h, i, units) - 1;
+		s = mkarr_obj(count);
+		p64 items = mem_to_get(s, p64);
+		i64 k = 0;
+		for (i64 i = 0; i < units; i++, k++) {
+			i64 width = spread_width(h, i, units);
+			items[k] = mkstr((const c32 *)(h + i), width);
+			i += width - 1;
+		}
+		src = mem_to_any(s);
+	}
+	s = any_to_obj(src, 0);
 	i64 m = len_to_get(s, i64);
 	p64 smem = mem_to_get(s, p64);
 	// call arguments live on the stack and the elements after pos are not written yet

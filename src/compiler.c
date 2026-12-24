@@ -1047,7 +1047,7 @@ static Text *compile_operator_iterable (int64_t value, int64_t index) {
 			Buf buf = buf_new();
 			put(&buf, "rbx=any_to_mat(rax,rax,rbp,rsp,rsi+");
 			put_i64(&buf, index);
-			put(&buf, ",rdi);if(rbx){rsi+=rbx-1;rdi+=rbx-1;if(rbp)rsp=mem_to_get(rbp,p64);}");
+			put(&buf, ",rdi);rsi+=rbx-1;rdi+=rbx-1;if(rbp)rsp=mem_to_get(rbp,p64);");
 			return finish(&buf);
 		}
 		default:
