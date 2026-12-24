@@ -205,38 +205,46 @@ static p64 mkarr_obj (i64 n) {
 }
 
 // dec64 core: a number is coefficient (56 bits) * 10^exponent (8 bits)
-static __int128 dec_round10 (__int128 c) {
-	__int128 q = c / 10, r = c % 10;
-	if (r >= 5) q++;
-	else if (r <= -5) q--;
-	return q;
-}
-
 #define DEC_HI ((__int128)36028797018963967LL)
 #define DEC_LO ((__int128)-36028797018963968LL)
-
-// pack a coefficient and exponent into a number, normalizing as dec64 requires
-static i64 dec_pack (__int128 c, i64 e) {
-	if (c == 0) return 0;
-	while (e < 0 && c % 10 == 0) { c /= 10; e++; } // drop trailing fraction zeros
-	while (c > DEC_HI || c < DEC_LO) { c = dec_round10(c); e++; }
-	while (e < -127) {
-		c = dec_round10(c);
-		e++;
-		if (c == 0) return 0;
-	}
-	if (e > 127) return IS_NIL; // too large to represent: nan
-	return (i64)(((u64)(i64)c << 8) | ((u64)e & 0xFF));
-}
-
-static __int128 dec_c (i64 v) { return (__int128)get_to_cof(v); }
-static i64 dec_e (i64 v) { return (i64)(i08)(v & 0xFF); }
 
 static __int128 dec_p10 (i64 d) {
 	__int128 x = 1;
 	for (i64 i = 0; i < d; i++) x *= 10;
 	return x;
 }
+
+// pack a coefficient and exponent into a number, normalizing as dec64 requires: excess digits are
+// dropped in one step with a single round half away from zero, so a result is never rounded twice
+static i64 dec_pack (__int128 c, i64 e) {
+	if (c == 0) return 0;
+	while (e < 0 && c % 10 == 0) { c /= 10; e++; } // drop trailing fraction zeros
+	int neg = c < 0;
+	__int128 m = neg ? -c : c, top = neg ? -DEC_LO : DEC_HI;
+	i64 k = e < -127 ? -127 - e : 0;
+	if (k > 38) return 0; // below the smallest exponent: rounds to zero
+	while (k < 38 && m / dec_p10(k) > top) k++;
+	if (k > 0) {
+		for (;;) {
+			__int128 p = dec_p10(k), q = m / p, r = m % p;
+			if (r >= p - r) q++;
+			if (q <= top || k >= 38) { m = q; break; }
+			k++;
+		}
+		e += k;
+		if (m == 0) return 0;
+		while (e < 0 && m % 10 == 0) { m /= 10; e++; }
+	}
+	// a large exponent with a short coefficient still fits once the coefficient takes the zeros
+	while (e > 127 && m * 10 <= top) { m *= 10; e--; }
+	if (e > 127) return IS_NIL; // too large to represent: nan
+	c = neg ? -m : m;
+	return (i64)(((u64)(i64)c << 8) | ((u64)e & 0xFF));
+}
+
+static __int128 dec_c (i64 v) { return (__int128)get_to_cof(v); }
+static i64 dec_e (i64 v) { return (i64)(i08)(v & 0xFF); }
+
 
 // dividing by an exact power of ten rounds once, where multiplying by an inexact 10^-k would round twice
 static f64 dec_to_dbl (i64 v) {
@@ -245,21 +253,32 @@ static f64 dec_to_dbl (i64 v) {
 	return e >= 0 ? c * pow(10.0, (f64)e) : c / pow(10.0, (f64)-e);
 }
 
+// a decimal numeral (sign, digits, point, exponent) straight to DEC64, rounding once
+static i64 dec_text (const char *t) {
+	__int128 c = 0;
+	i64 e = 0;
+	int neg = 0, frac = 0, digits = 0;
+	if (*t == '-' || *t == '+') neg = *t++ == '-';
+	for (; *t && *t != 'e' && *t != 'E'; t++) {
+		if (*t == '.') { frac = 1; continue; }
+		if (*t < '0' || *t > '9') continue;
+		if (digits < 36) { c = c * 10 + (*t - '0'); if (c) digits++; if (frac) e--; }
+		else if (!frac) e++;
+	}
+	if (*t == 'e' || *t == 'E') e += strtoll(t + 1, NULL, 10);
+	return dec_pack(neg ? -c : c, e);
+}
+
+// a double as the shortest decimal that reads back as the same double
 static i64 dbl_to_dec (f64 d) {
 	if (isnan(d) || isinf(d)) return IS_NIL;
 	if (d == 0) return 0;
 	char buf[64];
-	snprintf(buf, sizeof buf, "%.15e", d);
-	__int128 c = 0;
-	i64 sign = 1, e = 0, digits = 0;
-	char *p = buf;
-	if (*p == '-') { sign = -1; p++; }
-	while (*p && *p != 'e') {
-		if (*p >= '0' && *p <= '9') { c = c * 10 + (*p - '0'); digits++; }
-		p++;
+	for (int digits = 1; digits <= 17; digits++) {
+		snprintf(buf, sizeof buf, "%.*e", digits - 1, d);
+		if (strtod(buf, NULL) == d) break;
 	}
-	if (*p == 'e') e = strtoll(p + 1, NULL, 10);
-	return dec_pack(sign * c, e - (digits - 1));
+	return dec_text(buf);
 }
 
 // bring two numbers to a common exponent; false when the gap is too wide to align
@@ -285,11 +304,17 @@ static i64 num_add (i64 a, i64 b, i64 sign) {
 	if (dec_c(b) == 0) return dec_pack(dec_c(a), dec_e(a));
 	__int128 x, y;
 	i64 e;
-	if (!num_align(a, b, &x, &y, &e)) {
-		// the smaller term is below the precision of the larger one
-		return dec_e(a) > dec_e(b) ? dec_pack(dec_c(a), dec_e(a)) : dec_pack(sign * dec_c(b), dec_e(b));
-	}
-	return dec_pack(x + sign * y, e);
+	if (num_align(a, b, &x, &y, &e)) return dec_pack(x + sign * y, e);
+	// the gap is too wide to align exactly: the larger term takes 20 extra digits, the smaller is cut to
+	// that scale and anything cut off becomes a sticky half digit so the final rounding stays correct
+	__int128 big = dec_c(a), small = sign * dec_c(b);
+	i64 eb = dec_e(a), es = dec_e(b);
+	if (es > eb) { __int128 t = big; big = small; small = t; i64 u = eb; eb = es; es = u; }
+	i64 s = eb - 20 - es;
+	__int128 hi = big * dec_p10(20), lo = s > 38 ? 0 : small / dec_p10(s);
+	int cut = s > 38 ? small != 0 : small % dec_p10(s) != 0;
+	__int128 sum = (hi + lo) * 10 + (cut ? (small < 0 ? -5 : 5) : 0);
+	return dec_pack(sum, eb - 21);
 }
 
 static i64 num_mul (i64 a, i64 b) {
@@ -307,16 +332,25 @@ static i64 num_mod (i64 a, i64 b) {
 	if (dec_c(b) == 0) return IS_NIL;
 	__int128 x, y;
 	i64 e;
-	if (!num_align(a, b, &x, &y, &e)) return a;
-	return dec_pack(x % y, e);
+	if (num_align(a, b, &x, &y, &e)) return dec_pack(x % y, e);
+	if (dec_e(a) < dec_e(b)) return a; // |a| < |b|
+	// a = ca * 10^g in units of b's exponent: reduce 10^g modulo cb by squaring
+	__int128 cb = dec_c(b) < 0 ? -dec_c(b) : dec_c(b), ca = dec_c(a);
+	__int128 r = (ca < 0 ? -ca : ca) % cb, p = 10 % cb;
+	for (i64 g = dec_e(a) - dec_e(b); g; g >>= 1) {
+		if (g & 1) r = r * p % cb;
+		p = p * p % cb;
+	}
+	return dec_pack(ca < 0 ? -r : r, dec_e(b));
 }
 
 static i64 num_cmp (i64 a, i64 b) {
 	__int128 x, y;
 	i64 e;
 	if (!num_align(a, b, &x, &y, &e)) {
-		f64 da = dec_to_dbl(a), db = dec_to_dbl(b);
-		return da < db ? -1 : da > db;
+		// the term with the larger exponent outweighs the other entirely
+		__int128 d = dec_e(a) > dec_e(b) ? dec_c(a) : -dec_c(b);
+		return d < 0 ? -1 : d > 0;
 	}
 	return x < y ? -1 : x > y;
 }
@@ -330,36 +364,447 @@ static i64 dec_int (i64 v) {
 	return (i64)c;
 }
 
-// strings: characters are appended to a buffer, values are rendered by sb_value
-static void sb_num (sbuf *b, i64 v) {
-	if (dec_c(v) == 0) { sb_push(b, '0'); return; }
-	__int128 c = dec_c(v);
-	i64 e = dec_e(v);
-	if (c < 0) { sb_push(b, '-'); c = -c; }
-	char digits[48];
-	int n = 0;
-	do {
-		digits[n++] = (char)('0' + (int)(c % 10));
-		c /= 10;
-	} while (c > 0);
-	// digits[0] is the least significant digit
-	if (e >= 0) {
-		for (int i = n - 1; i >= 0; i--) sb_push(b, (c32)digits[i]);
-		for (i64 k = 0; k < e; k++) sb_push(b, '0');
+// wide decimal: c * 10^e with a 34-digit coefficient, twice DEC64's precision, so the elementary
+// functions are computed in decimal and round once into DEC64 instead of inheriting binary float error
+typedef unsigned __int128 u128;
+typedef struct { __int128 c; i64 e; } wd;
+typedef struct { u128 hi, lo; } u256;
+
+#define WD_MAX_E ((i64)1 << 40) // an exponent this large marks overflow, which packs to nan
+
+static u128 wd_p10 (int k) {
+	u128 x = 1;
+	for (int i = 0; i < k; i++) x *= 10;
+	return x;
+}
+
+static u256 u256_mul (u128 a, u128 b) {
+	u128 a0 = (u64)a, a1 = a >> 64, b0 = (u64)b, b1 = b >> 64;
+	u128 p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+	u128 mid = (p00 >> 64) + (u64)p01 + (u64)p10;
+	u256 r;
+	r.lo = (mid << 64) | (u64)p00;
+	r.hi = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
+	return r;
+}
+
+static int u256_ge (u256 a, u256 b) { return a.hi != b.hi ? a.hi > b.hi : a.lo >= b.lo; }
+
+// n / d for d < 2^127 when the quotient fits in 128 bits
+static u128 u256_div (u256 n, u128 d, u128 *rem) {
+	u128 q = 0, r = 0;
+	for (int i = 255; i >= 0; i--) {
+		u128 bit = i >= 128 ? (n.hi >> (i - 128)) & 1 : (n.lo >> i) & 1;
+		r = (r << 1) | bit;
+		q <<= 1;
+		if (r >= d) { r -= d; q |= 1; }
+	}
+	if (rem) *rem = r;
+	return q;
+}
+
+// normalize a magnitude to a coefficient in [10^33, 10^34), rounding half away from zero
+static wd wd_make (int neg, u256 m, i64 e) {
+	if (m.hi == 0 && m.lo == 0) return (wd){0, 0};
+	u128 top = wd_p10(34), c;
+	int k = 0;
+	while (k < 36 && u256_ge(m, u256_mul(top, wd_p10(k)))) k++;
+	if (k > 0) {
+		u128 p = wd_p10(k), r;
+		c = u256_div(m, p, &r);
+		if (r >= p - r) c++;
+		if (c == top) { c = top / 10; k++; }
+		e += k;
 	} else {
-		i64 frac = -e;
-		if (n > frac) {
-			for (i64 i = n - 1; i >= frac; i--) sb_push(b, (c32)digits[i]);
-			sb_push(b, '.');
-			for (i64 i = frac - 1; i >= 0; i--) sb_push(b, (c32)digits[i]);
-		} else {
-			sb_push(b, '0');
-			sb_push(b, '.');
-			for (i64 k = 0; k < frac - n; k++) sb_push(b, '0');
-			for (i64 i = n - 1; i >= 0; i--) sb_push(b, (c32)digits[i]);
+		c = m.lo;
+		while (c < top / 10) { c *= 10; e--; }
+	}
+	return (wd){neg ? -(__int128)c : (__int128)c, e};
+}
+
+static wd wd_small (__int128 n, i64 e) { return wd_make(n < 0, (u256){0, (u128)(n < 0 ? -n : n)}, e); }
+static wd wd_int (i64 n) { return wd_small(n, 0); }
+static i64 wd_to_dec (wd w) { return w.e > 400 ? IS_NIL : w.e < -400 ? 0 : dec_pack(w.c, w.e); }
+static int wd_sign (wd a) { return a.c < 0 ? -1 : a.c > 0; }
+static wd wd_neg (wd a) { return (wd){-a.c, a.e}; }
+static wd wd_abs (wd a) { return a.c < 0 ? wd_neg(a) : a; }
+
+// a decimal string of up to 38 significant digits, for the constants
+static wd wd_text (const char *t) {
+	int neg = *t == '-';
+	if (neg) t++;
+	u128 c = 0;
+	i64 e = 0;
+	int digits = 0, frac = 0;
+	for (; *t; t++) {
+		if (*t == '.') { frac = 1; continue; }
+		if (digits < 38) { c = c * 10 + (u128)(*t - '0'); if (c) digits++; if (frac) e--; }
+		else if (!frac) e++;
+	}
+	return wd_make(neg, (u256){0, c}, e);
+}
+
+static wd wd_mul (wd a, wd b) {
+	if (a.c == 0 || b.c == 0) return (wd){0, 0};
+	u128 x = (u128)(a.c < 0 ? -a.c : a.c), y = (u128)(b.c < 0 ? -b.c : b.c);
+	return wd_make((a.c < 0) != (b.c < 0), u256_mul(x, y), a.e + b.e);
+}
+
+static wd wd_div (wd a, wd b) {
+	if (a.c == 0 || b.c == 0) return (wd){0, 0};
+	u128 x = (u128)(a.c < 0 ? -a.c : a.c), y = (u128)(b.c < 0 ? -b.c : b.c), r;
+	u128 q = u256_div(u256_mul(x, wd_p10(35)), y, &r);
+	// a sticky digit keeps a cut-off remainder from looking like an exact tie
+	u256 m = u256_mul(q, 10);
+	m.lo += r != 0;
+	return wd_make((a.c < 0) != (b.c < 0), m, a.e - b.e - 36);
+}
+
+static wd wd_add (wd a, wd b) {
+	if (a.c == 0) return b;
+	if (b.c == 0) return a;
+	if (a.e < b.e) { wd t = a; a = b; b = t; }
+	i64 d = a.e - b.e;
+	if (d > 38) return a; // b is below a's last digit
+	int up = d < 3 ? (int)d : 3, down = (int)d - up;
+	__int128 x = a.c * (__int128)wd_p10(up), y = b.c;
+	if (down > 0) {
+		__int128 p = (__int128)wd_p10(down), q = y / p, r = y % p;
+		if (r >= p - r) q++;
+		else if (-r >= p + r) q--;
+		y = q;
+	}
+	__int128 sum = x + y;
+	return wd_make(sum < 0, (u256){0, (u128)(sum < 0 ? -sum : sum)}, a.e - up);
+}
+
+static wd wd_sub (wd a, wd b) { return wd_add(a, wd_neg(b)); }
+static int wd_cmp (wd a, wd b) { return wd_sign(wd_sub(a, b)); }
+static wd wd_divi (wd a, i64 n) { return wd_div(a, wd_int(n)); }
+static wd wd_muli (wd a, i64 n) { return wd_mul(a, wd_int(n)); }
+// a term too small to change a 34-digit sum
+static int wd_tiny (wd term, wd sum) { return term.c == 0 || (sum.c != 0 && term.e < sum.e - 35); }
+
+// a double estimate, used only to pick reduction steps and starting guesses
+static f64 wd_est (wd a) {
+	f64 c = (f64)a.c;
+	i64 e = a.e;
+	if (e > 300 || e < -360) return e > 0 ? (a.c < 0 ? -1e308 : 1e308) : 0;
+	return e >= 0 ? c * pow(10.0, (f64)e) : c / pow(10.0, (f64)-e);
+}
+
+static wd wd_guess (f64 d) {
+	char buf[64];
+	snprintf(buf, sizeof buf, "%.17e", d);
+	char *x = strchr(buf, 'e');
+	i64 e = x ? strtoll(x + 1, NULL, 10) : 0;
+	if (x) *x = 0;
+	wd w = wd_text(buf);
+	w.e += e;
+	return w;
+}
+
+static wd wd_from_dec (i64 v);
+static wd W_PI, W_PI2, W_LN2, W_LN10, W_HALF, W_ONE, W_P1, W_P2, W_P3;
+
+static void wd_init (void) {
+	static int done = 0;
+	if (done) return;
+	done = 1;
+	W_PI = wd_text("3.141592653589793238462643383279502884");
+	W_PI2 = wd_text("1.570796326794896619231321691639751442");
+	W_LN2 = wd_text("0.6931471805599453094172321214581765681");
+	W_LN10 = wd_text("2.302585092994045684017991454684364208");
+	W_HALF = wd_text("0.5");
+	W_ONE = wd_int(1);
+	// pi/2 in three parts: k * part is exact for |k| < 10^17, so x - k*pi/2 keeps all its digits
+	W_P1 = wd_text("1.570796326794896");
+	W_P2 = wd_text("0.0000000000000006192313216916397");
+	W_P3 = wd_text("0.000000000000000000000000000000051442098584699687552910487472296154");
+}
+
+// every entry from DEC64 passes here, so the constants are ready for any function
+static wd wd_from_dec (i64 v) {
+	wd_init();
+	return wd_small(dec_c(v), dec_e(v));
+}
+
+static wd wd_exp (wd x) {
+	wd_init();
+	if (x.c == 0) return W_ONE;
+	f64 d = wd_est(x);
+	if (d > 400) return (wd){1, WD_MAX_E};
+	if (d < -400) return (wd){0, 0};
+	// e^x = 10^k * e^r with r = x - k*ln(10), then e^r = (e^(r/1024))^1024
+	i64 k = (i64)llround(d / 2.302585092994046);
+	wd r = wd_divi(wd_sub(x, wd_muli(W_LN10, k)), 1024);
+	wd sum = W_ONE, term = W_ONE;
+	for (i64 n = 1; n < 80; n++) {
+		term = wd_divi(wd_mul(term, r), n);
+		sum = wd_add(sum, term);
+		if (wd_tiny(term, sum)) break;
+	}
+	for (int i = 0; i < 10; i++) sum = wd_mul(sum, sum);
+	sum.e += k;
+	return sum;
+}
+
+static wd wd_expm1 (wd x) {
+	if (fabs(wd_est(x)) >= 0.5) return wd_sub(wd_exp(x), W_ONE);
+	wd sum = x, term = x;
+	for (i64 n = 2; n < 80; n++) {
+		term = wd_divi(wd_mul(term, x), n);
+		sum = wd_add(sum, term);
+		if (wd_tiny(term, sum)) break;
+	}
+	return sum;
+}
+
+// 2 * atanh(t) = ln((1 + t) / (1 - t)), for small |t|
+static wd wd_atanh2 (wd t) {
+	wd t2 = wd_mul(t, t), sum = t, power = t;
+	for (i64 k = 1; k < 200; k++) {
+		power = wd_mul(power, t2);
+		wd term = wd_divi(power, 2 * k + 1);
+		sum = wd_add(sum, term);
+		if (wd_tiny(term, sum)) break;
+	}
+	return wd_muli(sum, 2);
+}
+
+// natural log of a positive number
+static wd wd_ln (wd x) {
+	wd_init();
+	// x = m * 10^p with m in [1, 10)
+	i64 p = x.e + 33;
+	wd m = {x.c, -33};
+	if ((p == 0 && m.c < (__int128)wd_p10(33) * 2) || (p == -1 && m.c >= (__int128)wd_p10(33) * 5)) {
+		wd one = W_ONE;
+		return wd_atanh2(wd_div(wd_sub(x, one), wd_add(x, one)));
+	}
+	i64 j = 0;
+	while (wd_cmp(m, wd_text("1.5")) >= 0) { m = wd_divi(m, 2); j++; }
+	wd series = wd_atanh2(wd_div(wd_sub(m, W_ONE), wd_add(m, W_ONE)));
+	return wd_add(wd_add(wd_muli(W_LN10, p), wd_muli(W_LN2, j)), series);
+}
+
+static wd wd_log1p (wd x) {
+	if (fabs(wd_est(x)) >= 0.5) return wd_ln(wd_add(W_ONE, x));
+	return wd_atanh2(wd_div(x, wd_add(wd_int(2), x)));
+}
+
+static wd wd_sqrt (wd x) {
+	if (x.c <= 0) return (wd){0, 0};
+	// even exponent, so the root of 10^e is exact
+	__int128 c = x.c;
+	i64 e = x.e;
+	if (e & 1) { c *= 10; e--; }
+	wd y = wd_guess(sqrt((f64)c));
+	y.e += e / 2;
+	for (int i = 0; i < 4; i++) y = wd_mul(wd_add(y, wd_div(x, y)), W_HALF);
+	return y;
+}
+
+// sine and cosine together; false when |x| is too large to reduce exactly
+static int wd_sincos (wd x, wd *sn, wd *cs) {
+	wd_init();
+	f64 d = wd_est(x);
+	if (fabs(d) > 1e16) return 0;
+	i64 k = (i64)llround(d / 1.5707963267948966);
+	wd r = wd_sub(wd_sub(wd_sub(x, wd_muli(W_P1, k)), wd_muli(W_P2, k)), wd_muli(W_P3, k));
+	wd r2 = wd_mul(r, r), s = r, c = W_ONE, ts = r, tc = W_ONE;
+	for (i64 n = 1; n < 60; n++) {
+		ts = wd_neg(wd_divi(wd_mul(ts, r2), (2 * n) * (2 * n + 1)));
+		tc = wd_neg(wd_divi(wd_mul(tc, r2), (2 * n - 1) * (2 * n)));
+		s = wd_add(s, ts);
+		c = wd_add(c, tc);
+		if (wd_tiny(ts, s) && wd_tiny(tc, c)) break;
+	}
+	switch (((k % 4) + 4) % 4) {
+		case 0: *sn = s; *cs = c; break;
+		case 1: *sn = c; *cs = wd_neg(s); break;
+		case 2: *sn = wd_neg(s); *cs = wd_neg(c); break;
+		default: *sn = wd_neg(c); *cs = s; break;
+	}
+	return 1;
+}
+
+static wd wd_atan (wd x) {
+	wd_init();
+	if (x.c == 0) return x;
+	int neg = x.c < 0, inv = 0;
+	x = wd_abs(x);
+	if (wd_cmp(x, W_ONE) > 0) { x = wd_div(W_ONE, x); inv = 1; }
+	// atan(x) = 2 atan(x / (1 + sqrt(1 + x^2))), applied twice
+	for (int i = 0; i < 2; i++) x = wd_div(x, wd_add(W_ONE, wd_sqrt(wd_add(W_ONE, wd_mul(x, x)))));
+	wd x2 = wd_mul(x, x), sum = x, power = x;
+	for (i64 k = 1; k < 200; k++) {
+		power = wd_neg(wd_mul(power, x2));
+		wd term = wd_divi(power, 2 * k + 1);
+		sum = wd_add(sum, term);
+		if (wd_tiny(term, sum)) break;
+	}
+	wd a = wd_muli(sum, 4);
+	if (inv) a = wd_sub(W_PI2, a);
+	return neg ? wd_neg(a) : a;
+}
+
+// x^y: integer exponents multiply exactly, others go through e^(y ln x); nan sets *bad
+static wd wd_pow (wd x, wd y, int *bad) {
+	*bad = 0;
+	if (y.c == 0) return W_ONE;
+	if (x.c == 0) {
+		if (y.c < 0) *bad = 1;
+		return (wd){0, 0};
+	}
+	// y is an integer when its coefficient has no digits below the decimal point
+	int integer = y.e >= 0 || (y.e > -34 && y.c % (__int128)wd_p10((int)-y.e) == 0);
+	f64 dy = wd_est(y);
+	if (integer && fabs(dy) <= 1e9) {
+		i64 n = (i64)llround(dy);
+		int neg = n < 0;
+		if (neg) n = -n;
+		wd result = W_ONE, base = x;
+		while (n) {
+			if (n & 1) result = wd_mul(result, base);
+			n >>= 1;
+			if (n) base = wd_mul(base, base);
+			if (result.e > WD_MAX_E / 2 || base.e > WD_MAX_E / 2) return (wd){neg ? 0 : 1, neg ? 0 : WD_MAX_E};
 		}
+		return neg ? wd_div(W_ONE, result) : result;
+	}
+	if (x.c < 0) {
+		if (!integer) { *bad = 1; return (wd){0, 0}; }
+		// a huge integer exponent: the sign follows its parity
+		wd r = wd_exp(wd_mul(y, wd_ln(wd_abs(x))));
+		__int128 whole = y.e >= 0 ? (y.e == 0 ? y.c : 0) : y.c / (__int128)wd_p10((int)-y.e);
+		int odd = (int)(whole & 1);
+		return odd ? wd_neg(r) : r;
+	}
+	return wd_exp(wd_mul(y, wd_ln(x)));
+}
+
+// number text, following dec64.string (crockford.com/dec64.string.html): standard mode is positional
+// until the number needs more than 20 integer digits or more than 18 leading fraction places, then
+// it switches to scientific; exponents read e3 and e-3, with no plus sign
+enum { NUM_STANDARD, NUM_SCIENTIFIC, NUM_ENGINEERING };
+
+typedef struct {
+	int mode;
+	int places;     // the least number of fraction digits in standard mode
+	c32 separator;  // between digit groups of the integer part, 0 for none
+	int separation; // digits per group
+	c32 point;      // the decimal point, 0 to leave it out
+} numfmt;
+
+static const numfmt num_plain = {NUM_STANDARD, 0, 0, 3, '.'};
+
+typedef struct {
+	sbuf *b;
+	const numfmt *f;
+	char digits[24];
+	int nr_digits, nr_zeros;
+} numout;
+
+static void num_digit (numout *o, int at) { sb_push(o->b, at < 0 || at >= o->nr_digits ? '0' : (c32)o->digits[at]); }
+
+static void num_digits (numout *o, int from, int to) {
+	for (int at = from; at < to; at++) num_digit(o, at);
+}
+
+// digits from..to with the separator before every group, counted from the right
+static void num_separated (numout *o, int from, int to) {
+	int g = o->f->separation;
+	if (!o->f->separator || g <= 0) { num_digits(o, from, to); return; }
+	int sep = to % g;
+	if (sep <= 0) sep = g;
+	num_digits(o, from, sep);
+	for (int at = sep; at < to; at += g) {
+		sb_push(o->b, o->f->separator);
+		num_digits(o, at, at + g);
 	}
 }
+
+static void num_point (numout *o) { if (o->f->point) sb_push(o->b, o->f->point); }
+
+static void num_exponent (numout *o, i64 exponent) {
+	if (exponent == 0) return;
+	char eb[24];
+	snprintf(eb, sizeof eb, "e%lld", (long long)exponent);
+	sb_ascii(o->b, eb);
+}
+
+static void num_scientific (numout *o, i64 e) {
+	i64 exponent = e + o->nr_digits;
+	int to = o->nr_digits - o->nr_zeros;
+	num_digit(o, 0);
+	if (to > 1) {
+		num_point(o);
+		num_digits(o, 1, to);
+	}
+	num_exponent(o, exponent - 1);
+}
+
+static void num_engineering (numout *o, i64 e) {
+	i64 exponent = e + o->nr_digits;
+	int to = o->nr_digits - o->nr_zeros;
+	int trine = (int)(exponent % 3);
+	if (trine <= 0) trine += 3;
+	num_digits(o, 0, trine);
+	if (trine < to) {
+		num_point(o);
+		num_digits(o, trine, to);
+	}
+	num_exponent(o, exponent - trine);
+}
+
+static void num_standard (numout *o, i64 e) {
+	int places = o->f->places;
+	if (e >= 0) {
+		i64 to = o->nr_digits + e;
+		if (to + places > 20) { num_scientific(o, e); return; }
+		num_separated(o, 0, (int)to);
+		if (places > 0) {
+			num_point(o);
+			for (int i = 0; i < places; i++) sb_push(o->b, '0');
+		}
+		return;
+	}
+	i64 from = e + o->nr_digits;
+	i64 to = o->nr_digits - o->nr_zeros;
+	if (from <= 0) {
+		if (to - from > 18) { num_scientific(o, e); return; }
+		sb_push(o->b, '0');
+		num_point(o);
+		if (to < places + from) to = places + from;
+		num_digits(o, (int)from, (int)to);
+		return;
+	}
+	num_separated(o, 0, (int)from);
+	if (to < places + from) to = places + from;
+	if (to > from) {
+		num_point(o);
+		num_digits(o, (int)from, (int)to);
+	}
+}
+
+static void sb_dec (sbuf *b, i64 v, const numfmt *f) {
+	__int128 c = dec_c(v);
+	if (c == 0) { sb_push(b, '0'); return; }
+	numout o = {b, f, {0}, 0, 0};
+	if (c < 0) { sb_push(b, '-'); c = -c; }
+	char rev[24];
+	while (c > 0) { rev[o.nr_digits++] = (char)('0' + (int)(c % 10)); c /= 10; }
+	for (int i = 0; i < o.nr_digits; i++) o.digits[i] = rev[o.nr_digits - 1 - i];
+	while (o.nr_zeros < o.nr_digits - 1 && o.digits[o.nr_digits - 1 - o.nr_zeros] == '0') o.nr_zeros++;
+	i64 e = dec_e(v);
+	if (f->mode == NUM_SCIENTIFIC) num_scientific(&o, e);
+	else if (f->mode == NUM_ENGINEERING) num_engineering(&o, e);
+	else num_standard(&o, e);
+}
+
+// strings: characters are appended to a buffer, values are rendered by sb_value
+static void sb_num (sbuf *b, i64 v) { sb_dec(b, v, &num_plain); }
 
 static void sb_value (sbuf *b, i64 v) {
 	if (!any_is_nan(v)) { sb_num(b, v); return; }
@@ -465,10 +910,12 @@ static i64 str_to_num (i64 v) {
 	return dec_pack(neg ? -c : c, e);
 }
 
-// type casts i.e int(x), kind: 1 int, 2 chr, 3 dec, 4 flt, 5 str, 6 obj, 7 var
+// type casts i.e dec(x), kind: 2 chr, 3 dec, 5 str, 6 obj, 7 var, 8 nil
+i64 any_truthy (i64 v);
+
 i64 any_to_cast (i64 v, i64 kind) {
 	switch (kind) {
-		case 1: case 2: case 3: case 4: {
+		case 2: case 3: {
 			i64 n = v;
 			if (any_is_nan(v)) {
 				switch (any_to_tag(v, i64)) {
@@ -485,9 +932,14 @@ i64 any_to_cast (i64 v, i64 kind) {
 				}
 				if (any_is_nan(n)) return n;
 			}
-			return kind <= 2 ? dec_pack(dec_int(n), 0) : n;
+			return kind == 2 ? dec_pack(dec_int(n), 0) : n;
 		}
 		case 5: return any_to_str(v);
+		case 8: {
+			// nil holds null, true and false: those stay, any other value becomes its truthiness
+			if (any_is_nil(v) || any_is_var(v)) return v;
+			return var_to_any(any_truthy(v) ? 1 : 0);
+		}
 		case 6: {
 			if (any_is_obj(v)) return v;
 			if (any_is_nan(v)) return IS_NIL;
@@ -639,7 +1091,9 @@ i64 any_to_pow (i64 a, i64 b) {
 		}
 		return neg ? num_div(any_to_dec(1, 0), result) : result;
 	}
-	return dbl_to_dec(pow(dec_to_dbl(a), dec_to_dbl(b)));
+	int bad;
+	wd r = wd_pow(wd_from_dec(a), wd_from_dec(b), &bad);
+	return bad ? IS_NIL : wd_to_dec(r);
 }
 
 // operators: bitwise on the integer part
@@ -1319,33 +1773,220 @@ static i64 mod_object (i64 n, const char **names, x64 *natives) {
 	return sub_to_any(obj);
 }
 
-// builtin math module: numbers are converted to doubles, a non-number argument gives nan
-static i64 math_unary (i64 arc, p64 arv, f64 (*op)(f64)) {
-	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
-	return dbl_to_dec(op(dec_to_dbl(arv[0])));
+// builtin math module: every function works in DEC64 or wide decimal and rounds once, so no
+// binary floating point error is borrowed; a non-number argument or a domain error gives nan
+#define MATH_ARG(n) if (arc < (n)) return IS_NIL; for (i64 i_ = 0; i_ < (n); i_++) if (any_is_nan(arv[i_])) return IS_NIL
+
+// integer rounding of a number: mode 0 trunc, 1 floor, 2 ceil, 3 round (halves toward +infinity)
+static i64 dec_round_mode (i64 v, int mode) {
+	__int128 c = dec_c(v);
+	i64 e = dec_e(v);
+	if (e >= 0 || c == 0) return v;
+	if (-e > 17) return (mode == 1 || mode == 3) && c < 0 ? dec_pack(-1, 0) : mode == 2 && c > 0 ? dec_pack(1, 0) : 0;
+	__int128 p = dec_p10(-e), q = c / p, r = c % p;
+	if (mode == 0) return dec_pack(q, 0);
+	if (mode == 2) return dec_pack(r > 0 ? q + 1 : q, 0);
+	if (r < 0) { q--; r += p; } // floor, with r now in [0, p)
+	if (mode == 3 && r * 2 >= p) q++;
+	return dec_pack(q, 0);
 }
 
-static f64 dbl_sign (f64 d) { return d > 0 ? 1 : d < 0 ? -1 : 0; }
-static f64 dbl_round (f64 d) { return floor(d + 0.5); }
+static i64 math_abs (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return dec_c(arv[0]) < 0 ? dec_pack(-dec_c(arv[0]), dec_e(arv[0])) : arv[0]; }
+static i64 math_trunc (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return dec_round_mode(arv[0], 0); }
+static i64 math_floor (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return dec_round_mode(arv[0], 1); }
+static i64 math_ceil (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return dec_round_mode(arv[0], 2); }
+static i64 math_round (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return dec_round_mode(arv[0], 3); }
+static i64 math_sign (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return dec_pack(dec_c(arv[0]) > 0 ? 1 : dec_c(arv[0]) < 0 ? -1 : 0, 0); }
 
-static i64 math_abs (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, fabs); }
-static i64 math_ceil (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, ceil); }
-static i64 math_floor (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, floor); }
-static i64 math_round (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, dbl_round); }
-static i64 math_sign (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, dbl_sign); }
-static i64 math_trunc (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, trunc); }
-static i64 math_sqrt (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, sqrt); }
-static i64 math_cbrt (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, cbrt); }
-static i64 math_log (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, log); }
-static i64 math_cos (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, cos); }
-static i64 math_cosh (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, cosh); }
-static i64 math_sin (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, sin); }
-static i64 math_tan (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, tan); }
+static i64 math_sqrt (i64 arc, p64 arv, p64 art) {
+	MATH_ARG(1);
+	wd x = wd_from_dec(arv[0]);
+	if (x.c < 0) return IS_NIL;
+	return wd_to_dec(wd_sqrt(x));
+}
 
+static i64 math_cbrt (i64 arc, p64 arv, p64 art) {
+	MATH_ARG(1);
+	wd x = wd_from_dec(arv[0]), a = wd_abs(x);
+	if (x.c == 0) return 0;
+	// starting from e^(ln|x| / 3), Newton's step y = (2y + |x| / y^2) / 3
+	wd y = wd_exp(wd_divi(wd_ln(a), 3));
+	for (int i = 0; i < 3; i++) y = wd_divi(wd_add(wd_muli(y, 2), wd_div(a, wd_mul(y, y))), 3);
+	return wd_to_dec(x.c < 0 ? wd_neg(y) : y);
+}
+
+static i64 math_exp (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return wd_to_dec(wd_exp(wd_from_dec(arv[0]))); }
+static i64 math_expm1 (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return wd_to_dec(wd_expm1(wd_from_dec(arv[0]))); }
+
+static i64 math_log (i64 arc, p64 arv, p64 art) {
+	MATH_ARG(1);
+	if (dec_c(arv[0]) <= 0) return IS_NIL;
+	return wd_to_dec(wd_ln(wd_from_dec(arv[0])));
+}
+
+static i64 math_log1p (i64 arc, p64 arv, p64 art) {
+	MATH_ARG(1);
+	wd x = wd_from_dec(arv[0]);
+	if (wd_cmp(x, wd_int(-1)) <= 0) return IS_NIL;
+	return wd_to_dec(wd_log1p(x));
+}
+
+static i64 math_log2 (i64 arc, p64 arv, p64 art) {
+	MATH_ARG(1);
+	if (dec_c(arv[0]) <= 0) return IS_NIL;
+	wd_init();
+	return wd_to_dec(wd_div(wd_ln(wd_from_dec(arv[0])), W_LN2));
+}
+
+static i64 math_log10 (i64 arc, p64 arv, p64 art) {
+	MATH_ARG(1);
+	__int128 c = dec_c(arv[0]);
+	if (c <= 0) return IS_NIL;
+	// a power of ten has an exact logarithm
+	i64 e = dec_e(arv[0]);
+	while (c % 10 == 0) { c /= 10; e++; }
+	if (c == 1) return any_to_dec(e, 0);
+	wd_init();
+	return wd_to_dec(wd_div(wd_ln(wd_from_dec(arv[0])), W_LN10));
+}
+
+// sine (0), cosine (1) or tangent (2); beyond 10^16 the argument has no fraction digits left in DEC64
+// and is reduced with the C library instead
+static i64 math_trig (i64 arc, p64 arv, int which) {
+	MATH_ARG(1);
+	wd s, c;
+	if (!wd_sincos(wd_from_dec(arv[0]), &s, &c)) {
+		f64 d = dec_to_dbl(arv[0]);
+		return dbl_to_dec(which == 0 ? sin(d) : which == 1 ? cos(d) : tan(d));
+	}
+	if (which == 2) return c.c == 0 ? IS_NIL : wd_to_dec(wd_div(s, c));
+	return wd_to_dec(which == 0 ? s : c);
+}
+
+static i64 math_sin (i64 arc, p64 arv, p64 art) { return math_trig(arc, arv, 0); }
+static i64 math_cos (i64 arc, p64 arv, p64 art) { return math_trig(arc, arv, 1); }
+static i64 math_tan (i64 arc, p64 arv, p64 art) { return math_trig(arc, arv, 2); }
+
+static i64 math_atan (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return wd_to_dec(wd_atan(wd_from_dec(arv[0]))); }
+
+// asin x = atan(x / sqrt(1 - x^2)), with the endpoints exact
+static wd wd_asin (wd x) {
+	wd_init();
+	wd one = W_ONE, d = wd_sub(one, wd_mul(x, x));
+	if (d.c == 0) return x.c < 0 ? wd_neg(W_PI2) : W_PI2;
+	return wd_atan(wd_div(x, wd_sqrt(d)));
+}
+
+static i64 math_asin (i64 arc, p64 arv, p64 art) {
+	MATH_ARG(1);
+	wd x = wd_from_dec(arv[0]);
+	if (wd_cmp(wd_abs(x), W_ONE) > 0) return IS_NIL;
+	return wd_to_dec(wd_asin(x));
+}
+
+static i64 math_acos (i64 arc, p64 arv, p64 art) {
+	MATH_ARG(1);
+	wd_init();
+	wd x = wd_from_dec(arv[0]);
+	if (wd_cmp(wd_abs(x), W_ONE) > 0) return IS_NIL;
+	if (wd_cmp(x, W_ONE) == 0) return 0;
+	return wd_to_dec(wd_sub(W_PI2, wd_asin(x)));
+}
+
+static i64 math_atan2 (i64 arc, p64 arv, p64 art) {
+	MATH_ARG(2);
+	wd_init();
+	wd y = wd_from_dec(arv[0]), x = wd_from_dec(arv[1]);
+	if (x.c == 0) return y.c == 0 ? 0 : wd_to_dec(y.c < 0 ? wd_neg(W_PI2) : W_PI2);
+	wd a = wd_atan(wd_div(y, x));
+	if (x.c < 0) a = y.c < 0 ? wd_sub(a, W_PI) : wd_add(a, W_PI);
+	return wd_to_dec(a);
+}
+
+static i64 math_sinh (i64 arc, p64 arv, p64 art) {
+	MATH_ARG(1);
+	// (e^x - e^-x) / 2 = (u + u / (u + 1)) / 2 with u = e^x - 1, which keeps small x exact
+	wd x = wd_from_dec(arv[0]), u = wd_expm1(wd_abs(x));
+	if (u.e > 400) return IS_NIL;
+	wd r = wd_mul(wd_add(u, wd_div(u, wd_add(u, W_ONE))), W_HALF);
+	return wd_to_dec(x.c < 0 ? wd_neg(r) : r);
+}
+
+static i64 math_cosh (i64 arc, p64 arv, p64 art) {
+	MATH_ARG(1);
+	wd_init();
+	wd t = wd_exp(wd_abs(wd_from_dec(arv[0])));
+	if (t.e > 400) return IS_NIL;
+	return wd_to_dec(wd_mul(wd_add(t, wd_div(W_ONE, t)), W_HALF));
+}
+
+static i64 math_tanh (i64 arc, p64 arv, p64 art) {
+	MATH_ARG(1);
+	wd_init();
+	// tanh x = u / (u + 2) with u = e^(2x) - 1; past 40 it is 1 to every DEC64 digit
+	wd x = wd_from_dec(arv[0]);
+	if (fabs(wd_est(x)) > 40) return dec_pack(x.c < 0 ? -1 : 1, 0);
+	wd u = wd_expm1(wd_muli(wd_abs(x), 2));
+	wd r = wd_div(u, wd_add(u, wd_int(2)));
+	return wd_to_dec(x.c < 0 ? wd_neg(r) : r);
+}
+
+static i64 math_asinh (i64 arc, p64 arv, p64 art) {
+	MATH_ARG(1);
+	wd_init();
+	// asinh x = log1p(x + x^2 / (1 + sqrt(1 + x^2))), on |x|
+	wd x = wd_from_dec(arv[0]), a = wd_abs(x), r;
+	if (wd_est(a) > 1e30) r = wd_add(wd_ln(a), W_LN2);
+	else {
+		wd x2 = wd_mul(a, a);
+		r = wd_log1p(wd_add(a, wd_div(x2, wd_add(W_ONE, wd_sqrt(wd_add(W_ONE, x2))))));
+	}
+	return wd_to_dec(x.c < 0 ? wd_neg(r) : r);
+}
+
+static i64 math_acosh (i64 arc, p64 arv, p64 art) {
+	MATH_ARG(1);
+	wd_init();
+	wd x = wd_from_dec(arv[0]);
+	if (wd_cmp(x, W_ONE) < 0) return IS_NIL;
+	if (wd_est(x) > 1e30) return wd_to_dec(wd_add(wd_ln(x), W_LN2));
+	// acosh x = log1p(t + sqrt(t^2 + 2t)) with t = x - 1
+	wd t = wd_sub(x, W_ONE);
+	return wd_to_dec(wd_log1p(wd_add(t, wd_sqrt(wd_add(wd_mul(t, t), wd_muli(t, 2))))));
+}
+
+static i64 math_atanh (i64 arc, p64 arv, p64 art) {
+	MATH_ARG(1);
+	wd_init();
+	wd x = wd_from_dec(arv[0]);
+	if (wd_cmp(wd_abs(x), W_ONE) >= 0) return IS_NIL;
+	// atanh x = log1p(2x / (1 - x)) / 2
+	return wd_to_dec(wd_mul(wd_log1p(wd_div(wd_muli(x, 2), wd_sub(W_ONE, x))), W_HALF));
+}
+
+static i64 math_pow (i64 arc, p64 arv, p64 art) {
+	MATH_ARG(2);
+	int bad;
+	wd r = wd_pow(wd_from_dec(arv[0]), wd_from_dec(arv[1]), &bad);
+	return bad ? IS_NIL : wd_to_dec(r);
+}
+
+static i64 math_hypot (i64 arc, p64 arv, p64 art) {
+	wd sum = {0, 0};
+	for (i64 i = 0; i < arc; i++) {
+		if (any_is_nan(arv[i])) return IS_NIL;
+		wd x = wd_from_dec(arv[i]);
+		sum = wd_add(sum, wd_mul(x, x));
+	}
+	return wd_to_dec(wd_sqrt(sum));
+}
+
+// a uniformly random DEC64 fraction in [0, 1) with 16 decimal digits
 static i64 math_random (i64 arc, p64 arv, p64 art) {
 	static int seeded = 0;
 	if (!seeded) { srand48((long)time(NULL) ^ (long)(intptr_t)&seeded); seeded = 1; }
-	return dbl_to_dec(drand48());
+	i64 hi = (i64)(drand48() * 1e8), lo = (i64)(drand48() * 1e8);
+	return dec_pack((__int128)hi * 100000000 + lo, -16);
 }
 
 // max (sign 1) or min (sign -1) of the arguments, nan without arguments or with a non-number
@@ -1362,73 +2003,50 @@ static i64 math_extreme (i64 arc, p64 arv, int sign) {
 static i64 math_max (i64 arc, p64 arv, p64 art) { return math_extreme(arc, arv, 1); }
 static i64 math_min (i64 arc, p64 arv, p64 art) { return math_extreme(arc, arv, -1); }
 
-static i64 math_hypot (i64 arc, p64 arv, p64 art) {
-	f64 sum = 0;
-	for (i64 i = 0; i < arc; i++) {
-		if (any_is_nan(arv[i])) return IS_NIL;
-		f64 d = dec_to_dbl(arv[i]);
-		sum += d * d;
-	}
-	return dbl_to_dec(sqrt(sum));
+// ToUint32: the integer part modulo 2^32, computed from the coefficient so no digit is lost
+static uint32_t dec_uint32 (i64 v) {
+	__int128 c = dec_c(v);
+	i64 e = dec_e(v);
+	if (e < 0) c = -e > 17 ? 0 : c / dec_p10(-e);
+	u64 m = (u64)(uint32_t)(i64)(c % ((__int128)1 << 32) + ((__int128)1 << 32));
+	for (i64 k = 0; k < e && m; k++) m = (m * 10) & 0xFFFFFFFFu;
+	return (uint32_t)m;
 }
 
-// math helpers: a DEC64 number goes to a double and the result comes back (an out-of-range result is nan)
-static f64 dbl_fround (f64 d) { return (f64)(float)d; }
-
-// ToInt32 of a finite double: the value modulo 2^32, as a signed 32-bit number
-static int32_t dbl_int32 (f64 d) {
-	if (isnan(d) || isinf(d)) return 0;
-	f64 m = fmod(trunc(d), 4294967296.0);
-	if (m < 0) m += 4294967296.0;
-	return (int32_t)(uint32_t)m;
+// float32 rounding is binary by definition: the nearest float32, whose exact value is rounded once to DEC64
+static i64 math_fround (i64 arc, p64 arv, p64 art) {
+	MATH_ARG(1);
+	float f = (float)dec_to_dbl(arv[0]);
+	if (isinf(f)) return IS_NIL;
+	char buf[64];
+	snprintf(buf, sizeof buf, "%.40e", (f64)f);
+	return dec_text(buf);
 }
-
-static i64 math_binary (i64 arc, p64 arv, f64 (*op)(f64, f64)) {
-	if (arc < 2 || any_is_nan(arv[0]) || any_is_nan(arv[1])) return IS_NIL;
-	return dbl_to_dec(op(dec_to_dbl(arv[0]), dec_to_dbl(arv[1])));
-}
-
-static i64 math_acos (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, acos); }
-static i64 math_acosh (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, acosh); }
-static i64 math_asin (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, asin); }
-static i64 math_asinh (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, asinh); }
-static i64 math_atan (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, atan); }
-static i64 math_atanh (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, atanh); }
-static i64 math_exp (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, exp); }
-static i64 math_expm1 (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, expm1); }
-static i64 math_fround (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, dbl_fround); }
-static i64 math_log1p (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, log1p); }
-static i64 math_log2 (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, log2); }
-static i64 math_log10 (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, log10); }
-static i64 math_sinh (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, sinh); }
-static i64 math_tanh (i64 arc, p64 arv, p64 art) { return math_unary(arc, arv, tanh); }
-static i64 math_atan2 (i64 arc, p64 arv, p64 art) { return math_binary(arc, arv, atan2); }
-static i64 math_pow (i64 arc, p64 arv, p64 art) { return math_binary(arc, arv, pow); }
 
 // the number of leading zero bits of ToUint32(x), 32 for zero
 static i64 math_clz32 (i64 arc, p64 arv, p64 art) {
-	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
-	uint32_t x = (uint32_t)dbl_int32(dec_to_dbl(arv[0]));
+	MATH_ARG(1);
+	uint32_t x = dec_uint32(arv[0]);
 	return any_to_dec(x == 0 ? 32 : __builtin_clz(x), 0);
 }
 
 // 32-bit integer multiplication: the low 32 bits of the product, signed
 static i64 math_imul (i64 arc, p64 arv, p64 art) {
-	if (arc < 2 || any_is_nan(arv[0]) || any_is_nan(arv[1])) return IS_NIL;
-	uint32_t r = (uint32_t)dbl_int32(dec_to_dbl(arv[0])) * (uint32_t)dbl_int32(dec_to_dbl(arv[1]));
-	return dbl_to_dec((f64)(int32_t)r);
+	MATH_ARG(2);
+	uint32_t r = dec_uint32(arv[0]) * dec_uint32(arv[1]);
+	return dec_pack((int32_t)r, 0);
 }
 
-// the constants of the math module, as DEC64 numbers (each rounded to 16 significant digits)
-static const f64 math_constants[] = {
-	2.718281828459045,   // E
-	2.302585092994046,   // LN10
-	0.6931471805599453,  // LN2
-	0.4342944819032518,  // LOG10E
-	1.4426950408889634,  // LOG2E
-	3.141592653589793,   // PI
-	0.7071067811865476,  // SQRT1_2
-	1.4142135623730951,  // SQRT2
+// the constants of the math module, rounded once from 34 digits to DEC64
+static const char *math_constants[] = {
+	"2.718281828459045235360287471352662498",  // E
+	"2.302585092994045684017991454684364208",  // LN10
+	"0.6931471805599453094172321214581765681", // LN2
+	"0.4342944819032518276511289189166050823", // LOG10E
+	"1.442695040888963407359924681001892137",  // LOG2E
+	"3.141592653589793238462643383279502884",  // PI
+	"0.7071067811865475244008443621048490393", // SQRT1_2
+	"1.414213562373095048801688724209698079",  // SQRT2
 };
 
 i64 mod_math (void) {
@@ -1449,7 +2067,7 @@ i64 mod_math (void) {
 	p64 obj = new_to_get(4, sizeof(i64));
 	p64 mem = new_to_get(n * 2, sizeof(i64));
 	for (i64 i = 0; i < fns; i++) mem[i] = fun_native(natives[i]);
-	for (i64 i = 0; i < consts; i++) mem[fns + i] = dbl_to_dec(math_constants[i]);
+	for (i64 i = 0; i < consts; i++) mem[fns + i] = wd_to_dec(wd_text(math_constants[i]));
 	for (i64 i = 0; i < n; i++) mem[n + i] = mkcstr(names[i]);
 	len_to_set(obj, n);
 	mem_to_set(obj, mem);
@@ -2110,7 +2728,7 @@ i64 typ_str_toWellFormed (i64 arc, p64 arv) {
 	return typ_done(&b);
 }
 
-// ---- number helpers: int, flt and dec are the number types. All operations follow DEC64 directly
+// ---- number helpers: dec is the one number type. All operations follow DEC64 directly
 // (56-bit signed coefficient in [-2^55, 2^55 - 1], 8-bit signed exponent in [-127, 127], nan = 0x80).
 // There are no infinities; overflow produces nan (null). Rounding is half-away-from-zero.
 
@@ -2175,7 +2793,7 @@ i64 typ_num_parseFloat (i64 arc, p64 arv) {
 		if (ch >= '0' && ch <= '9') {
 			digits++;
 			if (c != 0 || ch != '0') {
-				if (sig < 20) {
+				if (sig < 36) {
 					c = c * 10 + (ch - '0');
 					sig++;
 					if (seen_dot) e--;
@@ -2232,27 +2850,24 @@ i64 typ_num_parseInt (i64 arc, p64 arv) {
 	if (radix == 0) radix = hex ? 16 : 10;
 	if (radix == 16 && hex) i += 2;
 	if (radix < 2 || radix > 36) return IS_NIL;
+	// exact in 128 bits, then in 34-digit wide decimal past that, so the result rounds once
 	__int128 v = 0;
 	i64 count = 0;
 	int overflow = 0;
-	f64 fv = 0;
+	wd w = {0, 0};
 	for (; i < n; i++) {
 		int d = typ_digit(h[i]);
 		if (d >= radix) break;
-		if (!overflow) {
-			if (v > (DEC_HI / radix)) {
-				overflow = 1;
-				fv = (f64)v * (f64)radix + d;
-			} else {
-				v = v * radix + d;
-			}
-		} else {
-			fv = fv * (f64)radix + d;
+		if (!overflow && v > (((__int128)1 << 120) / radix)) {
+			overflow = 1;
+			w = wd_small(v, 0);
 		}
+		if (overflow) w = wd_add(wd_muli(w, radix), wd_int(d));
+		else v = v * radix + d;
 		count++;
 	}
 	if (count == 0) return IS_NIL;
-	if (overflow) return dbl_to_dec(neg ? -fv : fv);
+	if (overflow) return wd_to_dec(neg ? wd_neg(w) : w);
 	return dec_pack(neg ? -v : v, 0);
 }
 
@@ -2366,8 +2981,7 @@ static void typ_dec_fixed (i64 v, int digits, sbuf *b) {
 		return;
 	}
 	typ_round_sig(m, len, &ex, (int)sig);
-	// if rounding carried out of the leading digit, ex grew by 1, so we have sig + 1 digits total
-	// Wait: typ_round_sig kept `sig` digits and bumped `ex`; re-compute integer digit count:
+	// a carry out of the leading digit raised ex, so the integer digit count comes from ex
 	i64 ilen = ex + 1;
 	if (ilen <= 0) {
 		sb_ascii(b, "0.");
@@ -2429,39 +3043,73 @@ i64 typ_num_toPrecision (i64 arc, p64 arv) {
 	return typ_done(&b);
 }
 
-// digits of a value in radix 2 to 36: the integer part exactly, the fraction up to 52 digits
-static i64 typ_radix_text (f64 d, int radix) {
-	static const char digits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+// digits of a value in radix 2 to 36, computed on its exact decimal digits: the integer part by long
+// division, the fraction by repeated multiplication, until the digits carry DEC64's 17 significant
+// decimal digits (or the fraction ends)
+static i64 typ_radix_text (i64 v, int radix) {
+	static const char names[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+	__int128 c = dec_c(v);
+	i64 e = dec_e(v);
 	sbuf b = {0};
-	if (d < 0) {
-		sb_push(&b, '-');
-		d = -d;
-	}
-	f64 ip = floor(d), fp = d - ip;
-	char tmp[1200];
-	int n = 0;
-	do {
-		f64 q = floor(ip / radix);
-		int r = (int)(ip - q * radix);
-		if (r < 0) r = 0;
-		if (r >= radix) r = radix - 1;
-		tmp[n++] = digits[r];
-		ip = q;
-	} while (ip >= 1);
-	while (n > 0) sb_push(&b, (c32)tmp[--n]);
-	if (fp > 0) {
-		sb_push(&b, '.');
-		for (int k = 0; k < 52 && fp > 0; k++) {
-			fp *= radix;
-			int r = (int)floor(fp);
-			sb_push(&b, (c32)digits[r]);
-			fp -= r;
+	if (c < 0) { sb_push(&b, '-'); c = -c; }
+	char coef[24], ip[160], fp[160];
+	int nc = 0, ni = 0, nf = 0;
+	char rev[24];
+	while (c > 0) { rev[nc++] = (char)(c % 10); c /= 10; }
+	for (int i = 0; i < nc; i++) coef[i] = rev[nc - 1 - i];
+	// integer digits ip[0..ni) and fraction digits fp[0..nf), most significant first, as values 0..9
+	for (int i = 0; i < nc; i++) {
+		i64 place = nc - 1 - i + e; // power of ten of coef[i]
+		if (place >= 0) ip[ni++] = coef[i];
+		else {
+			while (nf < -place - 1) fp[nf++] = 0;
+			fp[nf++] = coef[i];
 		}
 	}
+	for (i64 k = 0; k < e; k++) ip[ni++] = 0;
+	// integer part: divide the decimal digits by the radix until nothing is left
+	char out[600];
+	int no = 0, start = 0;
+	while (start < ni && ip[start] == 0) start++;
+	if (start == ni) out[no++] = '0';
+	while (start < ni) {
+		int r = 0;
+		for (int i = start; i < ni; i++) {
+			int cur = r * 10 + ip[i];
+			ip[i] = (char)(cur / radix);
+			r = cur % radix;
+		}
+		out[no++] = names[r];
+		while (start < ni && ip[start] == 0) start++;
+	}
+	int significant = 0;
+	for (int i = no - 1; i >= 0; i--) {
+		sb_push(&b, (c32)out[i]);
+		if (out[i] != '0' || significant) significant++;
+	}
+	// fraction: each multiplication by the radix carries out the next digit
+	int need = (int)ceil(17 / log10((f64)radix));
+	char frac[1200];
+	int nfrac = 0;
+	while (nf > 0 && fp[nf - 1] == 0) nf--;
+	while (nf > 0 && nfrac < 1100 && significant < need) {
+		int carry = 0;
+		for (int i = nf - 1; i >= 0; i--) {
+			int cur = fp[i] * radix + carry;
+			fp[i] = (char)(cur % 10);
+			carry = cur / 10;
+		}
+		frac[nfrac++] = names[carry];
+		if (carry || significant) significant++;
+		while (nf > 0 && fp[nf - 1] == 0) nf--;
+	}
+	while (nfrac > 0 && frac[nfrac - 1] == '0') nfrac--;
+	if (nfrac > 0) sb_push(&b, '.');
+	for (int i = 0; i < nfrac; i++) sb_push(&b, (c32)frac[i]);
 	return typ_done(&b);
 }
 
-// the number as text in radix 10, or in another radix from 2 to 36
+// the number as text in radix 10 (dec64.string standard mode), or in another radix from 2 to 36
 i64 typ_num_toString (i64 arc, p64 arv) {
 	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
 	i64 radix = 10;
@@ -2475,7 +3123,93 @@ i64 typ_num_toString (i64 arc, p64 arv) {
 		return typ_done(&b);
 	}
 	if (radix < 2 || radix > 36) return IS_NIL;
-	return typ_radix_text(dec_to_dbl(arv[0]), (int)radix);
+	return typ_radix_text(arv[0], (int)radix);
+}
+
+static i64 typ_num_mode (i64 arc, p64 arv, int mode) {
+	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
+	numfmt f = num_plain;
+	f.mode = mode;
+	sbuf b = {0};
+	sb_dec(&b, arv[0], &f);
+	return typ_done(&b);
+}
+
+// dec.toScientific(x): one digit before the point, then an exponent, i.e. 1.024e3
+i64 typ_num_toScientific (i64 arc, p64 arv) { return typ_num_mode(arc, arv, NUM_SCIENTIFIC); }
+
+// dec.toEngineering(x): an exponent that is a multiple of three, i.e. 500e-3
+i64 typ_num_toEngineering (i64 arc, p64 arv) { return typ_num_mode(arc, arv, NUM_ENGINEERING); }
+
+// the first unit of a string option: "" means none, null means the default
+static int typ_unit_option (i64 arc, p64 arv, i64 at, c32 fallback, c32 *out) {
+	*out = fallback;
+	if (arc <= at || any_is_nil(arv[at])) return 1;
+	if (!any_is_str(arv[at])) return 0;
+	i64 n;
+	s32 h = typ_units(arv[at], &n);
+	*out = n ? h[0] : 0;
+	return 1;
+}
+
+// dec.format(x, places = 0, separator = "", separation = 3, point = "."): standard mode with options,
+// i.e. dec.format(1234567.5, 2, ",") is "1,234,567.50"
+i64 typ_num_format (i64 arc, p64 arv) {
+	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
+	numfmt f = num_plain;
+	i64 places = 0, separation = 3;
+	if (!typ_index(arc, arv, 1, 0, &places) || places < 0 || places > 100) return IS_NIL;
+	if (!typ_unit_option(arc, arv, 2, 0, &f.separator)) return IS_NIL;
+	if (!typ_index(arc, arv, 3, 3, &separation) || separation < 0 || separation > 100) return IS_NIL;
+	if (!typ_unit_option(arc, arv, 4, '.', &f.point)) return IS_NIL;
+	f.places = (int)places;
+	f.separation = (int)separation;
+	sbuf b = {0};
+	sb_dec(&b, arv[0], &f);
+	return typ_done(&b);
+}
+
+// dec.fromString(s, separator = "", point = "."): the whole string as one number, as dec64.string reads
+// it (an optional -, digits with separators, one point, an e exponent), or null
+i64 typ_num_fromString (i64 arc, p64 arv) {
+	if (arc < 1 || !any_is_str(arv[0])) return IS_NIL;
+	c32 separator, point;
+	if (!typ_unit_option(arc, arv, 1, 0, &separator) || !typ_unit_option(arc, arv, 2, '.', &point)) return IS_NIL;
+	i64 n;
+	s32 h = typ_units(arv[0], &n);
+	i64 i = 0;
+	int neg = 0, seen_point = 0, digits = 0, sig = 0;
+	__int128 c = 0;
+	i64 e = 0;
+	if (i < n && h[i] == '-') { neg = 1; i++; }
+	for (; i < n; i++) {
+		c32 ch = h[i];
+		if (ch >= '0' && ch <= '9') {
+			digits++;
+			if (sig < 36) {
+				c = c * 10 + (ch - '0');
+				if (c) sig++;
+				if (seen_point) e--;
+			} else if (!seen_point) e++;
+		} else if (point && ch == point && !seen_point) seen_point = 1;
+		else if (separator && ch == separator) continue;
+		else break;
+	}
+	if (!digits) return IS_NIL;
+	if (i < n) {
+		if (h[i] != 'e' && h[i] != 'E') return IS_NIL;
+		i++;
+		int eneg = 0;
+		if (i < n && (h[i] == '-' || h[i] == '+')) eneg = h[i++] == '-';
+		if (i >= n) return IS_NIL;
+		i64 x = 0;
+		for (; i < n; i++) {
+			if (h[i] < '0' || h[i] > '9') return IS_NIL;
+			if (x < 100000) x = x * 10 + (h[i] - '0');
+		}
+		e += eneg ? -x : x;
+	}
+	return dec_pack(neg ? -c : c, e);
 }
 
 // en-US grouping with at most three fraction digits: 1234.5 is "1,234.5"

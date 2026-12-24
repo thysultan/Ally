@@ -1,5 +1,5 @@
 import sys as {console}
-int arr[] = [0, 2, 3, ...4..6]
+dec arr[] = [0, 2, 3, ...4..6]
 arr[0] = 1
 console.print(arr, arr === [1, 2, 3, 4, 5, 6], sizeof arr == 6)
 var b = [9]

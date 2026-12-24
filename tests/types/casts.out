@@ -1,4 +1,5 @@
-8000 128.000
-5 -5 42 3 1
+8000 128
+5.7 -5.7 42 3.9 1
 1.5 2000 65 12x [null,null,null] 1024
 null 1024
+null true false false true true true

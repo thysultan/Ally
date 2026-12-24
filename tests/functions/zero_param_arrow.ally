@@ -10,7 +10,7 @@ obj o = {
 	fun get => age
 }
 def P {
-	int age = 27
+	dec age = 27
 	fun get => age
 }
 console.print(greet(), twice(4), sizeof greet, n, o.get(), o.age, P().get())

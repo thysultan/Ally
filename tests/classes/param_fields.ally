@@ -1,6 +1,6 @@
 import sys as {console}
 
-def vec (int x, int y, int z) {}
+def vec (dec x, dec y, dec z) {}
 fun dot (obj a, obj b) {
 	return a.x * b.x + a.y * b.y + a.z * b.z
 }

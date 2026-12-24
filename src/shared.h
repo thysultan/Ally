@@ -39,11 +39,10 @@
 #define token_subroutine (123LL)
 
 /* Token types */
-#define token_integer TOKEN_H3('i','n','t')
 #define token_character TOKEN_H3('c','h','r')
 #define token_decimal TOKEN_H3('d','e','c')
-#define token_float TOKEN_H3('f','l','t')
-#define token_number token_float
+#define token_number token_decimal
+#define token_nil TOKEN_H3('n','i','l')
 #define token_string TOKEN_H3('s','t','r')
 #define token_object TOKEN_H3('o','b','j')
 #define token_definite TOKEN_H3('d','e','f')
@@ -186,6 +185,7 @@ Text *text_concat (Text *a, Text *b);
 int text_eq (Text *s, const char *ascii);
 int text_equal (Text *a, Text *b);
 Text *num_text (double d);
+int lexer_exact_number (long start, long end, int64_t *coef, int64_t *exponent);
 int32_t to_int32 (double d);
 
 /* AST nodes and typed lists. */
@@ -228,6 +228,8 @@ struct Node {
 		TextList *strs;
 	} child;
 	long caret;
+	int64_t literal_exact; /* a decimal literal rounded once to DEC64: literal_coef * 10^props */
+	int64_t literal_coef;
 	int64_t types;
 	int64_t declared;
 	int64_t index;

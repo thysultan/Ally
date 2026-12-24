@@ -2,7 +2,7 @@ import sys as {console}
 
 fun f (...args) { return args }
 var g = (...args) => args
-def vec (int x) {
+def vec (dec x) {
 	obj memory = 0..8
 	fun execute (...args) => memory[8] * x
 }

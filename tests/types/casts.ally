@@ -2,6 +2,7 @@ import sys as {console}
 chr c = 8_000
 dec d = 128.000
 console.print(c, d)
-console.print(int(5.7), int(-5.7), int('42'), int('3.9'), int(true))
-console.print(flt('1.5'), dec('2e3'), chr('A'), str(12) + 'x', obj(3), var(1024))
-console.print(int('abc'), sizeof obj(1024))
+console.print(dec(5.7), dec(-5.7), dec('42'), dec('3.9'), dec(true))
+console.print(dec('1.5'), dec('2e3'), chr('A'), str(12) + 'x', obj(3), var(1024))
+console.print(dec('abc'), sizeof obj(1024))
+console.print(nil(null), nil(true), nil(false), nil(0), nil(5), nil(''), nil('x'))

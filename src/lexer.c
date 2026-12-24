@@ -461,10 +461,9 @@ int token_rightward (int64_t value) {
 
 int64_t token_identity (int64_t value) {
 	switch (value) {
-		case token_integer:
 		case token_character:
 		case token_decimal:
-		case token_float:
+		case token_nil:
 		case token_string:
 		case token_object:
 		case token_definite:
@@ -759,6 +758,70 @@ int32_t to_int32 (double d) {
 	d = fmod(d, 4294967296.0);
 	if (d < 0) d += 4294967296.0;
 	return (int32_t)(uint32_t)d;
+}
+
+/* A plain decimal literal (digits, '_' separators, one '.', an e exponent) as DEC64. The digits are kept
+   exactly and rounded once, half away from zero, to the 56-bit coefficient, so a long literal is not
+   first rounded to a binary double. Returns 0 for anything else (hex, octal, binary, suffixes). */
+int lexer_exact_number (long start, long end, int64_t *coef, int64_t *exponent) {
+	const __int128 hi = (__int128)36028797018963967LL;
+	if (start >= end || start < 0 || (size_t)end > state_value.length) return 0;
+	uint16_t first = state_value.units[start];
+	if (first < '0' || first > '9') return 0;
+	if (first == '0' && start + 1 < end && state_value.units[start + 1] != '.') return 0;
+	__int128 c = 0;
+	int64_t e = 0;
+	int digits = 0, point = 0;
+	long i = start;
+	for (; i < end; i++) {
+		uint16_t u = state_value.units[i];
+		if (u >= '0' && u <= '9') {
+			if (digits < 36) {
+				c = c * 10 + (u - '0');
+				if (c) digits++;
+				if (point) e--;
+			} else if (!point) e++;
+		} else if (u == '.' && !point) point = 1;
+		else if (u == '_') continue;
+		else break;
+	}
+	if (i < end) {
+		uint16_t u = state_value.units[i++];
+		if (u != 'e' && u != 'E') return 0;
+		int negative = 0;
+		if (i < end && (state_value.units[i] == '-' || state_value.units[i] == '+')) negative = state_value.units[i++] == '-';
+		if (i >= end) return 0;
+		int64_t x = 0;
+		for (; i < end; i++) {
+			uint16_t d = state_value.units[i];
+			if (d < '0' || d > '9') return 0;
+			if (x < 100000) x = x * 10 + (d - '0');
+		}
+		e += negative ? -x : x;
+	}
+	if (c == 0) { *coef = 0; *exponent = 0; return 1; }
+	while (e < 0 && c % 10 == 0) { c /= 10; e++; }
+	int64_t k = e < -127 ? -127 - e : 0;
+	__int128 p = 1;
+	for (int64_t j = 0; j < k && j < 38; j++) p *= 10;
+	while (c / p > hi) { p *= 10; k++; }
+	if (k > 38) return 0;
+	if (k > 0) {
+		for (;;) {
+			__int128 q = c / p, r = c % p;
+			if (r >= p - r) q++;
+			if (q <= hi) { c = q; break; }
+			p *= 10;
+			k++;
+		}
+		e += k;
+		while (e < 0 && c != 0 && c % 10 == 0) { c /= 10; e++; }
+	}
+	while (e > 127 && c * 10 <= hi) { c *= 10; e--; }
+	if (e > 127 || e < -127) return 0;
+	*coef = (int64_t)c;
+	*exponent = e;
+	return 1;
 }
 
 /* Shortest round-trip decimal formatting matching JavaScript Number::toString(10). */

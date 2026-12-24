@@ -7,16 +7,16 @@ var type = 3
 var a = 2
 var i = 3
 
-int number = 64_000
-int number = 64.000
-int number = 64.0km
-int number = 0b01010
-int number = 0xfff01
+dec number = 64_000
+dec number = 64.000
+dec number = 64.0km
+dec number = 0b01010
+dec number = 0xfff01
 
 str string = 'hello @(name), born in @(date)'
 
 obj object = {
-	int a = 0,
+	dec a = 0,
 	str b = ''
 }
 obj object = {
@@ -31,17 +31,17 @@ obj object = {
 obj array = ['abc']
 obj array = [['abc']]
 
-fun fib (int n) {
+fun fib (dec n) {
 	return n <= 1 ? n : fib(n - 1) + fib(n - 2)
 }
 
-fun fib (int n) =>
+fun fib (dec n) =>
   switch n
     case 0 => 0
     case 1 => 1
     else fib(n - 1) + fib(n - 2)
 
-def vec (int x, int y, int z) {
+def vec (dec x, dec y, dec z) {
 	obj memory = 0..1024
 	fun execute (...args) => memory[1024] * 4
 }

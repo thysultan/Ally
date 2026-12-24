@@ -91,7 +91,7 @@ static Node *parse_peek (void);
 static Node *parse_next (void);
 static Node *parse_prev (Node *value);
 static Node *parse_scan (double value);
-static Node *parse_number (double value);
+static Node *parse_number (double value, long start);
 static Node *parse_string (double props, TextList *child);
 static Node *parse_variable (int64_t value);
 static Node *parse_template (double value, double props, TextList *child);
@@ -174,7 +174,7 @@ static Node *parse_scan (double value) {
 		}
 		case 35:
 			state_caret = 0;
-			return parse_number(lexer_number(0));
+			return parse_number(lexer_number(0), -1);
 		case 47:
 			if (lexer_comment(lexer_look(1))) {
 				return parse_node();
@@ -182,8 +182,9 @@ static Node *parse_scan (double value) {
 			/* fall through */
 		default:
 			if (lexer_numb(value)) {
+				long start = state_index;
 				state_caret = 0;
-				return parse_number(lexer_number(0));
+				return parse_number(lexer_number(0), start);
 			}
 			if (lexer_word(value)) {
 				double start = (double)state_index;
@@ -200,8 +201,15 @@ static Node *parse_scan (double value) {
 
 /* ------------------------------------------------------------------ nodes */
 
-static Node *parse_number (double value) {
-	return lexer_node_num(token_literal, token_number, (int64_t)state_caret, value);
+static Node *parse_number (double value, long start) {
+	Node *node = lexer_node_num(token_literal, token_number, (int64_t)state_caret, value);
+	int64_t coef, exponent;
+	node->literal_exact = start >= 0 && lexer_exact_number(start, state_index, &coef, &exponent);
+	if (node->literal_exact) {
+		node->literal_coef = coef;
+		node->props = exponent;
+	}
+	return node;
 }
 
 static Node *parse_string (double props, TextList *child) {

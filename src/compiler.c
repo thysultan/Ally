@@ -328,6 +328,15 @@ static Text *compile_literal (int64_t value, Node *child, Node *frame, int64_t s
 	}
 	switch (kind) {
 		case token_number:
+			if (child->literal_exact) {
+				Buf buf = buf_new();
+				put(&buf, "rax=any_to_dec(");
+				put_i64(&buf, child->literal_coef);
+				put(&buf, ",");
+				put_i64(&buf, child->props);
+				put(&buf, ");");
+				return finish(&buf);
+			}
 			return compile_literal_number(child->props, child->child.num);
 		case token_string:
 			return compile_literal_string(texts_join(strs_req(child)));
@@ -769,30 +778,6 @@ static const TypeMethod type_methods[] = {
 	{token_string, "valueOf", "typ_str_valueOf"},
 	{token_string, "isWellFormed", "typ_str_isWellFormed"},
 	{token_string, "toWellFormed", "typ_str_toWellFormed"},
-	{token_integer, "isNaN", "typ_num_isNaN"},
-	{token_integer, "isFinite", "typ_num_isFinite"},
-	{token_integer, "isInteger", "typ_num_isInteger"},
-	{token_integer, "isSafeInteger", "typ_num_isSafeInteger"},
-	{token_integer, "parseFloat", "typ_num_parseFloat"},
-	{token_integer, "parseInt", "typ_num_parseInt"},
-	{token_integer, "valueOf", "typ_num_valueOf"},
-	{token_integer, "toString", "typ_num_toString"},
-	{token_integer, "toFixed", "typ_num_toFixed"},
-	{token_integer, "toPrecision", "typ_num_toPrecision"},
-	{token_integer, "toExponential", "typ_num_toExponential"},
-	{token_integer, "toLocaleString", "typ_num_toLocaleString"},
-	{token_float, "isNaN", "typ_num_isNaN"},
-	{token_float, "isFinite", "typ_num_isFinite"},
-	{token_float, "isInteger", "typ_num_isInteger"},
-	{token_float, "isSafeInteger", "typ_num_isSafeInteger"},
-	{token_float, "parseFloat", "typ_num_parseFloat"},
-	{token_float, "parseInt", "typ_num_parseInt"},
-	{token_float, "valueOf", "typ_num_valueOf"},
-	{token_float, "toString", "typ_num_toString"},
-	{token_float, "toFixed", "typ_num_toFixed"},
-	{token_float, "toPrecision", "typ_num_toPrecision"},
-	{token_float, "toExponential", "typ_num_toExponential"},
-	{token_float, "toLocaleString", "typ_num_toLocaleString"},
 	{token_decimal, "isNaN", "typ_num_isNaN"},
 	{token_decimal, "isFinite", "typ_num_isFinite"},
 	{token_decimal, "isInteger", "typ_num_isInteger"},
@@ -805,25 +790,13 @@ static const TypeMethod type_methods[] = {
 	{token_decimal, "toPrecision", "typ_num_toPrecision"},
 	{token_decimal, "toExponential", "typ_num_toExponential"},
 	{token_decimal, "toLocaleString", "typ_num_toLocaleString"},
+	{token_decimal, "toScientific", "typ_num_toScientific"},
+	{token_decimal, "toEngineering", "typ_num_toEngineering"},
+	{token_decimal, "format", "typ_num_format"},
+	{token_decimal, "fromString", "typ_num_fromString"},
 };
 
 static const TypeMethod type_properties[] = {
-	{token_integer, "EPSILON", "typ_num_EPSILON"},
-	{token_integer, "MAX_SAFE_INTEGER", "typ_num_MAX_SAFE_INTEGER"},
-	{token_integer, "MIN_SAFE_INTEGER", "typ_num_MIN_SAFE_INTEGER"},
-	{token_integer, "MAX_VALUE", "typ_num_MAX_VALUE"},
-	{token_integer, "MIN_VALUE", "typ_num_MIN_VALUE"},
-	{token_integer, "NaN", "typ_num_NaN"},
-	{token_integer, "POSITIVE_INFINITY", "typ_num_POSITIVE_INFINITY"},
-	{token_integer, "NEGATIVE_INFINITY", "typ_num_NEGATIVE_INFINITY"},
-	{token_float, "EPSILON", "typ_num_EPSILON"},
-	{token_float, "MAX_SAFE_INTEGER", "typ_num_MAX_SAFE_INTEGER"},
-	{token_float, "MIN_SAFE_INTEGER", "typ_num_MIN_SAFE_INTEGER"},
-	{token_float, "MAX_VALUE", "typ_num_MAX_VALUE"},
-	{token_float, "MIN_VALUE", "typ_num_MIN_VALUE"},
-	{token_float, "NaN", "typ_num_NaN"},
-	{token_float, "POSITIVE_INFINITY", "typ_num_POSITIVE_INFINITY"},
-	{token_float, "NEGATIVE_INFINITY", "typ_num_NEGATIVE_INFINITY"},
 	{token_decimal, "EPSILON", "typ_num_EPSILON"},
 	{token_decimal, "MAX_SAFE_INTEGER", "typ_num_MAX_SAFE_INTEGER"},
 	{token_decimal, "MIN_SAFE_INTEGER", "typ_num_MIN_SAFE_INTEGER"},
@@ -850,10 +823,9 @@ const char *type_property (int64_t type, Text *name) {
 
 const char *type_name (int64_t type) {
 	switch (type) {
-		case token_integer: return "int";
 		case token_character: return "chr";
 		case token_decimal: return "dec";
-		case token_float: return "flt";
+		case token_nil: return "nil";
 		case token_string: return "str";
 		case token_object: return "obj";
 		case token_definite: return "def";
@@ -958,10 +930,9 @@ static Text *compound (int64_t op, Node *child, Node *frame, int64_t stack, int6
 
 static Text *compile_operator_dispatch (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	switch (value) {
-		case token_integer: return text_ascii("rax=any_to_cast(rax,1);");
 		case token_character: return text_ascii("rax=any_to_cast(rax,2);");
 		case token_decimal: return text_ascii("rax=any_to_cast(rax,3);");
-		case token_float: return text_ascii("rax=any_to_cast(rax,4);");
+		case token_nil: return text_ascii("rax=any_to_cast(rax,8);");
 		case token_string: return text_ascii("rax=any_to_cast(rax,5);");
 		case token_object: return text_ascii("rax=any_to_cast(rax,6);");
 		case token_variable: return text_ascii("rax=any_to_cast(rax,7);");

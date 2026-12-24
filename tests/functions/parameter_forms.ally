@@ -2,7 +2,7 @@ import sys as {console}
 fun rest var ...args, var a => [args, a]
 fun lead var a, ...args => [a, args]
 fun pattern var {ref, age = 1}, var b => [ref, age, b]
-var arrow = ({ref, age = 1}, int b) => [ref, age, b]
+var arrow = ({ref, age = 1}, dec b) => [ref, age, b]
 var typed = (var {ref, age}) => [ref, age]
 var shorthand = a = 1 => a
 var g = b = 2 => b * 10

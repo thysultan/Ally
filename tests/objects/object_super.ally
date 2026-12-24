@@ -3,8 +3,8 @@ obj plain = {
 	fun first (var key, var value) {
 		return value
 	}
-	int age = 27
-	int year = 1989
+	dec age = 27
+	dec year = 1989
 	fun set var key, var value {
 		return super[key] = value
 	}

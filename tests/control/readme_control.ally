@@ -20,7 +20,7 @@ for step < 100 {
 console.print(step)
 
 var s = 0
-for int i = 0, i < 5, i++ {
+for dec i = 0, i < 5, i++ {
 	s += i
 }
 for item of [1, 2, 3] {

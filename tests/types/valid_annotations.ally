@@ -1,6 +1,6 @@
 import sys as {console}
-int n = 4
+dec n = 4
 fl_ok = 0
-flt f = 1
+dec f = 1
 var x = 'x'
 console.print(n, f, x)
