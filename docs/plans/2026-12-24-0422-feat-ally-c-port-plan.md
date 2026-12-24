@@ -90,7 +90,6 @@ These were identified while planning self-hosting. They are not part of this por
 - The Lexer's hash function uses JavaScript's 32-bit shift semantics. The C port must match that exactly (KTD3).
 - The JavaScript lexer reads strings as UTF-16 code units. The C port must do the same to match byte for byte (KTD4).
 - The fixture count is 74 programs under `tests/`, plus error fixtures added in U1.
-- Source file extension: Ally source files are named `file.ly`, not `file.ally`. The extension is a naming note for this plan; the code and fixtures still use `.ally` until the change is made.
 
 ---
 
