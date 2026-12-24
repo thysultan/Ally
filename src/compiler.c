@@ -891,14 +891,15 @@ static Text *compile_operator_dispatch (int64_t value, Node *child, Node *frame,
 				? text_ascii("rbx=*pax=any_to_sub(rbx,any_to_dec(1,0));")
 				: text_ascii("rax=*pbx=any_to_sub(rax,any_to_dec(1,0));");
 		case token_properties:
-		case token_properties_optional:
-		case token_assignment_properties:
-		case token_assignment_properties_optional: {
+		case token_properties_optional: {
 			Buf buf = buf_new();
 			put(&buf, "pbx=any_to_obj(rbx,1);");
 			put_text(&buf, compile_operator_dispatch(token_subroutine, child, frame, stack, index));
 			return finish(&buf);
 		}
+		case token_assignment_properties:
+		case token_assignment_properties_optional:
+			return text_ascii("pbx=any_to_obj(rbx,1);static i64 rsi;pax=&nop;rax=any_to_key(rax,rbx,&pax,pbx,&rsi,rsi,1);");
 		case token_subroutine:
 			return text_ascii("static i64 rsi;pax=&nop;rax=any_to_key(rax,rbx,&pax,pbx,&rsi,rsi,0);");
 		default:
@@ -1242,7 +1243,7 @@ static Text *compile_assemble (Text *body) {
 	for (size_t i = 0; i < state_stack->length; i++) {
 		put_text(&buf, state_stack->items[i]);
 	}
-	put(&buf, "int main(int argc, char** argv){art=(p64)_re;ars=(p64)_rs;are=(p64)_re;arv=ars+");
+	put(&buf, "int main(int argc, char** argv){_argc=argc;_argv=argv;art=(p64)_re;ars=(p64)_rs;are=(p64)_re;arv=ars+");
 	put_i64(&buf, state_count);
 	put(&buf, ";do{");
 	put_text(&buf, body);

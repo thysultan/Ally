@@ -1,0 +1,14 @@
+import sys as {console}
+def A {
+	var factor = 2
+	fun twice var x { return x * factor }
+}
+def B extends A {
+	fun run var x { return twice(x) + factor }
+}
+def C extends B {
+	fun deep var x { return run(x) + twice(x) }
+}
+var b = B()
+var c = C()
+console.print(b.run(3), c.deep(3))

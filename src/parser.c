@@ -57,7 +57,7 @@ static void report_name (const char *prefix, Text *name) {
 }
 
 /* Builtin modules and their members. */
-static const char *sys_members[] = {"console", NULL};
+static const char *sys_members[] = {"console", "args", "read", "write", "exit", NULL};
 static const char *net_members[] = {"stringify", NULL};
 static const char *math_members[] = {"random", "abs", "ceil", "floor", "round", "sign", "trunc", "sqrt", "cbrt", "log", "cos", "cosh", "sin", "tan", "max", "min", "hypot", NULL};
 
@@ -850,6 +850,7 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 						if (declared == token_definite) {
 							Node *target = node_req(node_at(entry, (long)index));
 							target->types = token_subroutine;
+							target->superclass = entry->superclass;
 							entry->types = token_subroutine;
 						}
 					}
@@ -878,7 +879,22 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 						if (!index && (child->props == token_for_in || child->props == token_for_of || child->props == token_initialize || child->props == token_assignment)) {
 							entry->value = value + entry->index;
 						} else {
-							report("undefined variable");
+							Node *sup = lexer_node_str(token_identifier, token_identifier, TOKEN_SUPER, text_ascii("super"));
+							Node *cls = parse_super(sup, frame);
+							if (cls && cls->superclass) {
+								int64_t op = (!index && token_assignee(child->props)) ? token_assignment_properties : token_properties;
+								sup->frame = frame;
+								sup->scope = scope;
+								sup->state = state;
+								Node *access = parse_operation(op, list2(sup, entry));
+								access->frame = frame;
+								access->scope = scope;
+								access->state = state;
+								items->items[index] = access;
+								declare = 0;
+							} else {
+								report("undefined variable");
+							}
 						}
 					}
 				} else if (parse_lookup(value, entry, frame, stack, child->types == token_subroutine ? frame->stack : count, count)) {

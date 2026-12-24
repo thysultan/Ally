@@ -1,0 +1,4 @@
+import sys as {console}
+var h = 2166136261
+console.print(h << 16, (h << 6) + (h << 16) - h)
+console.print(1 << 31, -1 >>> 1, -16 >> 2)

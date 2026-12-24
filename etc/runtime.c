@@ -1,8 +1,8 @@
 // Ally runtime. Every generated program includes this file (#include "runtime.c").
 // Numbers are dec64 (https://www.crockford.com/dec64.html). Other values are
 // nan-boxed inside the dec64 nan, see the value layer below.
-#ifndef aly
-#define aly
+#ifndef ally
+#define ally
 
 #include <math.h>     // pow, isnan, isinf
 #include <stdio.h>    // snprintf, fprintf
@@ -660,13 +660,13 @@ i64 any_to_and (i64 a, i64 b) {
 i64 any_to_sal (i64 a, i64 b) {
 	i64 s = shift_count(b);
 	if (any_is_nan(a) || s < 0) return IS_NIL;
-	return dec_pack((__int128)dec_int(a) << s, 0);
+	return dec_pack((i64)(int32_t)((uint32_t)(int32_t)dec_int(a) << (s & 31)), 0);
 }
 
 i64 any_to_sar (i64 a, i64 b) {
 	i64 s = shift_count(b);
 	if (any_is_nan(a) || s < 0) return IS_NIL;
-	return dec_pack(dec_int(a) >> s, 0);
+	return dec_pack((i64)((int32_t)dec_int(a) >> (s & 31)), 0);
 }
 
 i64 any_to_sll (i64 a, i64 b) {
@@ -676,7 +676,7 @@ i64 any_to_sll (i64 a, i64 b) {
 i64 any_to_slr (i64 a, i64 b) {
 	i64 s = shift_count(b);
 	if (any_is_nan(a) || s < 0) return IS_NIL;
-	return dec_pack((__int128)((u64)dec_int(a) >> s), 0);
+	return dec_pack((i64)((uint32_t)(int32_t)dec_int(a) >> (s & 31)), 0);
 }
 
 i64 any_to_not (i64 a, i64 b) {
@@ -874,7 +874,8 @@ i64 any_to_dic (p64 obj, i64 pair) {
 }
 
 // property of an object, by key; pos receives the property index or -1
-i64 any_to_key (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 unused_rsi, i64 unused_rdi) {
+// when writable is non-zero and the key is absent, appends the key with null and points *slot at it
+i64 any_to_key (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 unused_rsi, i64 writable) {
 	if (!obj) obj = any_to_obj(container, 1);
 	i64 n = len_to_get(obj, i64);
 	p64 mem = mem_to_get(obj, p64);
@@ -884,6 +885,13 @@ i64 any_to_key (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 unused
 			*slot = &mem[i];
 			return mem[i];
 		}
+	}
+	if (writable) {
+		i64 len = obj_put(obj, key, IS_NIL);
+		p64 grown = mem_to_get(obj, p64);
+		*pos = len - 1;
+		*slot = &grown[len - 1];
+		return IS_NIL;
 	}
 	*pos = -1;
 	*slot = &dummy_slot;
@@ -902,10 +910,10 @@ i64 any_to_idx (i64 index, i64 container, p64 *slot, p64 writable) {
 		return chr_to_any((i64)mem_to_get(obj, s32)[i]);
 	}
 	p64 obj = any_to_obj(container, 1);
-	// objects are indexed by key i.e dict[key], their size is fixed so a missing key is not added
+	// objects are indexed by key i.e dict[key]; writes add a missing key
 	if (any_is_sub(container)) {
 		i64 pos;
-		return any_to_key(index, container, slot, obj, &pos, 0, 0);
+		return any_to_key(index, container, slot, obj, &pos, 0, writable != 0);
 	}
 	i64 n = len_to_get(obj, i64);
 	i64 i = dec_int(index);
@@ -1110,15 +1118,139 @@ i64 sys_console (void) {
 	return console;
 }
 
-// builtin module objects: import X as ... binds from mod_X(), i.e mod_sys() is {console}
+static int _argc = 0;
+static char **_argv = NULL;
+
+static i64 mkutf8 (const unsigned char *bytes, size_t count) {
+	sbuf b = {0};
+	size_t i = 0;
+	while (i < count) {
+		unsigned char c = bytes[i];
+		c32 cp = 0xFFFD;
+		if (c < 0x80) {
+			cp = c;
+			i += 1;
+		} else if ((c & 0xE0) == 0xC0 && i + 1 < count) {
+			cp = ((c32)(c & 0x1F) << 6) | (c32)(bytes[i + 1] & 0x3F);
+			i += 2;
+		} else if ((c & 0xF0) == 0xE0 && i + 2 < count) {
+			cp = ((c32)(c & 0x0F) << 12) | ((c32)(bytes[i + 1] & 0x3F) << 6) | (c32)(bytes[i + 2] & 0x3F);
+			i += 3;
+		} else if ((c & 0xF8) == 0xF0 && i + 3 < count) {
+			cp = ((c32)(c & 0x07) << 18) | ((c32)(bytes[i + 1] & 0x3F) << 12) | ((c32)(bytes[i + 2] & 0x3F) << 6) | (c32)(bytes[i + 3] & 0x3F);
+			i += 4;
+		} else {
+			i += 1;
+		}
+		sb_push(&b, cp);
+	}
+	i64 r = mkstr(b.data, b.len);
+	free(b.data);
+	return r;
+}
+
+static char *str_to_utf8 (i64 v, size_t *out_len) {
+	if (!any_is_str(v)) return NULL;
+	p64 obj = str_obj(v);
+	i64 n = len_to_get(obj, i64);
+	s32 mem = mem_to_get(obj, s32);
+	while (n > 0 && mem[n - 1] == 0) n--;
+	char *buf = malloc((size_t)n * 4 + 1);
+	size_t len = 0;
+	for (i64 i = 0; i < n; i++) {
+		c32 cp = mem[i];
+		if (cp < 0x80) {
+			buf[len++] = (char)cp;
+		} else if (cp < 0x800) {
+			buf[len++] = (char)(0xC0 | (cp >> 6));
+			buf[len++] = (char)(0x80 | (cp & 0x3F));
+		} else if (cp < 0x10000) {
+			buf[len++] = (char)(0xE0 | (cp >> 12));
+			buf[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+			buf[len++] = (char)(0x80 | (cp & 0x3F));
+		} else {
+			buf[len++] = (char)(0xF0 | (cp >> 18));
+			buf[len++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+			buf[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+			buf[len++] = (char)(0x80 | (cp & 0x3F));
+		}
+	}
+	buf[len] = 0;
+	if (out_len) *out_len = len;
+	return buf;
+}
+
+static i64 sys_args (void) {
+	i64 n = _argc > 1 ? _argc - 1 : 0;
+	p64 obj = mkarr_obj(n);
+	p64 mem = mem_to_get(obj, p64);
+	for (i64 i = 0; i < n; i++) {
+		const unsigned char *arg = (const unsigned char *)_argv[i + 1];
+		mem[i] = mkutf8(arg, strlen(_argv[i + 1]));
+	}
+	return mem_to_any(obj);
+}
+
+static i64 sys_read (i64 arc, p64 arv, p64 self) {
+	(void)self;
+	if (arc < 1) return IS_NIL;
+	char *path = str_to_utf8(arv[0], NULL);
+	if (!path) return IS_NIL;
+	FILE *f = fopen(path, "rb");
+	free(path);
+	if (!f) return IS_NIL;
+	fseek(f, 0, SEEK_END);
+	long size = ftell(f);
+	if (size < 0) { fclose(f); return IS_NIL; }
+	rewind(f);
+	unsigned char *buf = malloc((size_t)size + 1);
+	size_t got = size > 0 ? fread(buf, 1, (size_t)size, f) : 0;
+	fclose(f);
+	i64 res = mkutf8(buf, got);
+	free(buf);
+	return res;
+}
+
+static i64 sys_write (i64 arc, p64 arv, p64 self) {
+	(void)self;
+	if (arc < 2) return var_to_any(0);
+	char *path = str_to_utf8(arv[0], NULL);
+	if (!path) return var_to_any(0);
+	size_t len = 0;
+	char *data = str_to_utf8(arv[1], &len);
+	if (!data) { free(path); return var_to_any(0); }
+	FILE *f = fopen(path, "wb");
+	free(path);
+	if (!f) { free(data); return var_to_any(0); }
+	size_t wrote = len > 0 ? fwrite(data, 1, len, f) : 0;
+	fclose(f);
+	free(data);
+	return var_to_any(wrote == len);
+}
+
+static i64 sys_exit (i64 arc, p64 arv, p64 self) {
+	(void)self;
+	int code = (arc > 0 && !any_is_nan(arv[0])) ? (int)dec_int(arv[0]) : 0;
+	exit(code);
+}
+
+// builtin module objects: import X as ... binds from mod_X(), i.e mod_sys() is {console, args, read, write, exit}
 i64 mod_sys (void) {
 	static i64 module = 0;
 	if (module) return module;
 	p64 obj = new_to_get(4, sizeof(i64));
-	p64 mem = new_to_get(2, sizeof(i64));
+	p64 mem = new_to_get(10, sizeof(i64));
 	mem[0] = sys_console();
-	mem[1] = mkcstr("console");
-	len_to_set(obj, 1);
+	mem[1] = sys_args();
+	mem[2] = fun_native(&sys_read);
+	mem[3] = fun_native(&sys_write);
+	mem[4] = fun_native(&sys_exit);
+	mem[5] = mkcstr("console");
+	mem[6] = mkcstr("args");
+	mem[7] = mkcstr("read");
+	mem[8] = mkcstr("write");
+	mem[9] = mkcstr("exit");
+	len_to_set(obj, 5);
 	mem_to_set(obj, mem);
 	fun_to_set(obj, &fun_of_sub);
 	module = sub_to_any(obj);

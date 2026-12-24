@@ -1,0 +1,5 @@
+import sys as {console, args, read, write}
+var ok = write("/tmp/ally_sys_io_test.txt", "hello world\n")
+var content = read("/tmp/ally_sys_io_test.txt")
+var missing = read("/tmp/ally_does_not_exist_99999.txt")
+console.print(ok, content, missing, sizeof args)
