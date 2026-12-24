@@ -1,0 +1,2 @@
+exit 1
+ally: syntax error in tests/parity/errors/dangling_operator.ally

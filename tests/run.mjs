@@ -10,6 +10,8 @@ const here = dirname(fileURLToPath(import.meta.url))
 
 function find (dir) {
 	return readdirSync(dir).flatMap(entry => {
+		// tests/parity holds golden files for the C port, not runnable programs
+		if (dir === here && entry === 'parity') return []
 		const path = join(dir, entry)
 		return statSync(path).isDirectory() ? find(path) : path.endsWith('.ally') ? [path] : []
 	}).sort()

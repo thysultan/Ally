@@ -1,0 +1,2 @@
+exit 1
+ally: missing module ./does_not_exist
