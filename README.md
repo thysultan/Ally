@@ -623,4 +623,4 @@ flt.POSITIVE_INFINITY
 flt.NEGATIVE_INFINITY
 ```
 
-Numbers are DEC64, so `flt.MAX_VALUE`, `flt.MIN_VALUE`, `flt.POSITIVE_INFINITY` and `flt.NEGATIVE_INFINITY` are `nan` (null), and `flt.NaN` is `null`. `flt.isNaN` is true for `null` only, so a string is not NaN. Rounding follows JavaScript: a tie rounds up. `toLocaleString` formats for en-US with at most three fraction digits.
+Numbers follow the [DEC64](https://www.crockford.com/dec64.html) spec (56-bit signed coefficient, 8-bit signed exponent `-127..127`): `flt.MAX_SAFE_INTEGER` is `36028797018963967` (`2^55 - 1`), `flt.MIN_SAFE_INTEGER` is `-36028797018963968` (`-2^55`), `flt.EPSILON` is `1e-16`, `flt.MAX_VALUE` is `36028797018963967e127`, and `flt.MIN_VALUE` is `1e-127`. DEC64 has no infinities, so `flt.POSITIVE_INFINITY`, `flt.NEGATIVE_INFINITY` and `flt.NaN` are `nan` (`null`). `flt.isNaN` is true for `null` only. Rounding is exact decimal half-away-from-zero. `toLocaleString` formats for en-US with at most three fraction digits.

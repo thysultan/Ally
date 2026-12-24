@@ -2110,88 +2110,103 @@ i64 typ_str_toWellFormed (i64 arc, p64 arv) {
 	return typ_done(&b);
 }
 
-// ---- number helpers: int, flt and dec are the number types. Numbers are DEC64, so there are no
-// infinities, and a magnitude past about 1e143 or below 1e-128 is nan (null). Rounding is the JavaScript
-// rule: a tie rounds up. The exact digits of a double come from a long printf, which glibc prints exactly.
+// ---- number helpers: int, flt and dec are the number types. All operations follow DEC64 directly
+// (56-bit signed coefficient in [-2^55, 2^55 - 1], 8-bit signed exponent in [-127, 127], nan = 0x80).
+// There are no infinities; overflow produces nan (null). Rounding is half-away-from-zero.
 
-// the static properties: values DEC64 cannot hold are nan (null)
-i64 typ_num_EPSILON (i64 arc, p64 arv) { (void)arc; (void)arv; return dbl_to_dec(2.220446049250313e-16); }
-i64 typ_num_MAX_SAFE_INTEGER (i64 arc, p64 arv) { (void)arc; (void)arv; return dbl_to_dec(9007199254740991.0); }
-i64 typ_num_MIN_SAFE_INTEGER (i64 arc, p64 arv) { (void)arc; (void)arv; return dbl_to_dec(-9007199254740991.0); }
-i64 typ_num_MAX_VALUE (i64 arc, p64 arv) { (void)arc; (void)arv; return dbl_to_dec(1.7976931348623157e308); }
-i64 typ_num_MIN_VALUE (i64 arc, p64 arv) { (void)arc; (void)arv; return IS_NIL; }  /* 5e-324 is below DEC64 */
-i64 typ_num_NaN (i64 arc, p64 arv) { (void)arc; (void)arv; return dbl_to_dec(NAN); }
-i64 typ_num_POSITIVE_INFINITY (i64 arc, p64 arv) { (void)arc; (void)arv; return dbl_to_dec(INFINITY); }
-i64 typ_num_NEGATIVE_INFINITY (i64 arc, p64 arv) { (void)arc; (void)arv; return dbl_to_dec(-INFINITY); }
+// the static properties: DEC64's own limits
+i64 typ_num_EPSILON (i64 arc, p64 arv) { (void)arc; (void)arv; return dec_pack(1, -16); }
+i64 typ_num_MAX_SAFE_INTEGER (i64 arc, p64 arv) { (void)arc; (void)arv; return dec_pack(DEC_HI, 0); }
+i64 typ_num_MIN_SAFE_INTEGER (i64 arc, p64 arv) { (void)arc; (void)arv; return dec_pack(DEC_LO, 0); }
+i64 typ_num_MAX_VALUE (i64 arc, p64 arv) { (void)arc; (void)arv; return dec_pack(DEC_HI, 127); }
+i64 typ_num_MIN_VALUE (i64 arc, p64 arv) { (void)arc; (void)arv; return dec_pack(1, -127); }
+i64 typ_num_NaN (i64 arc, p64 arv) { (void)arc; (void)arv; return IS_NIL; }
+i64 typ_num_POSITIVE_INFINITY (i64 arc, p64 arv) { (void)arc; (void)arv; return IS_NIL; }
+i64 typ_num_NEGATIVE_INFINITY (i64 arc, p64 arv) { (void)arc; (void)arv; return IS_NIL; }
 
 // Number.isNaN: only the nan value itself (null), so a string is not nan
 i64 typ_num_isNaN (i64 arc, p64 arv) { return var_to_any(arc >= 1 && any_is_nil(arv[0])); }
 
-// Number.isFinite: a number at all (there are no infinities)
+// Number.isFinite: any DEC64 number (there are no infinities)
 i64 typ_num_isFinite (i64 arc, p64 arv) { return var_to_any(arc >= 1 && !any_is_nan(arv[0])); }
 
 static int typ_integer (i64 v) {
 	if (any_is_nan(v)) return 0;
-	f64 d = dec_to_dbl(v);
-	return floor(d) == d;
+	__int128 c = dec_c(v);
+	i64 e = dec_e(v);
+	if (c == 0 || e >= 0) return 1;
+	while (e < 0 && c % 10 == 0) { c /= 10; e++; }
+	return e >= 0;
 }
 
 i64 typ_num_isInteger (i64 arc, p64 arv) { return var_to_any(arc >= 1 && typ_integer(arv[0])); }
 
+// true when v is an exact integer in DEC64's 56-bit signed coefficient range [-2^55, 2^55 - 1]
 i64 typ_num_isSafeInteger (i64 arc, p64 arv) {
-	return var_to_any(arc >= 1 && typ_integer(arv[0]) && fabs(dec_to_dbl(arv[0])) <= 9007199254740991.0);
+	if (arc < 1 || any_is_nan(arv[0])) return var_to_any(0);
+	__int128 c = dec_c(arv[0]);
+	i64 e = dec_e(arv[0]);
+	if (c == 0) return var_to_any(1);
+	while (e < 0 && c % 10 == 0) { c /= 10; e++; }
+	if (e < 0) return var_to_any(0);
+	while (e > 0) {
+		c *= 10;
+		e--;
+		if (c > DEC_HI || c < DEC_LO) return var_to_any(0);
+	}
+	return var_to_any(c >= DEC_LO && c <= DEC_HI);
 }
 
-// Number.parseFloat(s): the longest leading decimal number of s, null when there is none
+// Number.parseFloat(s): parses the longest leading decimal number directly into DEC64
 i64 typ_num_parseFloat (i64 arc, p64 arv) {
 	if (arc < 1) return IS_NIL;
 	if (!any_is_str(arv[0])) return any_is_nan(arv[0]) ? IS_NIL : arv[0];
 	i64 n;
 	s32 h = typ_units(arv[0], &n);
-	char *buf = malloc((size_t)n + 2);
-	i64 i = 0, len = 0, digits = 0;
+	i64 i = 0;
 	while (i < n && typ_space(h[i])) i++;
-	if (i < n && (h[i] == '+' || h[i] == '-')) buf[len++] = (char)h[i++];
-	while (i < n && h[i] >= '0' && h[i] <= '9') {
-		buf[len++] = (char)h[i++];
-		digits++;
-	}
-	if (i < n && h[i] == '.') {
-		i64 j = i + 1, frac = 0;
-		while (j < n && h[j] >= '0' && h[j] <= '9') {
-			j++;
-			frac++;
+	int neg = 0;
+	if (i < n && (h[i] == '+' || h[i] == '-')) neg = h[i++] == '-';
+	__int128 c = 0;
+	i64 e = 0, digits = 0, sig = 0;
+	int seen_dot = 0;
+	while (i < n) {
+		c32 ch = h[i];
+		if (ch >= '0' && ch <= '9') {
+			digits++;
+			if (c != 0 || ch != '0') {
+				if (sig < 20) {
+					c = c * 10 + (ch - '0');
+					sig++;
+					if (seen_dot) e--;
+				} else if (!seen_dot) {
+					e++;
+				}
+			} else if (seen_dot) {
+				// leading fractional zero before any significant digit
+			}
+			i++;
+		} else if (ch == '.' && !seen_dot) {
+			seen_dot = 1;
+			i++;
+		} else {
+			break;
 		}
-		if (digits + frac > 0) {
-			buf[len++] = '.';
-			for (i64 k = i + 1; k < j; k++) buf[len++] = (char)h[k];
-			digits += frac;
-			i = j;
-		}
 	}
-	if (digits == 0) {
-		free(buf);
-		return IS_NIL;
-	}
+	if (digits == 0) return IS_NIL;
 	if (i < n && (h[i] == 'e' || h[i] == 'E')) {
-		i64 j = i + 1, ed = 0, start = j;
-		char sign = 0;
-		if (j < n && (h[j] == '+' || h[j] == '-')) sign = (char)h[j++];
-		start = j;
+		i64 j = i + 1;
+		int eneg = 0;
+		if (j < n && (h[j] == '+' || h[j] == '-')) eneg = h[j++] == '-';
+		i64 ev = 0, ed = 0;
 		while (j < n && h[j] >= '0' && h[j] <= '9') {
-			j++;
+			if (ev < 1000000) ev = ev * 10 + (h[j] - '0');
 			ed++;
+			j++;
 		}
-		if (ed > 0) {
-			buf[len++] = 'e';
-			if (sign) buf[len++] = sign;
-			for (i64 k = start; k < j; k++) buf[len++] = (char)h[k];
-		}
+		if (ed > 0) e += eneg ? -ev : ev;
 	}
-	buf[len] = 0;
-	f64 d = strtod(buf, NULL);
-	free(buf);
-	return dbl_to_dec(d);
+	return dec_pack(neg ? -c : c, e);
 }
 
 static int typ_digit (c32 c) {
@@ -2201,10 +2216,10 @@ static int typ_digit (c32 c) {
 	return 99;
 }
 
-// Number.parseInt(s, radix = 0): an optional sign, then the digits of the radix, null when there are none
+// Number.parseInt(s, radix = 0): parses directly into __int128 and packs to DEC64
 i64 typ_num_parseInt (i64 arc, p64 arv) {
 	if (arc < 1) return IS_NIL;
-	if (!any_is_str(arv[0])) return any_is_nan(arv[0]) ? IS_NIL : dbl_to_dec(trunc(dec_to_dbl(arv[0])));
+	if (!any_is_str(arv[0])) return any_is_nan(arv[0]) ? IS_NIL : dec_pack(dec_int(arv[0]), 0);
 	i64 radix = 0;
 	if (arc >= 2 && !any_is_nan(arv[1])) radix = dec_int(arv[1]);
 	i64 n;
@@ -2214,26 +2229,204 @@ i64 typ_num_parseInt (i64 arc, p64 arv) {
 	int neg = 0;
 	if (i < n && (h[i] == '+' || h[i] == '-')) neg = h[i++] == '-';
 	int hex = i + 1 < n && h[i] == '0' && (h[i + 1] == 'x' || h[i + 1] == 'X');
-	if (radix == 0) {
-		radix = hex ? 16 : 10;
-	}
+	if (radix == 0) radix = hex ? 16 : 10;
 	if (radix == 16 && hex) i += 2;
 	if (radix < 2 || radix > 36) return IS_NIL;
-	f64 v = 0;
+	__int128 v = 0;
 	i64 count = 0;
+	int overflow = 0;
+	f64 fv = 0;
 	for (; i < n; i++) {
 		int d = typ_digit(h[i]);
 		if (d >= radix) break;
-		v = v * (f64)radix + d;
+		if (!overflow) {
+			if (v > (DEC_HI / radix)) {
+				overflow = 1;
+				fv = (f64)v * (f64)radix + d;
+			} else {
+				v = v * radix + d;
+			}
+		} else {
+			fv = fv * (f64)radix + d;
+		}
 		count++;
 	}
 	if (count == 0) return IS_NIL;
-	return dbl_to_dec(neg ? -v : v);
+	if (overflow) return dbl_to_dec(neg ? -fv : fv);
+	return dec_pack(neg ? -v : v, 0);
 }
 
 i64 typ_num_valueOf (i64 arc, p64 arv) {
 	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
 	return arv[0];
+}
+
+// extracts the exact decimal digits of |v| into m (NUL-terminated) and sets *ex so |v| = m[0].m[1]... * 10^(*ex)
+static int typ_dec_digits (i64 v, char *m, i64 *ex, int *neg) {
+	__int128 c = dec_c(v);
+	i64 e = dec_e(v);
+	*neg = c < 0;
+	if (c < 0) c = -c;
+	if (c == 0) {
+		m[0] = '0';
+		m[1] = 0;
+		*ex = 0;
+		return 1;
+	}
+	char tmp[32];
+	int len = 0;
+	while (c > 0) {
+		tmp[len++] = (char)('0' + (int)(c % 10));
+		c /= 10;
+	}
+	for (int i = 0; i < len; i++) m[i] = tmp[len - 1 - i];
+	m[len] = 0;
+	*ex = e + len - 1;
+	return len;
+}
+
+// rounds m (length len) to n significant digits (padding with '0' if needed); a tie rounds up
+static void typ_round_sig (char *m, int len, i64 *ex, int n) {
+	if (len <= n) {
+		for (int i = len; i < n; i++) m[i] = '0';
+		m[n] = 0;
+		return;
+	}
+	if (m[n] >= '5') {
+		int i = n, carry = 1;
+		while (carry && i > 0) {
+			i--;
+			if (m[i] == '9') {
+				m[i] = '0';
+			} else {
+				m[i]++;
+				carry = 0;
+			}
+		}
+		if (carry) {
+			m[0] = '1';
+			(*ex)++;
+		}
+	}
+	m[n] = 0;
+}
+
+// formats n significant digits in m as exponential text
+static i64 typ_exp_build (int neg, const char *m, i64 ex, int n) {
+	sbuf b = {0};
+	if (neg) sb_push(&b, '-');
+	sb_push(&b, (c32)m[0]);
+	if (n > 1) {
+		sb_push(&b, '.');
+		for (int i = 1; i < n; i++) sb_push(&b, (c32)m[i]);
+	}
+	sb_push(&b, 'e');
+	sb_push(&b, ex < 0 ? '-' : '+');
+	char eb[24];
+	snprintf(eb, sizeof eb, "%lld", (long long)(ex < 0 ? -ex : ex));
+	sb_ascii(&b, eb);
+	return typ_done(&b);
+}
+
+i64 typ_num_toString (i64 arc, p64 arv);
+
+i64 typ_num_toExponential (i64 arc, p64 arv) {
+	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
+	char m[128];
+	i64 ex = 0;
+	int neg = 0;
+	int len = typ_dec_digits(arv[0], m, &ex, &neg);
+	if (arc < 2 || any_is_nil(arv[1])) {
+		while (len > 1 && m[len - 1] == '0') len--;
+		return typ_exp_build(neg, m, ex, len);
+	}
+	i64 digits = 0;
+	if (!typ_index(arc, arv, 1, 0, &digits) || digits < 0 || digits > 100) return IS_NIL;
+	typ_round_sig(m, len, &ex, (int)digits + 1);
+	return typ_exp_build(neg, m, ex, (int)digits + 1);
+}
+
+// formats v in fixed-point with `digits` fractional places directly from DEC64
+static void typ_dec_fixed (i64 v, int digits, sbuf *b) {
+	char m[160];
+	i64 ex = 0;
+	int neg = 0;
+	int len = typ_dec_digits(v, m, &ex, &neg);
+	if (neg) sb_push(b, '-');
+	i64 sig = ex + 1 + digits;
+	if (sig <= 0) {
+		int up = (sig == 0 && m[0] >= '5');
+		if (digits == 0) {
+			sb_push(b, up ? '1' : '0');
+		} else {
+			sb_ascii(b, "0.");
+			for (int i = 0; i < digits - 1; i++) sb_push(b, '0');
+			sb_push(b, up ? '1' : '0');
+		}
+		return;
+	}
+	typ_round_sig(m, len, &ex, (int)sig);
+	// if rounding carried out of the leading digit, ex grew by 1, so we have sig + 1 digits total
+	// Wait: typ_round_sig kept `sig` digits and bumped `ex`; re-compute integer digit count:
+	i64 ilen = ex + 1;
+	if (ilen <= 0) {
+		sb_ascii(b, "0.");
+		for (i64 i = 0; i < -ilen; i++) sb_push(b, '0');
+		for (int i = 0; i < (int)sig; i++) sb_push(b, (c32)m[i]);
+	} else {
+		for (i64 i = 0; i < ilen; i++) sb_push(b, i < sig ? (c32)m[i] : '0');
+		if (digits > 0) {
+			sb_push(b, '.');
+			for (int i = 0; i < digits; i++) {
+				i64 idx = ilen + i;
+				sb_push(b, idx < sig ? (c32)m[idx] : '0');
+			}
+		}
+	}
+}
+
+i64 typ_num_toFixed (i64 arc, p64 arv) {
+	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
+	i64 digits = 0;
+	if (!typ_index(arc, arv, 1, 0, &digits) || digits < 0 || digits > 100) return IS_NIL;
+	char m[32];
+	i64 ex = 0;
+	int neg = 0;
+	int len = typ_dec_digits(arv[0], m, &ex, &neg);
+	if (ex >= 21) {
+		while (len > 1 && m[len - 1] == '0') len--;
+		return typ_exp_build(neg, m, ex, len);
+	}
+	sbuf b = {0};
+	typ_dec_fixed(arv[0], (int)digits, &b);
+	return typ_done(&b);
+}
+
+i64 typ_num_toPrecision (i64 arc, p64 arv) {
+	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
+	if (arc < 2 || any_is_nil(arv[1])) return typ_num_toString(1, arv);
+	i64 p = 0;
+	if (!typ_index(arc, arv, 1, 0, &p) || p < 1 || p > 100) return IS_NIL;
+	char m[128];
+	i64 ex = 0;
+	int neg = 0;
+	int len = typ_dec_digits(arv[0], m, &ex, &neg);
+	typ_round_sig(m, len, &ex, (int)p);
+	if (ex < -6 || ex >= p) return typ_exp_build(neg, m, ex, (int)p);
+	sbuf b = {0};
+	if (neg) sb_push(&b, '-');
+	if (ex >= 0) {
+		for (i64 i = 0; i <= ex; i++) sb_push(&b, (c32)m[i]);
+		if (p > ex + 1) {
+			sb_push(&b, '.');
+			for (i64 i = ex + 1; i < p; i++) sb_push(&b, (c32)m[i]);
+		}
+	} else {
+		sb_ascii(&b, "0.");
+		for (i64 i = 0; i < -ex - 1; i++) sb_push(&b, '0');
+		for (i64 i = 0; i < p; i++) sb_push(&b, (c32)m[i]);
+	}
+	return typ_done(&b);
 }
 
 // digits of a value in radix 2 to 36: the integer part exactly, the fraction up to 52 digits
@@ -2268,176 +2461,6 @@ static i64 typ_radix_text (f64 d, int radix) {
 	return typ_done(&b);
 }
 
-// C's "1.5e+05" as JavaScript's "1.5e+5"
-static i64 typ_exp_text (const char *text) {
-	char out[320];
-	const char *e = strchr(text, 'e');
-	size_t m = (size_t)(e - text);
-	memcpy(out, text, m);
-	int ex = atoi(e + 1);
-	snprintf(out + m, sizeof out - m, "e%c%d", ex < 0 ? '-' : '+', ex < 0 ? -ex : ex);
-	return mkcstr(out);
-}
-
-// the shortest exponential text that reads back as d
-static i64 typ_exp_shortest (f64 d) {
-	char buf[64];
-	for (int p = 0; p <= 16; p++) {
-		snprintf(buf, sizeof buf, "%.*e", p, d);
-		if (strtod(buf, NULL) == d) break;
-	}
-	return typ_exp_text(buf);
-}
-
-// rounds positional text (non-negative, optional point) to `digits` fraction digits, a tie rounds up
-static void typ_round_fixed (char *s, int digits) {
-	char *dot = strchr(s, '.');
-	size_t cut = dot ? (size_t)(dot - s) + 1 + (size_t)digits : strlen(s);
-	int grew = 0;
-	if (s[cut] >= '5') {
-		size_t i = cut;
-		int carry = 1;
-		while (carry && i > 0) {
-			i--;
-			if (s[i] == '.') continue;
-			if (s[i] == '9') {
-				s[i] = '0';
-			} else {
-				s[i]++;
-				carry = 0;
-			}
-		}
-		if (carry) {
-			memmove(s + 1, s, strlen(s) + 1);
-			s[0] = '1';
-			grew = 1;
-		}
-	}
-	s[cut + grew] = 0;
-	if (digits == 0 && dot) {
-		size_t len = strlen(s);
-		if (len && s[len - 1] == '.') s[len - 1] = 0;
-	}
-}
-
-// the exact significant digits of d (d >= 0) into m, with the exponent of the first digit in ex
-static void typ_exact_digits (f64 d, char *m, int64_t *ex) {
-	char *buf = malloc(1200);
-	snprintf(buf, 1200, "%.1100e", d);
-	char *e = strchr(buf, 'e');
-	size_t k = 0;
-	for (char *p = buf; p < e; p++) {
-		if (*p >= '0' && *p <= '9') m[k++] = *p;
-	}
-	m[k] = 0;
-	*ex = atoi(e + 1);
-	free(buf);
-}
-
-// keeps n significant digits of m, a tie rounds up; a carry out of the first digit raises ex
-static void typ_round_exp (char *m, int64_t *ex, int n) {
-	if (m[n] >= '5') {
-		int i = n, carry = 1;
-		while (carry && i > 0) {
-			i--;
-			if (m[i] == '9') {
-				m[i] = '0';
-			} else {
-				m[i]++;
-				carry = 0;
-			}
-		}
-		if (carry) {
-			m[0] = '1';
-			(*ex)++;
-		}
-	}
-	m[n] = 0;
-}
-
-// d written with the n significant digits in m (already rounded), in exponential form
-static i64 typ_exp_build (int neg, const char *m, int64_t ex, int n) {
-	sbuf b = {0};
-	if (neg) sb_push(&b, '-');
-	sb_push(&b, (c32)m[0]);
-	if (n > 1) {
-		sb_push(&b, '.');
-		for (int i = 1; i < n; i++) sb_push(&b, (c32)m[i]);
-	}
-	sb_push(&b, 'e');
-	sb_push(&b, ex < 0 ? '-' : '+');
-	char eb[24];
-	snprintf(eb, sizeof eb, "%lld", (long long)(ex < 0 ? -ex : ex));
-	sb_ascii(&b, eb);
-	return typ_done(&b);
-}
-
-i64 typ_num_toExponential (i64 arc, p64 arv) {
-	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
-	f64 d = dec_to_dbl(arv[0]);
-	if (arc < 2 || any_is_nil(arv[1])) return typ_exp_shortest(d);
-	i64 digits = 0;
-	if (!typ_index(arc, arv, 1, 0, &digits) || digits < 0 || digits > 100) return IS_NIL;
-	char *m = malloc(1200);
-	int64_t ex = 0;
-	typ_exact_digits(fabs(d), m, &ex);
-	typ_round_exp(m, &ex, (int)digits + 1);
-	i64 r = typ_exp_build(d < 0, m, ex, (int)digits + 1);
-	free(m);
-	return r;
-}
-
-i64 typ_num_toFixed (i64 arc, p64 arv) {
-	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
-	i64 digits = 0;
-	if (!typ_index(arc, arv, 1, 0, &digits) || digits < 0 || digits > 100) return IS_NIL;
-	f64 d = dec_to_dbl(arv[0]);
-	if (fabs(d) >= 1e21) return typ_exp_shortest(d);
-	char *buf = malloc(1400);
-	snprintf(buf, 1400, "%.1100f", fabs(d));
-	typ_round_fixed(buf, (int)digits);
-	sbuf b = {0};
-	if (d < 0) sb_push(&b, '-');
-	sb_ascii(&b, buf);
-	free(buf);
-	return typ_done(&b);
-}
-
-i64 typ_num_toString (i64 arc, p64 arv);
-
-i64 typ_num_toPrecision (i64 arc, p64 arv) {
-	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
-	if (arc < 2 || any_is_nil(arv[1])) return typ_num_toString(1, arv);
-	i64 p = 0;
-	if (!typ_index(arc, arv, 1, 0, &p) || p < 1 || p > 100) return IS_NIL;
-	f64 d = dec_to_dbl(arv[0]);
-	char *m = malloc(1200);
-	int64_t ex = 0;
-	typ_exact_digits(fabs(d), m, &ex);
-	typ_round_exp(m, &ex, (int)p);
-	i64 r;
-	if (ex < -6 || ex >= p) {
-		r = typ_exp_build(d < 0, m, ex, (int)p);
-	} else {
-		sbuf b = {0};
-		if (d < 0) sb_push(&b, '-');
-		if (ex >= 0) {
-			for (int64_t i = 0; i <= ex; i++) sb_push(&b, (c32)m[i]);
-			if (p > ex + 1) {
-				sb_push(&b, '.');
-				for (int64_t i = ex + 1; i < p; i++) sb_push(&b, (c32)m[i]);
-			}
-		} else {
-			sb_ascii(&b, "0.");
-			for (int64_t i = 0; i < -ex - 1; i++) sb_push(&b, '0');
-			for (int64_t i = 0; i < p; i++) sb_push(&b, (c32)m[i]);
-		}
-		r = typ_done(&b);
-	}
-	free(m);
-	return r;
-}
-
 // the number as text in radix 10, or in another radix from 2 to 36
 i64 typ_num_toString (i64 arc, p64 arv) {
 	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
@@ -2458,26 +2481,27 @@ i64 typ_num_toString (i64 arc, p64 arv) {
 // en-US grouping with at most three fraction digits: 1234.5 is "1,234.5"
 i64 typ_num_toLocaleString (i64 arc, p64 arv) {
 	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
-	f64 d = dec_to_dbl(arv[0]);
-	char *buf = malloc(1400);
-	snprintf(buf, 1400, "%.1100f", fabs(d));
-	typ_round_fixed(buf, 3);
-	char *dot = strchr(buf, '.');
-	size_t ilen = dot ? (size_t)(dot - buf) : strlen(buf);
-	if (dot) {
-		size_t len = strlen(buf);
-		while (len > ilen + 1 && buf[len - 1] == '0') len--;
-		buf[len] = 0;
-		if (len == ilen + 1) buf[ilen] = 0;
+	sbuf raw = {0};
+	typ_dec_fixed(arv[0], 3, &raw);
+	i64 start = (raw.len > 0 && raw.data[0] == '-') ? 1 : 0;
+	i64 dot = raw.len;
+	for (i64 i = start; i < raw.len; i++) {
+		if (raw.data[i] == '.') { dot = i; break; }
+	}
+	i64 end = raw.len;
+	if (dot < raw.len) {
+		while (end > dot + 1 && raw.data[end - 1] == '0') end--;
+		if (end == dot + 1) end = dot;
 	}
 	sbuf b = {0};
-	if (d < 0) sb_push(&b, '-');
-	for (size_t i = 0; i < ilen; i++) {
+	if (start) sb_push(&b, '-');
+	i64 ilen = dot - start;
+	for (i64 i = 0; i < ilen; i++) {
 		if (i && (ilen - i) % 3 == 0) sb_push(&b, ',');
-		sb_push(&b, (c32)buf[i]);
+		sb_push(&b, raw.data[start + i]);
 	}
-	if (buf[ilen] == '.') sb_ascii(&b, buf + ilen);
-	free(buf);
+	for (i64 i = dot; i < end; i++) sb_push(&b, raw.data[i]);
+	free(raw.data);
 	return typ_done(&b);
 }
 
