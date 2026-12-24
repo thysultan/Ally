@@ -364,11 +364,8 @@ double token_priority (int64_t value) {
 			return 19.5;
 		case token_iterable:
 			return 11;
-		case token_logical_if:
 		case token_assignment_optional:
-		case token_initialize:
 		case token_assignment:
-			return 12;
 		case token_assignment_addition:
 		case token_assignment_subtract:
 		case token_assignment_division:
@@ -382,6 +379,9 @@ double token_priority (int64_t value) {
 		case token_assignment_shift_arithmetic_right:
 		case token_assignment_shift_logical_left:
 		case token_assignment_shift_logical_right:
+			return 12;
+		case token_logical_if:
+		case token_initialize:
 			return 13;
 		case token_logical_or:
 			return 14;

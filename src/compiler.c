@@ -87,7 +87,6 @@ static Text *compile_identifier_property (Node *child);
 static Text *compile_literal (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
 static Text *compile_literal_number (int64_t value, double child);
 static Text *compile_literal_string (Text *child);
-static Text *compile_literal_string_object (int64_t length);
 static Text *compile_key (Text *name);
 static Text *compile_function (Node *child, int64_t index);
 static Text *compile_function_iterator (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index, int64_t name);
@@ -330,15 +329,8 @@ static Text *compile_literal (int64_t value, Node *child, Node *frame, int64_t s
 	switch (kind) {
 		case token_number:
 			return compile_literal_number(child->props, child->child.num);
-		case token_string: {
-			Text *text = texts_join(strs_req(child));
-			Text *head = compile_literal_string(text);
-			Text *tail = compile_literal_string_object(child->props);
-			Buf buf = buf_new();
-			put_text(&buf, head);
-			put_text(&buf, tail);
-			return finish(&buf);
-		}
+		case token_string:
+			return compile_literal_string(texts_join(strs_req(child)));
 		case token_function: {
 			int64_t name = (int64_t)state_stack->length;
 			texts_push(state_stack, text_ascii(""));
@@ -370,25 +362,14 @@ static Text *compile_literal_number (int64_t value, double child) {
 }
 
 static Text *compile_key (Text *name) {
-	Buf buf = buf_new();
-	put_text(&buf, compile_literal_string(name));
-	put_text(&buf, compile_literal_string_object((int64_t)name->length));
-	return finish(&buf);
+	return compile_literal_string(name);
 }
 
 static Text *compile_literal_string (Text *child) {
 	Buf buf = buf_new();
-	put(&buf, "{static s32 rbp=U\"");
+	put(&buf, "{static c32 str[]=U\"");
 	put_text(&buf, child);
-	put(&buf, "\";rax=any_to_i64(rbp);}");
-	return finish(&buf);
-}
-
-static Text *compile_literal_string_object (int64_t length) {
-	Buf buf = buf_new();
-	put(&buf, "{static i64 rbp[4];fun_to_set(rbp,&fun_of_str);len_to_set(rbp,");
-	put_i64(&buf, length);
-	put(&buf, ");env_to_set(rbp,art);mem_to_set(rbp,rax);rax=str_to_any(rbp);}");
+	put(&buf, "\";static i64 rbp[4];fun_to_set(rbp,&fun_of_str);len_to_set(rbp,(i64)(sizeof(str)/sizeof(c32)-1));env_to_set(rbp,art);mem_to_set(rbp,str);rax=str_to_any(rbp);}");
 	return finish(&buf);
 }
 
