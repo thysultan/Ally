@@ -11,6 +11,9 @@
 #include <setjmp.h>   // jmp_buf
 #include <stdint.h>
 #include <time.h>     // time, seeds math.random
+#include <errno.h>    // EEXIST
+#include <sys/stat.h> // mkdir
+#include <unistd.h>   // access
 
 // typings
 // char32_t for U"..." strings. macOS does not ship <uchar.h>, so the type is declared here.
@@ -1234,23 +1237,60 @@ static i64 sys_exit (i64 arc, p64 arv, p64 self) {
 	exit(code);
 }
 
-// builtin module objects: import X as ... binds from mod_X(), i.e mod_sys() is {console, args, read, write, exit}
+static i64 sys_exists (i64 arc, p64 arv, p64 self) {
+	(void)self;
+	if (arc < 1) return var_to_any(0);
+	char *path = str_to_utf8(arv[0], NULL);
+	if (!path) return var_to_any(0);
+	int ok = access(path, F_OK) == 0;
+	free(path);
+	return var_to_any(ok);
+}
+
+static i64 sys_mkdir (i64 arc, p64 arv, p64 self) {
+	(void)self;
+	if (arc < 1) return var_to_any(0);
+	char *path = str_to_utf8(arv[0], NULL);
+	if (!path) return var_to_any(0);
+	int ok = mkdir(path, 0777) == 0 || errno == EEXIST;
+	free(path);
+	return var_to_any(ok);
+}
+
+static i64 sys_run (i64 arc, p64 arv, p64 self) {
+	(void)self;
+	if (arc < 1) return any_to_dec(-1, 0);
+	char *cmd = str_to_utf8(arv[0], NULL);
+	if (!cmd) return any_to_dec(-1, 0);
+	int status = system(cmd);
+	free(cmd);
+	if (status == -1) return any_to_dec(-1, 0);
+	return any_to_dec(WIFEXITED(status) ? WEXITSTATUS(status) : status, 0);
+}
+
+// builtin module objects: import X as ... binds from mod_X()
 i64 mod_sys (void) {
 	static i64 module = 0;
 	if (module) return module;
 	p64 obj = new_to_get(4, sizeof(i64));
-	p64 mem = new_to_get(10, sizeof(i64));
+	p64 mem = new_to_get(16, sizeof(i64));
 	mem[0] = sys_console();
 	mem[1] = sys_args();
 	mem[2] = fun_native(&sys_read);
 	mem[3] = fun_native(&sys_write);
 	mem[4] = fun_native(&sys_exit);
-	mem[5] = mkcstr("console");
-	mem[6] = mkcstr("args");
-	mem[7] = mkcstr("read");
-	mem[8] = mkcstr("write");
-	mem[9] = mkcstr("exit");
-	len_to_set(obj, 5);
+	mem[5] = fun_native(&sys_exists);
+	mem[6] = fun_native(&sys_mkdir);
+	mem[7] = fun_native(&sys_run);
+	mem[8] = mkcstr("console");
+	mem[9] = mkcstr("args");
+	mem[10] = mkcstr("read");
+	mem[11] = mkcstr("write");
+	mem[12] = mkcstr("exit");
+	mem[13] = mkcstr("exists");
+	mem[14] = mkcstr("mkdir");
+	mem[15] = mkcstr("run");
+	len_to_set(obj, 8);
 	mem_to_set(obj, mem);
 	fun_to_set(obj, &fun_of_sub);
 	module = sub_to_any(obj);
@@ -1490,6 +1530,44 @@ i64 typ_str_indexOf (i64 arc, p64 arv) {
 		if (m == 0 || memcmp(h + i, k, (size_t)m * sizeof(c32)) == 0) return any_to_dec(i, 0);
 	}
 	return any_to_dec(-1, 0);
+}
+
+// str.join(arr, sep = ""): joins array elements into one string in O(n)
+i64 typ_str_join (i64 arc, p64 arv) {
+	if (arc < 1 || !any_is_mem(arv[0])) return IS_NIL;
+	s32 sep = NULL;
+	i64 seplen = 0;
+	if (arc >= 2 && !any_is_nil(arv[1])) {
+		if (!any_is_str(arv[1])) return IS_NIL;
+		p64 sobj = str_obj(arv[1]);
+		sep = mem_to_get(sobj, s32);
+		seplen = len_to_get(sobj, i64);
+	}
+	p64 arr = any_to_obj(arv[0], 0);
+	i64 n = len_to_get(arr, i64);
+	p64 items = mem_to_get(arr, p64);
+	sbuf b = {0};
+	for (i64 i = 0; i < n; i++) {
+		if (i > 0 && seplen > 0) {
+			for (i64 k = 0; k < seplen; k++) sb_push(&b, sep[k]);
+		}
+		sb_value(&b, items[i]);
+	}
+	i64 r = mkstr(b.data, b.len);
+	free(b.data);
+	return r;
+}
+
+// str.trim(s): removes leading and trailing ASCII whitespace
+i64 typ_str_trim (i64 arc, p64 arv) {
+	if (arc < 1 || !any_is_str(arv[0])) return IS_NIL;
+	p64 obj = str_obj(arv[0]);
+	i64 n = len_to_get(obj, i64);
+	s32 mem = mem_to_get(obj, s32);
+	i64 a = 0, b = n;
+	while (a < b && (mem[a] == ' ' || mem[a] == '\t' || mem[a] == '\n' || mem[a] == '\r' || mem[a] == '\v' || mem[a] == '\f')) a++;
+	while (b > a && (mem[b - 1] == ' ' || mem[b - 1] == '\t' || mem[b - 1] == '\n' || mem[b - 1] == '\r' || mem[b - 1] == '\v' || mem[b - 1] == '\f')) b--;
+	return mkstr(mem + a, b - a);
 }
 
 #endif

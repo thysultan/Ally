@@ -57,7 +57,7 @@ static void report_name (const char *prefix, Text *name) {
 }
 
 /* Builtin modules and their members. */
-static const char *sys_members[] = {"console", "args", "read", "write", "exit", NULL};
+static const char *sys_members[] = {"console", "args", "read", "write", "exit", "exists", "mkdir", "run", NULL};
 static const char *net_members[] = {"stringify", NULL};
 static const char *math_members[] = {"random", "abs", "ceil", "floor", "round", "sign", "trunc", "sqrt", "cbrt", "log", "cos", "cosh", "sin", "tan", "max", "min", "hypot", NULL};
 

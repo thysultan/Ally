@@ -720,6 +720,8 @@ static const TypeMethod type_methods[] = {
 	{token_string, "fromCharCode", "typ_str_fromCharCode"},
 	{token_string, "slice", "typ_str_slice"},
 	{token_string, "indexOf", "typ_str_indexOf"},
+	{token_string, "join", "typ_str_join"},
+	{token_string, "trim", "typ_str_trim"},
 };
 
 const char *type_method (int64_t type, Text *name) {
