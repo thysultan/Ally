@@ -48,10 +48,6 @@ static void put_i64 (Buf *buf, int64_t n) {
 	put(buf, s);
 }
 
-static void put_num (Buf *buf, double d) {
-	put_text(buf, num_text(d));
-}
-
 static Text *finish (Buf *buf) {
 	Text *text = arena_alloc(ally_arena, sizeof(Text));
 	text->units = buf->units ? buf->units : arena_alloc(ally_arena, sizeof(uint16_t));
@@ -328,6 +324,7 @@ static Text *compile_literal (int64_t value, Node *child, Node *frame, int64_t s
 	}
 	switch (kind) {
 		case token_number:
+			if (child->literal_exact == 2) return text_ascii("rax=null;");
 			if (child->literal_exact) {
 				Buf buf = buf_new();
 				put(&buf, "rax=any_to_dec(");
@@ -361,11 +358,13 @@ static Text *compile_literal (int64_t value, Node *child, Node *frame, int64_t s
 }
 
 static Text *compile_literal_number (int64_t value, double child) {
+	int64_t coef, exponent;
+	if (dec_double_pack(child, value, &coef, &exponent) == 2) return text_ascii("rax=null;");
 	Buf buf = buf_new();
 	put(&buf, "rax=any_to_dec(");
-	put_num(&buf, child);
+	put_i64(&buf, coef);
 	put(&buf, ",");
-	put_i64(&buf, value);
+	put_i64(&buf, exponent);
 	put(&buf, ");");
 	return finish(&buf);
 }

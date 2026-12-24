@@ -764,7 +764,6 @@ int32_t to_int32 (double d) {
    exactly and rounded once, half away from zero, to the 56-bit coefficient, so a long literal is not
    first rounded to a binary double. Returns 0 for anything else (hex, octal, binary, suffixes). */
 int lexer_exact_number (long start, long end, int64_t *coef, int64_t *exponent) {
-	const __int128 hi = (__int128)36028797018963967LL;
 	if (start >= end || start < 0 || (size_t)end > state_value.length) return 0;
 	uint16_t first = state_value.units[start];
 	if (first < '0' || first > '9') return 0;
@@ -799,13 +798,23 @@ int lexer_exact_number (long start, long end, int64_t *coef, int64_t *exponent) 
 		}
 		e += negative ? -x : x;
 	}
-	if (c == 0) { *coef = 0; *exponent = 0; return 1; }
+	return dec_literal_pack(c, e, coef, exponent);
+}
+
+/* Packs a non-negative coefficient and exponent into DEC64 with one rounding, half away from zero.
+   Returns 1 when packed (values too small become 0) and 2 when too large for DEC64 (nan). */
+int dec_literal_pack (__int128 c, int64_t e, int64_t *coef, int64_t *exponent) {
+	const __int128 hi = (__int128)36028797018963967LL;
+	*coef = 0;
+	*exponent = 0;
+	if (c == 0) return 1;
 	while (e < 0 && c % 10 == 0) { c /= 10; e++; }
 	int64_t k = e < -127 ? -127 - e : 0;
+	if (k > 38) return 1;
 	__int128 p = 1;
-	for (int64_t j = 0; j < k && j < 38; j++) p *= 10;
+	for (int64_t j = 0; j < k; j++) p *= 10;
 	while (c / p > hi) { p *= 10; k++; }
-	if (k > 38) return 0;
+	if (k > 38) return 1;
 	if (k > 0) {
 		for (;;) {
 			__int128 q = c / p, r = c % p;
@@ -818,10 +827,34 @@ int lexer_exact_number (long start, long end, int64_t *coef, int64_t *exponent) 
 		while (e < 0 && c != 0 && c % 10 == 0) { c /= 10; e++; }
 	}
 	while (e > 127 && c * 10 <= hi) { c *= 10; e--; }
-	if (e > 127 || e < -127) return 0;
+	if (e > 127) return 2;
+	if (c == 0 || e < -127) return 1;
 	*coef = (int64_t)c;
 	*exponent = e;
 	return 1;
+}
+
+/* Packs the shortest round-trip digits of a double, times 10^scale, like dec_literal_pack. */
+int dec_double_pack (double d, int64_t scale, int64_t *coef, int64_t *exponent) {
+	if (isnan(d) || isinf(d)) { *coef = 0; *exponent = 0; return 2; }
+	char buffer[64];
+	int precision = 1;
+	for (; precision < 17; precision++) {
+		snprintf(buffer, sizeof buffer, "%.*e", precision - 1, fabs(d));
+		if (strtod(buffer, NULL) == fabs(d)) break;
+	}
+	snprintf(buffer, sizeof buffer, "%.*e", precision - 1, fabs(d));
+	__int128 c = 0;
+	int64_t e = scale;
+	char *p = buffer;
+	for (; *p && *p != 'e'; p++) {
+		if (*p == '.') continue;
+		c = c * 10 + (*p - '0');
+	}
+	e += (*p == 'e' ? strtol(p + 1, NULL, 10) : 0) - (precision - 1);
+	int packed = dec_literal_pack(c, e, coef, exponent);
+	if (d < 0) *coef = -*coef;
+	return packed;
 }
 
 /* Shortest round-trip decimal formatting matching JavaScript Number::toString(10). */

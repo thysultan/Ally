@@ -185,6 +185,8 @@ int text_eq (Text *s, const char *ascii);
 int text_equal (Text *a, Text *b);
 Text *num_text (double d);
 int lexer_exact_number (long start, long end, int64_t *coef, int64_t *exponent);
+int dec_literal_pack (__int128 c, int64_t e, int64_t *coef, int64_t *exponent);
+int dec_double_pack (double d, int64_t scale, int64_t *coef, int64_t *exponent);
 int32_t to_int32 (double d);
 
 /* AST nodes and typed lists. */
@@ -227,7 +229,7 @@ struct Node {
 		TextList *strs;
 	} child;
 	long caret;
-	int64_t literal_exact; /* a decimal literal rounded once to DEC64: literal_coef * 10^props */
+	int64_t literal_exact; /* 1: a decimal literal rounded once to DEC64, literal_coef * 10^props; 2: too large (nan) */
 	int64_t literal_coef;
 	int64_t types;
 	int64_t declared;

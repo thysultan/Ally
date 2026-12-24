@@ -204,7 +204,7 @@ static Node *parse_scan (double value) {
 static Node *parse_number (double value, long start) {
 	Node *node = lexer_node_num(token_literal, token_number, (int64_t)state_caret, value);
 	int64_t coef, exponent;
-	node->literal_exact = start >= 0 && lexer_exact_number(start, state_index, &coef, &exponent);
+	node->literal_exact = start >= 0 ? lexer_exact_number(start, state_index, &coef, &exponent) : 0;
 	if (node->literal_exact) {
 		node->literal_coef = coef;
 		node->props = exponent;

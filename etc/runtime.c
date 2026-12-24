@@ -605,13 +605,8 @@ static wd wd_sqrt (wd x) {
 	return y;
 }
 
-// sine and cosine together; false when |x| is too large to reduce exactly
-static int wd_sincos (wd x, wd *sn, wd *cs) {
-	wd_init();
-	f64 d = wd_est(x);
-	if (fabs(d) > 1e16) return 0;
-	i64 k = (i64)llround(d / 1.5707963267948966);
-	wd r = wd_sub(wd_sub(wd_sub(x, wd_muli(W_P1, k)), wd_muli(W_P2, k)), wd_muli(W_P3, k));
+// sine and cosine of r (|r| <= pi/4) moved into quadrant k
+static void wd_sincos_reduced (wd r, i64 k, wd *sn, wd *cs) {
 	wd r2 = wd_mul(r, r), s = r, c = W_ONE, ts = r, tc = W_ONE;
 	for (i64 n = 1; n < 60; n++) {
 		ts = wd_neg(wd_divi(wd_mul(ts, r2), (2 * n) * (2 * n + 1)));
@@ -626,7 +621,59 @@ static int wd_sincos (wd x, wd *sn, wd *cs) {
 		case 2: *sn = wd_neg(s); *cs = wd_neg(c); break;
 		default: *sn = wd_neg(c); *cs = s; break;
 	}
+}
+
+// sine and cosine together; false when |x| is beyond 1e16, where dec_sincos_big takes over
+static int wd_sincos (wd x, wd *sn, wd *cs) {
+	wd_init();
+	f64 d = wd_est(x);
+	if (fabs(d) > 1e16) return 0;
+	i64 k = (i64)llround(d / 1.5707963267948966);
+	wd r = wd_sub(wd_sub(wd_sub(x, wd_muli(W_P1, k)), wd_muli(W_P2, k)), wd_muli(W_P3, k));
+	wd_sincos_reduced(r, k, sn, cs);
 	return 1;
+}
+
+// 2/pi to 250 digits after the point: enough for the largest DEC64 exponent (127) plus 80 fraction digits
+static const char two_over_pi[] =
+	"6366197723675813430755350534900574481378385829618257949906693762355871905369061403604552110650123438"
+	"2429137090703183214757164738445831461151186964292679935691695986774963631029231098558770123075486957"
+	"15848695906467734495609668945160473295204568907990";
+
+// sine and cosine of a DEC64 integer beyond 1e16 (|c| * 10^e, e >= 0), reduced exactly in decimal:
+// x * 2/pi = c * (10^e * 2/pi), whose integer part only matters mod 4 and whose fraction comes from
+// 80 digits of 2/pi past the shift, so the remainder keeps its precision however large x is
+static void dec_sincos_big (i64 v, wd *sn, wd *cs) {
+	wd_init();
+	__int128 c = dec_c(v);
+	i64 e = dec_e(v);
+	int neg = c < 0;
+	u128 m = (u128)(neg ? -c : c);
+	// the integer part of 10^e * 2/pi is its first e digits; mod 4 only its last two digits count
+	int last = e >= 1 ? two_over_pi[e - 1] - '0' : 0;
+	if (e >= 2) last += (two_over_pi[e - 2] - '0') * 10;
+	int q = (int)(m % 4 * (u128)(last % 4) % 4);
+	enum { FD = 80 };
+	int frac[FD];
+	u128 carry = 0;
+	for (int i = FD - 1; i >= 0; i--) {
+		u128 t = (u128)(two_over_pi[e + i] - '0') * m + carry;
+		frac[i] = (int)(t % 10);
+		carry = t / 10;
+	}
+	q = (int)((q + carry % 4) % 4);
+	int first = 0;
+	while (first < FD && frac[first] == 0) first++;
+	u128 digits = 0;
+	int used = 0;
+	for (int i = first; i < FD && used < 37; i++, used++) digits = digits * 10 + (u128)frac[i];
+	wd f = wd_make(0, (u256){0, digits}, -(i64)(first + used));
+	if (wd_cmp(f, W_HALF) > 0) {
+		f = wd_sub(f, W_ONE);
+		q = (q + 1) % 4;
+	}
+	wd_sincos_reduced(wd_mul(f, W_PI2), q, sn, cs);
+	if (neg) *sn = wd_neg(*sn);
 }
 
 static wd wd_atan (wd x) {
@@ -1863,15 +1910,11 @@ static i64 math_log10 (i64 arc, p64 arv, p64 art) {
 	return wd_to_dec(wd_div(wd_ln(wd_from_dec(arv[0])), W_LN10));
 }
 
-// sine (0), cosine (1) or tangent (2); beyond 10^16 the argument has no fraction digits left in DEC64
-// and is reduced with the C library instead
+// sine (0), cosine (1) or tangent (2)
 static i64 math_trig (i64 arc, p64 arv, int which) {
 	MATH_ARG(1);
 	wd s, c;
-	if (!wd_sincos(wd_from_dec(arv[0]), &s, &c)) {
-		f64 d = dec_to_dbl(arv[0]);
-		return dbl_to_dec(which == 0 ? sin(d) : which == 1 ? cos(d) : tan(d));
-	}
+	if (!wd_sincos(wd_from_dec(arv[0]), &s, &c)) dec_sincos_big(arv[0], &s, &c);
 	if (which == 2) return c.c == 0 ? IS_NIL : wd_to_dec(wd_div(s, c));
 	return wd_to_dec(which == 0 ? s : c);
 }
