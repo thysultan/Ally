@@ -5,7 +5,7 @@ Pronounced L-I, Ally is a static programming language with semi-optional types. 
 ## Reserved
 
 ```
-chr, dec, str, obj, def, fun, var, nil,
+dec, str, obj, def, fun, var, nil,
 true, false, null,
 import, export, as,
 continue, break, return, throw, keyof, typeof, sizeof, instanceof,
@@ -249,7 +249,6 @@ Types are semi-optional(inferred where possible), you can attach them to functio
 
 ```
 number - DEC64 numbers, denoted as 'dec'
-character - character codes, denoted as 'chr'
 nil - null, true and false, denoted as 'nil'
 string - strings, denoted as 'str'
 definition - types, denoted as 'def'
@@ -262,8 +261,6 @@ array - arrays, also denoted as 'obj'
 In the form of examples this includes.
 
 ```
-chr number = 8_000
-
 dec number = 64_000
 dec number = 128.5
 
@@ -280,7 +277,7 @@ obj array = [['hello'], ['world']]
 obj array = [[vec()], [vec()]]
 ```
 
-A type name called like a function converts a value: `dec('1.5')` is `1.5`, `chr('A')` is `65`, `str(12)` is `'12'`, and `nil(x)` keeps `null`, `true` and `false` and turns any other value into its truthiness.
+A type name called like a function converts a value: `dec('1.5')` is `1.5`, `str(12)` is `'12'`, and `nil(x)` keeps `null`, `true` and `false` and turns any other value into its truthiness.
 
 The use of types follow the pattern `type binding`.
 

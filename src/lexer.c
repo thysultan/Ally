@@ -461,7 +461,6 @@ int token_rightward (int64_t value) {
 
 int64_t token_identity (int64_t value) {
 	switch (value) {
-		case token_character:
 		case token_decimal:
 		case token_nil:
 		case token_string:

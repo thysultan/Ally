@@ -823,7 +823,6 @@ const char *type_property (int64_t type, Text *name) {
 
 const char *type_name (int64_t type) {
 	switch (type) {
-		case token_character: return "chr";
 		case token_decimal: return "dec";
 		case token_nil: return "nil";
 		case token_string: return "str";
@@ -930,7 +929,6 @@ static Text *compound (int64_t op, Node *child, Node *frame, int64_t stack, int6
 
 static Text *compile_operator_dispatch (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	switch (value) {
-		case token_character: return text_ascii("rax=any_to_cast(rax,2);");
 		case token_decimal: return text_ascii("rax=any_to_cast(rax,3);");
 		case token_nil: return text_ascii("rax=any_to_cast(rax,8);");
 		case token_string: return text_ascii("rax=any_to_cast(rax,5);");

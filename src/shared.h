@@ -39,7 +39,6 @@
 #define token_subroutine (123LL)
 
 /* Token types */
-#define token_character TOKEN_H3('c','h','r')
 #define token_decimal TOKEN_H3('d','e','c')
 #define token_number token_decimal
 #define token_nil TOKEN_H3('n','i','l')

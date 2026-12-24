@@ -910,29 +910,18 @@ static i64 str_to_num (i64 v) {
 	return dec_pack(neg ? -c : c, e);
 }
 
-// type casts i.e dec(x), kind: 2 chr, 3 dec, 5 str, 6 obj, 7 var, 8 nil
+// type casts i.e dec(x), kind: 3 dec, 5 str, 6 obj, 7 var, 8 nil
 i64 any_truthy (i64 v);
 
 i64 any_to_cast (i64 v, i64 kind) {
 	switch (kind) {
-		case 2: case 3: {
-			i64 n = v;
-			if (any_is_nan(v)) {
-				switch (any_to_tag(v, i64)) {
-					case IS_VAR: n = dec_pack(any_to_val(v, i64) ? 1 : 0, 0); break;
-					case IS_STR:
-						if (kind == 2) {
-							p64 s = str_obj(v);
-							n = len_to_get(s, i64) ? dec_pack(mem_to_get(s, s32)[0], 0) : IS_NIL;
-						} else {
-							n = str_to_num(v);
-						}
-						break;
-					default: return IS_NIL;
-				}
-				if (any_is_nan(n)) return n;
+		case 3: {
+			if (!any_is_nan(v)) return v;
+			switch (any_to_tag(v, i64)) {
+				case IS_VAR: return dec_pack(any_to_val(v, i64) ? 1 : 0, 0);
+				case IS_STR: return str_to_num(v);
+				default: return IS_NIL;
 			}
-			return kind == 2 ? dec_pack(dec_int(n), 0) : n;
 		}
 		case 5: return any_to_str(v);
 		case 8: {
