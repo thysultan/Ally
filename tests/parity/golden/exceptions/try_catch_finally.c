@@ -1,4 +1,4 @@
-#include "lib.c"
+#include "runtime.c"
 static i64 _re[1];
 static i64 _rs[8388608];
 int main(int argc, char** argv){art=(p64)_re;ars=(p64)_rs;are=(p64)_re;arv=ars+1025;do{{{{{i64 mod_v=mod_sys();p64 pbx=&mod_v;{p64 mod=any_to_obj(*pbx,1);{static s32 rbp=U"console";rax=any_to_i64(rbp);}{static i64 rbp[4];fun_to_set(rbp,&fun_of_str);len_to_set(rbp,7);env_to_set(rbp,art);mem_to_set(rbp,rax);rax=str_to_any(rbp);}static i64 rsi;pax=&nop;rax=any_to_key(rax,*pbx,&pax,mod,&rsi,rsi,0);pax=&ars[0];*pax=rax;}}}{i64 rsi=0;i64 rdi=1;p64 rbp=new_to_get(0,8);p64 rsp=new_to_get(rdi*1,8);mem_to_set(rbp,rsp);len_to_set(rbp,rdi);env_to_set(rbp,art);p64 art=rbp;{{{{i64 tfg;j64 rsi;j64 *rdi=ally_jmp;ally_jmp=&rsi;

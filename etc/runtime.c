@@ -1,4 +1,4 @@
-// Ally runtime. Every generated program includes this file (#include "lib.c").
+// Ally runtime. Every generated program includes this file (#include "runtime.c").
 // Numbers are dec64 (https://www.crockford.com/dec64.html). Other values are
 // nan-boxed inside the dec64 nan, see the value layer below.
 #ifndef aly

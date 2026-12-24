@@ -757,7 +757,7 @@ export class Compiler extends Parser {
 	}
 	compile_assemble_prologue (value, child, frame, stack, index) {
 		var protos = this.state_stack.map((_, i) => 'static i64 fun' + i + '(i64,p64,p64);').join('')
-		return '#include "lib.c"\nstatic i64 _re[' + (this.state_files.length || 1) + '];\nstatic i64 _rs[8388608];\n' + protos + this.state_stack.join('')
+		return '#include "runtime.c"\nstatic i64 _re[' + (this.state_files.length || 1) + '];\nstatic i64 _rs[8388608];\n' + protos + this.state_stack.join('')
 	}
 	compile_assemble_epilogue (value, child, frame, stack, index) {
 		return 'int main(int argc, char** argv){art=(p64)_re;ars=(p64)_rs;are=(p64)_re;arv=ars+' + this.state_count + ';do{' + child + '}while(0);return 0;}'

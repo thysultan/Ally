@@ -1231,7 +1231,7 @@ static Text *compile_export (int64_t value, NodeList *child, Node *frame, int64_
 
 static Text *compile_assemble (Text *body) {
 	Buf buf = buf_new();
-	put(&buf, "#include \"lib.c\"\nstatic i64 _re[");
+	put(&buf, "#include \"runtime.c\"\nstatic i64 _re[");
 	put_i64(&buf, state_files->length ? (int64_t)state_files->length : 1);
 	put(&buf, "];\nstatic i64 _rs[8388608];\n");
 	for (size_t i = 0; i < state_stack->length; i++) {

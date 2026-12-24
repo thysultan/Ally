@@ -1,4 +1,4 @@
-#include "lib.c"
+#include "runtime.c"
 static i64 _re[1];
 static i64 _rs[8388608];
 static i64 fun0(i64,p64,p64);static i64 fun0(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);do{i64 rsi=0;i64 rdi=1;p64 rbp=new_to_get(0,8);p64 rsp=new_to_get(rdi*1,8);mem_to_set(rbp,rsp);len_to_set(rbp,rdi);env_to_set(rbp,art);p64 art=rbp;{{{i64 agn=arc>1?arc:1;i64 ags[agn+1];for(i64 i=0;i<agn;i++)ags[i]=i<arc?arv[i]:null;{{{rax=ags[0];pax=art;eax=0;while(eax--)pax=env_to_get(pax,p64);pax=&mem_to_get(pax,p64)[0];*pax=rax;}}}}{{{{i64 rsi=0;i64 rdi=2;p64 rbp=new_to_get(0,8);p64 rsp=new_to_get(rdi*1,8);mem_to_set(rbp,rsp);len_to_set(rbp,rdi);env_to_set(rbp,art);p64 art=rbp;{{{{i64 tfg;j64 rsi;j64 *rdi=ally_jmp;ally_jmp=&rsi;
