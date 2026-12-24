@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "build:native": "make -C src",
-    "test": "npm run build:native && node tests/run.mjs"
+    "test": "npm run build:native && node tests/run.mjs",
+    "perf": "npm run build:native && node tests/perf.mjs"
   }
 }

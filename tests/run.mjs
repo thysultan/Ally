@@ -18,8 +18,8 @@ function build (file, name) {
 
 function find (dir) {
 	return readdirSync(dir).flatMap(entry => {
-		// tests/parity holds golden files for the C port, not runnable programs
-		if (dir === here && entry === 'parity') return []
+		// tests/parity holds golden files for the C port, and tests/perf benchmarks run with npm run perf
+		if (dir === here && (entry === 'parity' || entry === 'perf')) return []
 		const path = join(dir, entry)
 		return statSync(path).isDirectory() ? find(path) : path.endsWith('.ally') ? [path] : []
 	}).sort()

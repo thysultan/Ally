@@ -1,0 +1,66 @@
+import sys as {console}
+import date as date
+import math as math
+
+def time (name, body) {
+	dec start = date.now()
+	var result = body()
+	console.print(name, date.now() - start, 'ms', result)
+}
+
+def fib (dec n) {
+	if n < 2 { return n }
+	return fib(n - 1) + fib(n - 2)
+}
+
+time('loop', () {
+	dec sum = 0
+	for dec i = 0, i < 3000000, i++ { sum += i }
+	return sum
+})
+
+time('decimal', () {
+	dec sum = 0
+	for dec i = 0, i < 1000000, i++ { sum += 0.1 }
+	return sum
+})
+
+time('fib', () {
+	return fib(25)
+})
+
+time('closure', () {
+	var n = 0
+	var add = (dec k) { n += k }
+	for dec i = 0, i < 1000000, i++ { add(1) }
+	return n
+})
+
+time('array', () {
+	var items = []
+	for dec i = 0, i < 2000, i++ { items[i] = i * 2 }
+	dec sum = 0
+	for dec i = 0, i < 2000, i++ { sum += items[i] }
+	return sum
+})
+
+time('object', () {
+	var point = {x: 0, y: 0}
+	for dec i = 0, i < 1000000, i++ {
+		point.x += 1
+		point.y += point.x
+	}
+	return point.y
+})
+
+time('string', () {
+	str text = ''
+	for dec i = 0, i < 2000, i++ { text += 'x' }
+	return sizeof text
+})
+
+time('math', () {
+	dec sum = 0
+	for dec i = 1, i < 20000, i++ { sum += math.sqrt(i) }
+	return sum
+})
