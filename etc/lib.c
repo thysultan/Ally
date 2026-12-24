@@ -5,7 +5,6 @@
 #define aly
 
 #include <math.h>     // pow, isnan, isinf
-#include <uchar.h>    // char32_t (etc/uchar.h on macOS)
 #include <stdio.h>    // snprintf, fprintf
 #include <stdlib.h>   // malloc, realloc, free, exit, strtoll
 #include <string.h>   // memset, memcpy, memcmp
@@ -14,6 +13,8 @@
 #include <time.h>     // time, seeds math.random
 
 // typings
+// char32_t for U"..." strings. macOS does not ship <uchar.h>, so the type is declared here.
+typedef uint_least32_t char32_t;
 typedef char32_t c32;
 typedef char32_t* s32;
 typedef char* p08;
