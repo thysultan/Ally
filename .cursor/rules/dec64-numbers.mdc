@@ -5,12 +5,13 @@ alwaysApply: true
 
 # DEC64 numbers
 
-Ally numbers are DEC64: a 56-bit signed coefficient times 10^exponent, exponent -127..127, and `nan` at exponent -128. Spec: https://www.crockford.com/dec64.html
+Ally has one number type, `dec`: a 56-bit signed coefficient times 10^exponent, exponent -127..127, and `nan` at exponent -128. Spec: https://www.crockford.com/dec64.html. Text conversion follows https://www.crockford.com/dec64.string.html.
 
-- When borrowing JS or any float-based API, do not copy IEEE 754 double behaviour. Use the DEC64 result, which is exact in decimal.
-- Use DEC64 limits, not double limits: `flt.MAX_SAFE_INTEGER` is 36028797018963967 (2^55 - 1), not 2^53 - 1.
-- DEC64 has no infinities. Overflow and division by zero are `nan` (null). Do not add infinity sentinels.
-- Do the arithmetic and formatting on the coefficient and exponent (`dec_c`, `dec_e`, `dec_pack`, `typ_dec_digits`). Do not round-trip through `double` when an exact path exists.
-- `dec_to_dbl` and `dbl_to_dec` are only for transcendental functions (`math.*`, which are approximate). Do not use them for Number helpers.
-- Example: `flt.toFixed(1.005, 2)` is `"1.01"`, because 1.005 is exactly 1.005 in DEC64. JS gives `"1.00"` only because its binary double is slightly below 1.005.
-- Before stating a rounding rule as DEC64's, check the spec. The current tie rule in `dec_round10` is half away from zero, which is our choice.
+- When borrowing JS or any float-based API, do not copy IEEE 754 double behaviour or its errors. Use the DEC64 result, which is exact in decimal.
+- Use DEC64 limits, not double limits: `dec.MAX_SAFE_INTEGER` is 36028797018963967 (2^55 - 1), not 2^53 - 1.
+- DEC64 has no infinities. Overflow, division by zero and domain errors are `nan` (null). Do not add infinity sentinels.
+- Do the arithmetic and formatting on the coefficient and exponent (`dec_c`, `dec_e`, `dec_pack`, `typ_dec_digits`, `sb_dec`). `dec_pack` drops excess digits in one step, so results round once; keep it that way.
+- Transcendental functions use the 34-digit wide decimal (`wd_*` in `etc/runtime.c`) and round once into DEC64. Do not route them through `double`; `dec_to_dbl` and `dbl_to_dec` are only for estimates, float32 (`math.fround`) and arguments past 1e16 in trig.
+- Number literals are rounded once from their source digits (`lexer_exact_number`), not through a double.
+- Example: `dec.toFixed(1.005, 2)` is `"1.01"`, because 1.005 is exactly 1.005 in DEC64. JS gives `"1.00"` only because its binary double is slightly below 1.005.
+- Before stating a rounding rule as DEC64's, check the spec. Ties round half away from zero, which is our choice.

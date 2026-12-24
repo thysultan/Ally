@@ -5,7 +5,7 @@ Pronounced L-I, Ally is a static programming language with semi-optional types. 
 ## Reserved
 
 ```
-int, flt, dec, str, obj, def, fun, var, nil,
+chr, dec, str, obj, def, fun, var, nil,
 true, false, null,
 import, export, as,
 continue, break, return, throw, keyof, typeof, sizeof, instanceof,
@@ -60,16 +60,18 @@ Booleans values are identified by either `true` or `false`, or `!0` or `0`. Bool
 
 ## Number
 
+Ally has one number type, `dec`, a [DEC64](https://www.crockford.com/dec64.html) decimal floating point number: a 56-bit coefficient times ten to an exponent from -127 to 127. Whole numbers and fractions are the same type, and decimal fractions such as `0.1` are exact.
+
 ```
-int number = 64_000 // DEC64 whole number
-flt number = 64.000 // DEC64 floating point number
-int binary = 0b0101 // also included is octal, 0x and # hexadecimal notation (e.g. #0366d6)
+dec number = 64_000 // whole number
+dec number = 64.125 // fraction
+dec binary = 0b0101 // also included is octal, 0x and # hexadecimal notation (e.g. #0366d6)
 ```
 
 Provides the usual operations: `+`, `-`, `*`, `/`, `++`, `--` etc.
 
 ```
-flt a = ( 1 + 2.9 >> 2 / 1e6 + - 1 - 70e2 * 4 ) + 100
+dec a = ( 1 + 2.9 >> 2 / 1e6 + - 1 - 70e2 * 4 ) + 100
 ```
 
 Both `.4` and `1.` are not valid, and must be pre/post-fixed with a zero.
@@ -142,7 +144,7 @@ try {
 for step < 100 {
 }
 
-for int step = 0, step < 100, step++ {
+for dec step = 0, step < 100, step++ {
 }
 ```
 
@@ -187,7 +189,7 @@ fun name var {ref, age = 1}, var b {
 
 fun name
 	var {type, age = 1},
-	int b {
+	dec b {
 }
 ```
 
@@ -216,7 +218,7 @@ a = 1 => 'return'
 
 (a = 1, var b = 2) => 'return'
 
-({ref, age = 1}, int b) => 'return'
+({ref, age = 1}, dec b) => 'return'
 ```
 
 ## Invocations
@@ -246,7 +248,9 @@ print(fun name =>
 Types are semi-optional(inferred where possible), you can attach them to function arguments, variable bindings and class bodies. The following primitive types exist.
 
 ```
-number - numbers, denoted as 'int', 'flt'
+number - DEC64 numbers, denoted as 'dec'
+character - character codes, denoted as 'chr'
+nil - null, true and false, denoted as 'nil'
 string - strings, denoted as 'str'
 definition - types, denoted as 'def'
 
@@ -260,11 +264,13 @@ In the form of examples this includes.
 ```
 chr number = 8_000
 
-int number = 64_000
-flt number = 64.000
-dec number = 128.000
+dec number = 64_000
+dec number = 128.5
 
-obj object = {int len = 0, str text = ''}
+nil nothing = null
+nil flag = true
+
+obj object = {dec len = 0, str text = ''}
 str string = 'hello'
 
 obj array = ['hello']
@@ -274,16 +280,18 @@ obj array = [['hello'], ['world']]
 obj array = [[vec()], [vec()]]
 ```
 
+A type name called like a function converts a value: `dec('1.5')` is `1.5`, `chr('A')` is `65`, `str(12)` is `'12'`, and `nil(x)` keeps `null`, `true` and `false` and turns any other value into its truthiness.
+
 The use of types follow the pattern `type binding`.
 
 ```
-int age = 1
+dec age = 1
 
-fun name int age, obj subjects, obj person {
+fun name dec age, obj subjects, obj person {
 	return 'return'
 }
 
-fun name int age, obj subjects, obj person => 'return'
+fun name dec age, obj subjects, obj person => 'return'
 ```
 
 ## Class
@@ -295,7 +303,7 @@ def Person {
 	obj object = {}
 	obj dictionary = {['key', 'value']}
 	var variable = var(1024)
-	var integer = int(1024)
+	var number = dec(1024)
 	var object = obj(1024)
 
 	fun create (var name, var age) {}
@@ -309,7 +317,7 @@ Class optional parameters resemble function parameters.
 
 ```
 def Person ({var key}, var b = 1, obj c) {
-	int age = key
+	dec age = key
 }
 ```
 
@@ -317,8 +325,8 @@ Fields are created statitically or through referenced named parameters.
 
 ```
 def Person (var age, var year, {name}) {
-	int x = 0
-	int y = 0
+	dec x = 0
+	dec y = 0
 	fun print => print('Hello' + 'World' + '!')
 	fun write => x = value
 }
@@ -383,8 +391,8 @@ Plain objects are created using the `{}` (curly braces). Objects are immutable(s
 
 ```
 obj plain = {
-	int age = 27
-	int year = 1989
+	dec age = 27
+	dec year = 1989
 	fun name var value => print(value)
 	fun name var key, var value {
 		return super[key] = value
@@ -507,7 +515,7 @@ Array literals are delimited with brackets `[`, `]` and share the form `[1, 2, 3
 
 ```
 // create
-int arr[] = [0, 2, 3, 4...6]
+dec arr[] = [0, 2, 3, 4...6]
 
 // assigment
 arr[0] = 1
@@ -546,41 +554,41 @@ console.yield(...arguments)
 ```
 import math as math
 
-math.random() flt
-math.abs(flt target) flt
-math.ceil(flt target) flt
-math.floor(flt target) flt
-math.round(flt target) flt
-math.sign(flt target) flt
-math.trunc(flt target) flt
-math.sqrt(flt target) flt
-math.cbrt(flt target) flt
-math.log(flt target) flt
-math.cos(flt target) flt
-math.cosh(flt target) flt
-math.sin(flt target) flt
-math.tan(flt target) flt
-math.max(flt ...arguments) flt
-math.min(flt ...arguments) flt
-math.hypot(flt ...arguments) flt
-math.acos(flt target) flt
-math.acosh(flt target) flt
-math.asin(flt target) flt
-math.asinh(flt target) flt
-math.atan(flt target) flt
-math.atanh(flt target) flt
-math.atan2(flt y, flt x) flt
-math.clz32(flt target) flt
-math.exp(flt target) flt
-math.expm1(flt target) flt
-math.fround(flt target) flt
-math.imul(flt a, flt b) flt
-math.log1p(flt target) flt
-math.log2(flt target) flt
-math.log10(flt target) flt
-math.pow(flt base, flt exponent) flt
-math.sinh(flt target) flt
-math.tanh(flt target) flt
+math.random() dec
+math.abs(dec target) dec
+math.ceil(dec target) dec
+math.floor(dec target) dec
+math.round(dec target) dec
+math.sign(dec target) dec
+math.trunc(dec target) dec
+math.sqrt(dec target) dec
+math.cbrt(dec target) dec
+math.log(dec target) dec
+math.cos(dec target) dec
+math.cosh(dec target) dec
+math.sin(dec target) dec
+math.tan(dec target) dec
+math.max(dec ...arguments) dec
+math.min(dec ...arguments) dec
+math.hypot(dec ...arguments) dec
+math.acos(dec target) dec
+math.acosh(dec target) dec
+math.asin(dec target) dec
+math.asinh(dec target) dec
+math.atan(dec target) dec
+math.atanh(dec target) dec
+math.atan2(dec y, dec x) dec
+math.clz32(dec target) dec
+math.exp(dec target) dec
+math.expm1(dec target) dec
+math.fround(dec target) dec
+math.imul(dec a, dec b) dec
+math.log1p(dec target) dec
+math.log2(dec target) dec
+math.log10(dec target) dec
+math.pow(dec base, dec exponent) dec
+math.sinh(dec target) dec
+math.tanh(dec target) dec
 
 math.E
 math.LN10
@@ -592,35 +600,53 @@ math.SQRT1_2
 math.SQRT2
 ```
 
-Results are computed as doubles and stored as DEC64, so results with more than 16 significant digits are rounded. A result or argument that DEC64 cannot hold (infinities, magnitudes past about 1e143 or below 1e-128) is `nan` (null), and `math.max()` with no arguments is `nan`.
+Every function works in decimal, never through binary doubles. `abs`, `ceil`, `floor`, `round`, `sign`, `trunc`, `imul` and `clz32` are exact on the DEC64 coefficient. The other functions are computed with a 34-digit decimal intermediate and rounded once to DEC64, so `math.sqrt(2)` is `1.414213562373095` and `math.sin(math.PI)` is the true sine of the 17-digit decimal `math.PI`. `math.round` rounds halves toward positive infinity, like JavaScript. `math.fround` is binary by definition: it gives the exact value of the nearest float32, rounded once to DEC64. `math.random` returns a 16-digit decimal fraction. A result or argument that DEC64 cannot hold (infinities, magnitudes past about 3.6e143) is `nan` (null), as are domain errors such as `math.sqrt(-1)` and `math.log(0)`, and `math.max()` with no arguments.
 
 ### Number
 
-The number types `int`, `flt` and `dec` share these helpers. Each is called as `flt.name(...)`.
+The number helpers are called on the `dec` type as `dec.name(...)`.
 
 ```
-flt.isNaN(flt value) bool
-flt.isFinite(flt value) bool
-flt.isInteger(flt value) bool
-flt.isSafeInteger(flt value) bool
-flt.parseFloat(str text) flt
-flt.parseInt(str text, int radix) flt
+dec.isNaN(dec value) bool
+dec.isFinite(dec value) bool
+dec.isInteger(dec value) bool
+dec.isSafeInteger(dec value) bool
+dec.parseFloat(str text) dec
+dec.parseInt(str text, dec radix) dec
 
-flt.valueOf(flt value) flt
-flt.toString(flt value, int radix) str
-flt.toFixed(flt value, int digits) str
-flt.toPrecision(flt value, int digits) str
-flt.toExponential(flt value, int digits) str
-flt.toLocaleString(flt value) str
+dec.valueOf(dec value) dec
+dec.toString(dec value, dec radix) str
+dec.toFixed(dec value, dec digits) str
+dec.toPrecision(dec value, dec digits) str
+dec.toExponential(dec value, dec digits) str
+dec.toLocaleString(dec value) str
+dec.toScientific(dec value) str
+dec.toEngineering(dec value) str
+dec.format(dec value, dec places, str separator, dec separation, str point) str
+dec.fromString(str text, str separator, str point) dec
 
-flt.EPSILON
-flt.MAX_SAFE_INTEGER
-flt.MIN_SAFE_INTEGER
-flt.MAX_VALUE
-flt.MIN_VALUE
-flt.NaN
-flt.POSITIVE_INFINITY
-flt.NEGATIVE_INFINITY
+dec.EPSILON
+dec.MAX_SAFE_INTEGER
+dec.MIN_SAFE_INTEGER
+dec.MAX_VALUE
+dec.MIN_VALUE
+dec.NaN
+dec.POSITIVE_INFINITY
+dec.NEGATIVE_INFINITY
 ```
 
-Numbers follow the [DEC64](https://www.crockford.com/dec64.html) spec (56-bit signed coefficient, 8-bit signed exponent `-127..127`): `flt.MAX_SAFE_INTEGER` is `36028797018963967` (`2^55 - 1`), `flt.MIN_SAFE_INTEGER` is `-36028797018963968` (`-2^55`), `flt.EPSILON` is `1e-16`, `flt.MAX_VALUE` is `36028797018963967e127`, and `flt.MIN_VALUE` is `1e-127`. DEC64 has no infinities, so `flt.POSITIVE_INFINITY`, `flt.NEGATIVE_INFINITY` and `flt.NaN` are `nan` (`null`). `flt.isNaN` is true for `null` only. Rounding is exact decimal half-away-from-zero. `toLocaleString` formats for en-US with at most three fraction digits.
+Numbers follow the [DEC64](https://www.crockford.com/dec64.html) spec (56-bit signed coefficient, 8-bit signed exponent `-127..127`): `dec.MAX_SAFE_INTEGER` is `36028797018963967` (`2^55 - 1`), `dec.MIN_SAFE_INTEGER` is `-36028797018963968` (`-2^55`), `dec.EPSILON` is `1e-16`, `dec.MAX_VALUE` is `36028797018963967e127`, and `dec.MIN_VALUE` is `1e-127`. DEC64 has no infinities, so `dec.POSITIVE_INFINITY`, `dec.NEGATIVE_INFINITY` and `dec.NaN` are `nan` (`null`). `dec.isNaN` is true for `null` only. Rounding is exact decimal half-away-from-zero. `toLocaleString` formats for en-US with at most three fraction digits.
+
+Numbers become text as [dec64.string](https://www.crockford.com/dec64.string.html) describes. `console.print` and `dec.toString` use standard mode: positional, unless that needs more than 20 integer digits or more than 18 zeros after the point, when it switches to scientific. Exponents read `e21` and `e-19`, with no plus sign, and trailing fraction zeros are dropped.
+
+```
+console.print(1e20, 123456789012345678, 0.000000000000000001, 0.0000000000000000001)
+// 1e20 123456789012345680 0.000000000000000001 1e-19
+dec.toScientific(1024)                // 1.024e3
+dec.toEngineering(0.5)                // 500e-3, the exponent is a multiple of three
+dec.format(1234567.5, 2, ",")         // 1,234,567.50
+dec.format(1234567.891, 0, " ", 3, ",") // 1 234 567,891
+dec.fromString("1,234.5", ",")        // 1234.5
+```
+
+`dec.format` takes the least number of fraction digits (`places`, default 0), a separator placed between groups of integer digits (default none), the digits per group (`separation`, default 3), and the decimal point (default `.`, and `""` leaves it out). `dec.fromString` reads a whole string as one number (an optional `-`, digits with separators, one point and an `e` exponent) and is `null` for anything else, where `dec.parseFloat` reads the longest leading number as JavaScript does. `dec.toExponential` keeps JavaScript's `e+N` form. `dec.toString` with a radix other than 10 converts the exact decimal value, giving as many digits as carry 17 significant decimal digits: `dec.toString(255, 16)` is `ff` and `dec.toString(0.5, 2)` is `0.1`.
