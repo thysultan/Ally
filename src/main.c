@@ -1,5 +1,5 @@
-/* allyc: the native driver. It compiles one Ally program to C in <root>/build/<name>.c, then builds
- * that C with cc into <root>/build/<name>, and prints the executable path. <root> is the parent of
+/* allyc: the native driver. It compiles one Ally program to C in <root>/builds/<name>.c, then builds
+ * that C with cc into <root>/builds/<name>, and prints the executable path. <root> is the parent of
  * the directory holding allyc.
  *
  *   allyc [--emit] [--name <name>] <file.ally>
@@ -245,7 +245,7 @@ static int run_cc (char *const argv[], char **errors) {
 /* Writes <build>/<stem>.c, then cc it into <build>/<stem>. */
 static int build_program (const char *file, const char *name, const char *argv0, Text *code) {
 	char *root = dirname_of(dirname_of(executable_path(argv0)));
-	char *build = cat(root, "/build");
+	char *build = cat(root, "/builds");
 	char *stem = stem_of(name);
 	char *source = cat(build, cat("/", cat(stem, ".c")));
 	char *executable = cat(build, cat("/", stem));

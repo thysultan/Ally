@@ -6,7 +6,7 @@
 //   node tests/parity/check.mjs --golden     compare generated C with the goldens
 //   node tests/parity/check.mjs --errors     compare error output with the goldens
 //
-// Without a flag every mode runs. Build build/allyc first (make -C src).
+// Without a flag every mode runs. Build builds/allyc first (make -C src).
 import {readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync, statSync} from 'node:fs'
 import {join, relative, dirname, basename, extname, sep} from 'node:path'
 import {spawnSync} from 'node:child_process'
@@ -101,16 +101,16 @@ function ast (path) {
 	return serialize(compile(path).program) + '\n'
 }
 
-// --golden compares the C compiler's output (build/allyc --emit). --generate still writes the goldens from the JavaScript reference.
+// --golden compares the C compiler's output (builds/allyc --emit). --generate still writes the goldens from the JavaScript reference.
 function generated (path) {
 	if (generate) return compile(path).code
-	const result = spawnSync(join(root, 'build', 'allyc'), ['--emit', path], {encoding: 'utf8'})
+	const result = spawnSync(join(root, 'builds', 'allyc'), ['--emit', path], {encoding: 'utf8'})
 	return result.status === 0 ? result.stdout : `exit ${result.status}\n${result.stderr}`
 }
 
 // Error fixtures are compiled through the CLI, so the golden is the message and exit status a user sees.
 function errors (path) {
-	const result = spawnSync(join(root, 'build', 'allyc'), [relative(root, path)], {cwd: root, encoding: 'utf8'})
+	const result = spawnSync(join(root, 'builds', 'allyc'), [relative(root, path)], {cwd: root, encoding: 'utf8'})
 	return `exit ${result.status}\n${result.stderr}${result.stdout}`
 }
 

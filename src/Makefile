@@ -1,8 +1,8 @@
-# Builds build/allyc, the native Ally compiler. Stock toolchain, default warnings, no suppression flags.
+# Builds builds/allyc, the native Ally compiler. Stock toolchain, default warnings, no suppression flags.
 CC ?= cc
 CFLAGS ?= -std=c11 -Wall -Wextra -O2
 ROOT := $(abspath ..)
-BUILD := $(ROOT)/build
+BUILD := $(ROOT)/builds
 SOURCES := main.c lexer.c parser.c compiler.c
 OBJECTS := $(SOURCES:%.c=$(BUILD)/obj/%.o)
 

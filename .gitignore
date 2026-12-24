@@ -14,4 +14,4 @@ npm-debug.log
 *.swo
 coverage
 bin/
-build/
+builds/
