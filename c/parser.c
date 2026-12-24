@@ -4,7 +4,7 @@
 
 #include "ally.h"
 
-#define TOKEN_SUPER (-678666376LL) /* token_hash("super") */
+#define TOKEN_SUPER TOKEN_H5('s','u','p','e','r')
 
 /* ------------------------------------------------------------------ helpers */
 
