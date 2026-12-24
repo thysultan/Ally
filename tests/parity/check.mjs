@@ -6,12 +6,12 @@
 //   node tests/parity/check.mjs --golden     compare generated C with the goldens
 //   node tests/parity/check.mjs --errors     compare error output with the goldens
 //
-// Without a flag every mode runs. Build build/allyc first (make -C c).
+// Without a flag every mode runs. Build build/allyc first (make -C src).
 import {readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync, statSync} from 'node:fs'
 import {join, relative, dirname, basename, extname, sep} from 'node:path'
 import {spawnSync} from 'node:child_process'
 import {fileURLToPath} from 'node:url'
-import {Compiler} from '../../src/Compiler.js'
+import {Compiler} from '../../.archive/Compiler.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = join(here, '..', '..')

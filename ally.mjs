@@ -4,7 +4,7 @@ import {readFileSync, existsSync} from 'node:fs'
 import {basename, dirname, extname, join, resolve} from 'node:path'
 import {spawnSync} from 'node:child_process'
 import {fileURLToPath} from 'node:url'
-import {Compiler} from './src/Compiler.js'
+import {Compiler} from './.archive/Compiler.js'
 
 const root = dirname(fileURLToPath(import.meta.url))
 const output = join(root, 'build')
@@ -36,7 +36,7 @@ export function build (file, name = basename(file, extname(file))) {
 	if (!existsSync(path)) throw new Error(`ally: no such file: ${file}`)
 	const stem = name.replace(/[^A-Za-z0-9_-]/g, '_')
 	const result = spawnSync(allyc, ['--name', name, file], {encoding: 'utf8'})
-	if (result.error) throw new Error(`ally: cannot run ${allyc} (run make -C c): ${result.error.message}`)
+	if (result.error) throw new Error(`ally: cannot run ${allyc} (run make -C src): ${result.error.message}`)
 	// allyc ends its message with a newline, which console.error adds back, so drop it here
 	if (result.status !== 0) throw new Error(result.stderr.replace(/\n$/, ''))
 	return join(output, stem)
