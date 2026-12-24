@@ -180,7 +180,7 @@ export class Parser extends Lexer {
 									if (superclass) {
 										child.superclass = superclass
 										// bind `super` to the parent instance (set in rax before the subclass body runs)
-										var supId = this.lexer_node(this.token_identifier, this.token_identifier, -678666376, 'super')
+										var supId = this.lexer_node(this.token_identifier, this.token_identifier, this.token_hash('super'), 'super')
 										supId.types = this.token_variable
 										child.child[1].child.unshift(supId)
 									}
