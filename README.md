@@ -420,6 +420,8 @@ obj dictionary = {
 }
 ```
 
+Object keys are matched by reference (identity), not by contents: looking up with a different `{}` will not match.
+
 ## In
 
 The `in` operator returns whether a given key is present in an `object`.
