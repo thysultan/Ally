@@ -1,0 +1,7 @@
+import sys as {console}
+fun f (var a, var b?) { return [a, b] }
+fun g var a?, var b? => [a, b]
+def P (var name, var age?) {
+	var out = [name, age]
+}
+console.print(f(1), f(1, 2), g(), g(3), P('a').out, P('a', 9).out)

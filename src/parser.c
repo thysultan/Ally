@@ -361,6 +361,11 @@ static Node *parse_typings (int64_t value, Node *child, Node *right, int64_t pro
 				Node *peek = parse_peek();
 				if (peek && peek->token == token_membership && !(peek->child_kind == CHILD_NODES && peek->child.nodes && peek->child.nodes->length)) {
 					parse_next();
+					peek = parse_peek();
+				}
+				/* Optional parameter marker: `var a?` (omitted arguments default to null). */
+				if (peek && peek->token == token_operator && peek->props == token_logical_if) {
+					parse_next();
 				}
 			}
 			break;
@@ -369,6 +374,9 @@ static Node *parse_typings (int64_t value, Node *child, Node *right, int64_t pro
 				Node *id = parse_next();
 				if (id && id->token == token_identifier) {
 					id->types = value;
+					if (parse_peek() && parse_peek()->token == token_operator && parse_peek()->props == token_logical_if) {
+						parse_next();
+					}
 					return parse_operation(token_iterable, list2(right, id));
 				}
 			}

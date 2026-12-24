@@ -219,7 +219,11 @@ a = 1 => 'return'
 (a = 1, var b = 2) => 'return'
 
 ({ref, age = 1}, dec b) => 'return'
+
+(var a, var b?) => [a, b]
 ```
+
+A trailing `?` on a typed parameter marks it optional; omitted arguments evaluate to `null` (unless given a default value).
 
 ## Invocations
 

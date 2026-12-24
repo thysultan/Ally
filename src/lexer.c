@@ -331,6 +331,7 @@ double lexer_identity (double value, double index, double props) {
 
 double lexer_operator (double value, double index, double props) {
 	do {
+		if (value && lexer_scan() == 44) break;
 		if (lexer_sign(lexer_scan())) {
 			props = value;
 			value = lexer_hash(props, (double)state_index - index);
