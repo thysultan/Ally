@@ -2,6 +2,7 @@
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "shared.h"
@@ -19,12 +20,14 @@ static Buf buf_new (void) {
 	return buf;
 }
 
+/* Buffers grow on the heap rather than the arena, so outgrown storage is returned instead of kept
+ * for the whole compile. A finished Text keeps its storage; nothing appends to a Buf after finish. */
 static void put_room (Buf *buf, size_t extra) {
 	if (buf->length + extra <= buf->capacity) return;
-	size_t next = buf->capacity ? buf->capacity : 256;
+	size_t next = buf->capacity ? buf->capacity : 64;
 	while (next < buf->length + extra) next *= 2;
-	uint16_t *units = arena_alloc(ally_arena, next * sizeof(uint16_t));
-	if (buf->length) memcpy(units, buf->units, buf->length * sizeof(uint16_t));
+	uint16_t *units = realloc(buf->units, next * sizeof(uint16_t));
+	if (!units) ally_fatal("ally: out of memory");
 	buf->units = units;
 	buf->capacity = next;
 }
@@ -50,7 +53,14 @@ static void put_i64 (Buf *buf, int64_t n) {
 
 static Text *finish (Buf *buf) {
 	Text *text = arena_alloc(ally_arena, sizeof(Text));
-	text->units = buf->units ? buf->units : arena_alloc(ally_arena, sizeof(uint16_t));
+	if (!buf->units) {
+		text->units = arena_alloc(ally_arena, sizeof(uint16_t));
+	} else if (buf->length < buf->capacity) {
+		uint16_t *fitted = realloc(buf->units, (buf->length ? buf->length : 1) * sizeof(uint16_t));
+		text->units = fitted ? fitted : buf->units;
+	} else {
+		text->units = buf->units;
+	}
 	text->length = buf->length;
 	return text;
 }
@@ -132,11 +142,15 @@ static Text *compile_assemble (Text *body);
 
 /* ------------------------------------------------------------------ program and dispatch */
 
+/* The body of main, kept for compile_part */
+static Text *state_body;
+
 Text *compile_program (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	(void)frame;
 	if (!state_stack) state_stack = texts_new();
 	Text *body = compile_dispatch(value, child, NULL, stack, index);
 	state_count += node_req(child)->count;
+	state_body = body;
 	return compile_assemble(body);
 }
 
@@ -162,15 +176,36 @@ static Text *compile_dispatch (int64_t value, Node *child, Node *frame, int64_t 
 	}
 }
 
+/* How many function bodies and loops enclose the code being compiled. Code outside both is the top
+   level of the program, which runs once, so main compiles it with the fast paths as calls (cold.h). */
+static int64_t state_function_depth;
+static int64_t state_loop_depth;
+
+typedef Text *(*LoopCompiler) (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+
+/* A loop at the top level runs many times, so it switches back to the inlined fast paths (hot.h) */
+static Text *compile_loop (LoopCompiler loop, int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
+	int top = !state_function_depth && !state_loop_depth;
+	state_loop_depth++;
+	Text *text = loop(value, child, frame, stack, index);
+	state_loop_depth--;
+	if (!top) return text;
+	Buf buf = buf_new();
+	put(&buf, "\n#include \"hot.h\"\n");
+	put_text(&buf, text);
+	put(&buf, "\n#include \"cold.h\"\n");
+	return finish(&buf);
+}
+
 static Text *compile_statement (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	switch (value) {
 		case token_else: return compile_else(value, nodes_get(child, 0), frame, stack, index);
 		case token_if: return compile_if(value, child, frame, stack, index);
 		case token_switch: return compile_switch(value, child, frame, stack, index);
 		case token_case: return compile_case(value, child, frame, stack, index);
-		case token_do: return compile_do(value, child, frame, stack, index);
-		case token_while: return compile_while(value, child, frame, stack, index);
-		case token_for: return compile_for(value, child, frame, stack, index);
+		case token_do: return compile_loop(compile_do, value, child, frame, stack, index);
+		case token_while: return compile_loop(compile_while, value, child, frame, stack, index);
+		case token_for: return compile_loop(compile_for, value, child, frame, stack, index);
 		case token_break: return compile_break(value, child, frame, stack, index);
 		case token_continue: return compile_continue(value, child, frame, stack, index);
 		case token_return: return compile_return(value, child, frame, stack, index);
@@ -390,22 +425,56 @@ static Text *compile_key (Text *name) {
 	return compile_literal_string(name);
 }
 
-/* Writes the literal's UTF-16 units as C: each surrogate becomes its own \x escape, so the C compiler
-   stores the pair as two units (a raw astral character would become one 32-bit code point). */
+static int hex_digit (uint16_t unit) {
+	if (unit >= '0' && unit <= '9') return unit - '0';
+	if (unit >= 'a' && unit <= 'f') return unit - 'a' + 10;
+	if (unit >= 'A' && unit <= 'F') return unit - 'A' + 10;
+	return -1;
+}
+
+/* Writes the literal as a C array initializer of its code units, ending in 0. Its text keeps the
+   escapes as written, which are decoded as a C U"..." literal decodes them: \x takes every hex digit
+   that follows, \u and \U one code point, up to three octal digits, and an unknown escape is the
+   character itself. Each UTF-16 unit, a surrogate too, is its own element. An array rather than a
+   U"..." literal, since tcc has no U"..." literals. */
 static void put_literal_units (Buf *buf, Text *text) {
-	put(buf, "U\"");
-	for (int64_t i = 0; text && i < (int64_t)text->length; i++) {
-		uint16_t unit = text->units[i];
-		if (unit >= 0xD800 && unit <= 0xDFFF) {
-			char hex[16];
-			snprintf(hex, sizeof hex, "\" U\"\\x%04X\" U\"", (unsigned)unit);
-			put(buf, hex);
-		} else {
-			put_room(buf, 1);
-			buf->units[buf->length++] = unit;
+	put(buf, "{");
+	size_t length = text ? text->length : 0;
+	for (size_t i = 0; i < length;) {
+		uint32_t value = text->units[i++];
+		if (value == '\\' && i < length) {
+			uint16_t escape = text->units[i++];
+			value = escape;
+			switch (escape) {
+				case 'n': value = '\n'; break;
+				case 't': value = '\t'; break;
+				case 'r': value = '\r'; break;
+				case 'a': value = '\a'; break;
+				case 'b': value = '\b'; break;
+				case 'f': value = '\f'; break;
+				case 'v': value = '\v'; break;
+				case 'x':
+					value = 0;
+					while (i < length && hex_digit(text->units[i]) >= 0) value = value * 16 + (uint32_t)hex_digit(text->units[i++]);
+					break;
+				case 'u':
+				case 'U': {
+					size_t digits = escape == 'u' ? 4 : 8;
+					value = 0;
+					for (size_t d = 0; d < digits && i < length && hex_digit(text->units[i]) >= 0; d++) value = value * 16 + (uint32_t)hex_digit(text->units[i++]);
+					break;
+				}
+				default:
+					if (escape >= '0' && escape <= '7') {
+						value = escape - '0';
+						for (int d = 1; d < 3 && i < length && text->units[i] >= '0' && text->units[i] <= '7'; d++) value = value * 8 + (text->units[i++] - '0');
+					}
+			}
 		}
+		put_i64(buf, (int64_t)value);
+		put(buf, ",");
 	}
-	put(buf, "\"");
+	put(buf, "0}");
 }
 
 /* String literals, each emitted once as a static string object _sN, so equal literals share one object
@@ -461,6 +530,7 @@ static Text *compile_function_iterator (int64_t value, Node *child, Node *frame,
 	int64_t outer_depth = state_try_depth;
 	state_try = 0;
 	state_try_depth = 0;
+	state_function_depth++;
 	Buf buf = buf_new();
 	if (value == token_subroutine && child->superclass) {
 		put(&buf, "{");
@@ -481,6 +551,7 @@ static Text *compile_function_iterator (int64_t value, Node *child, Node *frame,
 		}
 	}
 	put(&buf, "}while(0);return rax;}");
+	state_function_depth--;
 	Buf head = buf_new();
 	put(&head, "static i64 fun");
 	put_i64(&head, name);
@@ -1588,24 +1659,99 @@ static Text *compile_export (int64_t value, NodeList *child, Node *frame, int64_
 
 /* ------------------------------------------------------------------ assemble */
 
+/* The globals and string objects, then main. linkage is "static " for one file, or "" when the
+ * program is split into parts and other parts refer to them. */
+static void put_strings (Buf *buf, const char *linkage) {
+	for (size_t i = 0; state_strings && i < state_strings->length; i++) {
+		put(buf, linkage);
+		put(buf, "c32 _c");
+		put_i64(buf, (int64_t)i);
+		put(buf, "[]=");
+		put_literal_units(buf, state_strings->items[i]);
+		put(buf, ";");
+		put(buf, linkage);
+		put(buf, "i64 _s");
+		put_i64(buf, (int64_t)i);
+		put(buf, "[4]={0,(i64)_c");
+		put_i64(buf, (int64_t)i);
+		put(buf, ",(i64)(sizeof(_c");
+		put_i64(buf, (int64_t)i);
+		put(buf, ")/sizeof(c32)-1),(i64)&fun_of_str};\n");
+	}
+}
+
+static void put_main (Buf *buf, Text *body) {
+	put(buf, "\n#include \"cold.h\"\nint main(int argc, char** argv){");
+	if (!state_try) put(buf, local_registers);
+	put(buf, "_argc=argc;_argv=argv;art=(p64)_re;ars=(p64)_rs;are=(p64)_re;arv=ars+");
+	put_i64(buf, state_count);
+	put(buf, ";do{");
+	put_text(buf, body);
+	put(buf, "}while(0);return 0;}");
+}
+
+/* Which part compiles function i when the program is split into parts. Part 0 holds main; each
+ * function goes to the part with the least code so far, so the parts take about as long to compile. */
+static size_t part_of_function (size_t i, size_t parts) {
+	static size_t assigned_parts = 0;
+	static size_t *assignment = NULL;
+	if (assigned_parts != parts) {
+		size_t *load = arena_alloc(ally_arena, parts * sizeof(size_t));
+		assignment = arena_alloc(ally_arena, (state_stack->length ? state_stack->length : 1) * sizeof(size_t));
+		load[0] = state_body ? state_body->length : 0;
+		for (size_t f = 0; f < state_stack->length; f++) {
+			size_t least = 0;
+			for (size_t p = 1; p < parts; p++) {
+				if (load[p] < load[least]) least = p;
+			}
+			assignment[f] = least;
+			load[least] += state_stack->items[f]->length;
+		}
+		assigned_parts = parts;
+	}
+	return assignment[i];
+}
+
+/* Part `part` of the program as `parts` C files compiled separately and linked together. Part 0
+ * defines the globals, the string objects and main; every part declares them and all functions. */
+Text *compile_part (size_t part, size_t parts) {
+	Buf buf = buf_new();
+	put(&buf, "#include \"runtime.h\"\n");
+	if (part == 0) {
+		put(&buf, "static i64 _re[");
+		put_i64(&buf, state_files->length ? (int64_t)state_files->length : 1);
+		put(&buf, "];\nstatic i64 _rs[8388608];\n");
+		put_strings(&buf, "");
+	} else {
+		for (size_t i = 0; state_strings && i < state_strings->length; i++) {
+			put(&buf, "extern i64 _s");
+			put_i64(&buf, (int64_t)i);
+			put(&buf, "[4];");
+		}
+		put(&buf, "\n");
+	}
+	for (size_t i = 0; i < state_stack->length; i++) {
+		put(&buf, "i64 fun");
+		put_i64(&buf, (int64_t)i);
+		put(&buf, "(i64,p64,p64);");
+	}
+	put(&buf, "\n");
+	for (size_t i = 0; i < state_stack->length; i++) {
+		if (part_of_function(i, parts) != part) continue;
+		Text *body = state_stack->items[i];
+		/* each body starts "static i64 funN(", which becomes external so other parts can call it */
+		put_text(&buf, &(Text){body->units + 7, body->length - 7});
+	}
+	if (part == 0) put_main(&buf, state_body);
+	return finish(&buf);
+}
+
 static Text *compile_assemble (Text *body) {
 	Buf buf = buf_new();
 	put(&buf, "#include \"runtime.h\"\nstatic i64 _re[");
 	put_i64(&buf, state_files->length ? (int64_t)state_files->length : 1);
 	put(&buf, "];\nstatic i64 _rs[8388608];\n");
-	for (size_t i = 0; state_strings && i < state_strings->length; i++) {
-		put(&buf, "static c32 _c");
-		put_i64(&buf, (int64_t)i);
-		put(&buf, "[]=");
-		put_literal_units(&buf, state_strings->items[i]);
-		put(&buf, ";static i64 _s");
-		put_i64(&buf, (int64_t)i);
-		put(&buf, "[4]={0,(i64)_c");
-		put_i64(&buf, (int64_t)i);
-		put(&buf, ",(i64)(sizeof(_c");
-		put_i64(&buf, (int64_t)i);
-		put(&buf, ")/sizeof(c32)-1),(i64)&fun_of_str};\n");
-	}
+	put_strings(&buf, "static ");
 	for (size_t i = 0; i < state_stack->length; i++) {
 		put(&buf, "static i64 fun");
 		put_i64(&buf, (int64_t)i);
@@ -1614,12 +1760,6 @@ static Text *compile_assemble (Text *body) {
 	for (size_t i = 0; i < state_stack->length; i++) {
 		put_text(&buf, state_stack->items[i]);
 	}
-	put(&buf, "int main(int argc, char** argv){");
-	if (!state_try) put(&buf, local_registers);
-	put(&buf, "_argc=argc;_argv=argv;art=(p64)_re;ars=(p64)_rs;are=(p64)_re;arv=ars+");
-	put_i64(&buf, state_count);
-	put(&buf, ";do{");
-	put_text(&buf, body);
-	put(&buf, "}while(0);return 0;}");
+	put_main(&buf, body);
 	return finish(&buf);
 }

@@ -18,7 +18,7 @@
 // typings
 // a fast path the generated code should contain inline rather than call
 #define hot static inline __attribute__((always_inline))
-// char32_t for U"..." strings. macOS does not ship <uchar.h>, so the type is declared here.
+// char32_t for string constants. macOS does not ship <uchar.h>, so the type is declared here.
 typedef uint_least32_t char32_t;
 typedef char32_t c32;
 typedef char32_t* s32;
@@ -36,6 +36,27 @@ typedef i64* p64;
 typedef void* v64;
 typedef jmp_buf j64;
 typedef i64 (*x64)(i64, p64, p64);
+
+// tcc, which ally --tcc builds with, has no overflow builtins; these are the ones generated code uses
+#ifdef __TINYC__
+static inline int tcc_add_overflow (i64 a, i64 b, i64 *r) {
+	*r = (i64)((u64)a + (u64)b);
+	return ((a ^ *r) & (b ^ *r)) < 0;
+}
+static inline int tcc_sub_overflow (i64 a, i64 b, i64 *r) {
+	*r = (i64)((u64)a - (u64)b);
+	return ((a ^ b) & (a ^ *r)) < 0;
+}
+static inline int tcc_mul_overflow (i64 a, i64 b, i64 *r) {
+	*r = (i64)((u64)a * (u64)b);
+	if (a == 0 || b == 0) return 0;
+	if ((a == -1 && b == INT64_MIN) || (b == -1 && a == INT64_MIN)) return 1;
+	return *r / b != a;
+}
+#define __builtin_add_overflow(a, b, r) tcc_add_overflow(a, b, r)
+#define __builtin_sub_overflow(a, b, r) tcc_sub_overflow(a, b, r)
+#define __builtin_mul_overflow(a, b, r) tcc_mul_overflow(a, b, r)
+#endif
 
 // registers shared with generated code
 extern i64 rax, rbx, rcx, rdx, rsi, rdi;
@@ -300,6 +321,28 @@ hot i64 any_to_idx (i64 index, i64 container, p64 *slot, p64 writable) {
 	}
 	return any_to_idx_wide(index, container, slot, writable);
 }
+
+// the same fast paths as calls, for code that runs once, where inlining them only costs compile time.
+// Generated code switches to them with #include "cold.h" and back with #include "hot.h".
+i64 num_add_cold (i64 a, i64 b, i64 sign);
+i64 num_cmp_cold (i64 a, i64 b);
+int val_order_cold (i64 a, i64 b);
+i64 any_truthy_cold (i64 v);
+i64 any_to_add_cold (i64 a, i64 b);
+i64 any_to_sub_cold (i64 a, i64 b);
+i64 any_to_ltn_cold (i64 a, i64 b);
+i64 any_to_gtn_cold (i64 a, i64 b);
+i64 any_to_lte_cold (i64 a, i64 b);
+i64 any_to_gte_cold (i64 a, i64 b);
+int val_eq_cold (i64 a, i64 b);
+i64 any_to_cmp_cold (i64 a, i64 b);
+i64 any_to_ump_cold (i64 a, i64 b);
+i64 any_to_mul_cold (i64 a, i64 b);
+i64 any_to_div_cold (i64 a, i64 b);
+i64 any_to_mod_cold (i64 a, i64 b);
+p64 any_to_obj_cold (i64 v, i64 writable);
+i64 any_to_key_cold (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 hint, i64 writable);
+i64 any_to_idx_cold (i64 index, i64 container, p64 *slot, p64 writable);
 
 // the runtime functions generated code calls
 p64 frame_to_heap (p64 frame);

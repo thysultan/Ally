@@ -605,11 +605,21 @@ void arena_init (Arena *arena, size_t capacity) {
 	if (!arena->base) ally_fatal("ally: out of memory");
 	arena->used = 0;
 	arena->capacity = capacity;
+	arena->chunk = capacity;
 }
 
+/* A full chunk is left in place, since earlier allocations still point into it, and a new zeroed
+ * chunk takes over. Allocations are zeroed because callers rely on calloc'd memory. */
 void *arena_alloc (Arena *arena, size_t bytes) {
 	size_t aligned = (bytes + 15) & ~(size_t)15;
-	if (aligned > arena->capacity - arena->used) ally_fatal("ally: out of memory");
+	if (aligned > arena->capacity - arena->used) {
+		size_t capacity = aligned > arena->chunk ? aligned : arena->chunk;
+		unsigned char *base = calloc(1, capacity);
+		if (!base) ally_fatal("ally: out of memory");
+		arena->base = base;
+		arena->used = 0;
+		arena->capacity = capacity;
+	}
 	void *pointer = arena->base + arena->used;
 	arena->used += aligned;
 	return pointer;

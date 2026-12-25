@@ -1,0 +1,55 @@
+import sys as {console}
+import math as math
+
+dec N = 1000
+
+fun A dec i, dec j {
+	return 1 / ((i + j) * (i + j + 1) / 2 + i + 1)
+}
+
+fun Au var u, var v {
+	for dec i = 0, i < N, i++ {
+		dec t = 0
+		for dec j = 0, j < N, j++ { t += A(i, j) * u[j] }
+		v[i] = t
+	}
+}
+
+fun Atu var u, var v {
+	for dec i = 0, i < N, i++ {
+		dec t = 0
+		for dec j = 0, j < N, j++ { t += A(j, i) * u[j] }
+		v[i] = t
+	}
+}
+
+fun AtAu var u, var v, var w {
+	Au(u, w)
+	Atu(w, v)
+}
+
+// a top-level for loop shares its counter with for loops in the functions it calls, so the driver is in a
+// function
+fun main {
+	var u = []
+	var v = []
+	var w = []
+	for dec i = 0, i < N, i++ {
+		u[i] = 1
+		v[i] = 0
+		w[i] = 0
+	}
+	for dec i = 0, i < 10, i++ {
+		AtAu(u, v, w)
+		AtAu(v, u, w)
+	}
+	dec vBv = 0
+	dec vv = 0
+	for dec i = 0, i < N, i++ {
+		vBv += u[i] * v[i]
+		vv += v[i] * v[i]
+	}
+	console.print(dec.toFixed(math.sqrt(vBv / vv), 9))
+}
+
+main()

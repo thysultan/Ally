@@ -148,11 +148,13 @@
 #define token_generate TOKEN_H2('.','.')
 #define token_iterable TOKEN_H3('.','.','.')
 
-/* One allocation for the whole compile (KTD7). Nothing is freed until the process exits. */
+/* Allocations for the whole compile (KTD7), in chunks of `chunk` bytes. Nothing is freed until the
+ * process exits. base, used and capacity describe the current chunk. */
 typedef struct Arena {
 	unsigned char *base;
 	size_t used;
 	size_t capacity;
+	size_t chunk;
 } Arena;
 
 void arena_init (Arena *arena, size_t capacity);
@@ -302,6 +304,8 @@ const char *type_name (int64_t type);
 /* Pipeline entry points. */
 Node *parse_program (int64_t value, Node *child);
 Text *compile_program (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+/* After compile_program: part `part` of the same program as `parts` C files built separately. */
+Text *compile_part (size_t part, size_t parts);
 
 /* Lexer functions. */
 double lexer_jump (double value);

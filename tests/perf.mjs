@@ -13,7 +13,8 @@ let failed = false
 for (const entry of readdirSync(here).filter(name => name.endsWith('.ally')).sort()) {
 	const name = basename(entry, '.ally')
 	if (filter && name !== filter) continue
-	const build = spawnSync(ally, ['--name', `perf__${name}`, join(here, entry)], {encoding: 'utf8'})
+	// --lto optimizes the program together with the runtime, the fastest-running build measured
+	const build = spawnSync(ally, ['--name', `perf__${name}`, '--lto', join(here, entry)], {encoding: 'utf8'})
 	if (build.status !== 0) {
 		console.log(`FAIL ${name} (did not compile)\n${build.stderr}`)
 		failed = true

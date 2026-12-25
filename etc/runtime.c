@@ -275,6 +275,28 @@ static int num_align (i64 a, i64 b, __int128 *x, __int128 *y, i64 *e) {
 
 
 
+i64 num_add_cold (i64 a, i64 b, i64 sign) { return num_add(a, b, sign); }
+i64 num_cmp_cold (i64 a, i64 b) { return num_cmp(a, b); }
+int val_order_cold (i64 a, i64 b) { return val_order(a, b); }
+i64 any_truthy_cold (i64 v) { return any_truthy(v); }
+i64 any_to_add_cold (i64 a, i64 b) { return any_to_add(a, b); }
+i64 any_to_sub_cold (i64 a, i64 b) { return any_to_sub(a, b); }
+i64 any_to_ltn_cold (i64 a, i64 b) { return any_to_ltn(a, b); }
+i64 any_to_gtn_cold (i64 a, i64 b) { return any_to_gtn(a, b); }
+i64 any_to_lte_cold (i64 a, i64 b) { return any_to_lte(a, b); }
+i64 any_to_gte_cold (i64 a, i64 b) { return any_to_gte(a, b); }
+int val_eq_cold (i64 a, i64 b) { return val_eq(a, b); }
+i64 any_to_cmp_cold (i64 a, i64 b) { return any_to_cmp(a, b); }
+i64 any_to_ump_cold (i64 a, i64 b) { return any_to_ump(a, b); }
+i64 any_to_mul_cold (i64 a, i64 b) { return any_to_mul(a, b); }
+i64 any_to_div_cold (i64 a, i64 b) { return any_to_div(a, b); }
+i64 any_to_mod_cold (i64 a, i64 b) { return any_to_mod(a, b); }
+p64 any_to_obj_cold (i64 v, i64 writable) { return any_to_obj(v, writable); }
+i64 any_to_key_cold (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 hint, i64 writable) {
+	return any_to_key(key, container, slot, obj, pos, hint, writable);
+}
+i64 any_to_idx_cold (i64 index, i64 container, p64 *slot, p64 writable) { return any_to_idx(index, container, slot, writable); }
+
 static const i64 dec_pow10[18] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000,
 	1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000,
 	1000000000000000, 10000000000000000, 100000000000000000};

@@ -37,7 +37,9 @@ async function check (program) {
 	if (!existsSync(expectedPath)) return {short: 'missing .out', long: `missing ${relative(here, expectedPath)}`}
 	const expected = readFileSync(expectedPath, 'utf8')
 
-	const build = await run(ally, ['--name', name, program])
+	// these programs check behavior, not speed: tcc builds them many times faster than cc, and
+	// without a tcc (make -C src tcc) cc -O0 does
+	const build = await run(ally, ['--name', name, '--tcc', '-O0', program])
 	if (build.error) return {short: 'did not compile', long: `cannot run ${ally} (run make -C src): ${build.error.message}`}
 	if (build.status !== 0) return {short: 'did not compile', long: build.stderr.replace(/\n$/, '')}
 

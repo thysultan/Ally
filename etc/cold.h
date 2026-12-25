@@ -1,0 +1,22 @@
+// Generated code includes this before code that runs once, such as the top level of a program outside
+// its loops: the fast paths there become calls to their out-of-line copies, which cc compiles far faster
+// than the inlined code. hot.h switches back. It has no include guard, since it is included repeatedly.
+#define num_add(a, b, sign) num_add_cold(a, b, sign)
+#define num_cmp(a, b) num_cmp_cold(a, b)
+#define val_order(a, b) val_order_cold(a, b)
+#define any_truthy(v) any_truthy_cold(v)
+#define any_to_add(a, b) any_to_add_cold(a, b)
+#define any_to_sub(a, b) any_to_sub_cold(a, b)
+#define any_to_ltn(a, b) any_to_ltn_cold(a, b)
+#define any_to_gtn(a, b) any_to_gtn_cold(a, b)
+#define any_to_lte(a, b) any_to_lte_cold(a, b)
+#define any_to_gte(a, b) any_to_gte_cold(a, b)
+#define val_eq(a, b) val_eq_cold(a, b)
+#define any_to_cmp(a, b) any_to_cmp_cold(a, b)
+#define any_to_ump(a, b) any_to_ump_cold(a, b)
+#define any_to_mul(a, b) any_to_mul_cold(a, b)
+#define any_to_div(a, b) any_to_div_cold(a, b)
+#define any_to_mod(a, b) any_to_mod_cold(a, b)
+#define any_to_obj(v, writable) any_to_obj_cold(v, writable)
+#define any_to_key(key, container, slot, obj, pos, hint, writable) any_to_key_cold(key, container, slot, obj, pos, hint, writable)
+#define any_to_idx(index, container, slot, writable) any_to_idx_cold(index, container, slot, writable)
