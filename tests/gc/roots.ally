@@ -1,0 +1,87 @@
+import sys as {console}
+import math as math
+
+fun churn int n {
+	flt sum = 0
+	for int i = 0, i < n, i++ {
+		var o = {a: i, b: [i, i + 1], c: "s" + i}
+		sum += o.b[1]
+	}
+	return sum
+}
+
+fun keeper {
+	var held = {v: 41, name: "held"}
+	return fun { return held.v + 1 }
+}
+var get = keeper()
+churn(300000)
+console.print(get())
+
+var grown = []
+for int i = 0, i < 200000, i++ {
+	grown[sizeof grown] = {i: i}
+	if i % 50000 == 0 {
+		churn(20000)
+	}
+}
+int total = 0
+for int i = 0, i < sizeof grown, i++ {
+	total += grown[i].i
+}
+console.print(sizeof grown, total)
+
+var text = ""
+for int i = 0, i < 3000, i++ {
+	text += "ab"
+	if i % 500 == 0 {
+		churn(20000)
+	}
+}
+console.print(sizeof text, str.slice(text, 0, 6))
+
+fun deep var a, var b, int n {
+	if n == 0 {
+		churn(100000)
+		return a.k + b[0]
+	}
+	return deep({k: a.k + 1}, [b[0] + 1], n - 1)
+}
+console.print(deep({k: 0}, [0], 50))
+
+var wide = {k0: 0, k1: 1, k2: 2, k3: 3, k4: 4, k5: 5, k6: 6, k7: 7, k8: 8, k9: 9}
+wide.k10 = 10
+for int round = 0, round < 3, round++ {
+	churn(100000)
+}
+int ksum = 0
+for k in wide {
+	ksum += wide[k]
+}
+console.print(ksum, wide.k9, wide.k10)
+
+churn(200000)
+console.print(math.floor(math.sqrt(1700)))
+console.print(churn(10))
+
+fun pts int n {
+	var ps = []
+	for int i = 0, i < n, i++ {
+		ps[sizeof ps] = {x: i * 0.5, y: i * 0.25}
+	}
+	return ps
+}
+var ps = pts(1000)
+fun step var ps, int n {
+	flt s = 0
+	for int r = 0, r < n, r++ {
+		for int i = 0, i < sizeof ps, i++ {
+			var p = ps[i]
+			p.x = p.x + p.y
+			s += p.x
+		}
+		churn(2000)
+	}
+	return s
+}
+console.print(flt.toFixed(step(ps, 20), 2))

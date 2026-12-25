@@ -1,0 +1,48 @@
+// flt writes keep object fields as raw f64; every other way of reading them must see the same value
+import sys as {console}
+
+flt h = 0.5
+var o = {x: 1, y: 'a'}
+o.x = h * 3
+var copy = o.x
+o.x += h
+console.print(copy, o.x, o['x'], typeof o.x)
+console.print(o)
+var spread = {...o}
+console.print(spread)
+for k in o { console.print(k) }
+for v of o { console.print(v) }
+console.print('x' in o, o == {x: 2, y: 'a'})
+
+// a generic write turns the field back into a plain value
+o.x = 'str'
+console.print(o.x)
+o.x = h
+o.x += 1
+console.print(o.x)
+
+// the value of a flt assignment, and of a function ending with one
+var y = (o.x = h * 5)
+console.print(y)
+fun last { o.x = h }
+console.print(last())
+flt a = 0
+var z = (a = 2.5)
+console.print(z)
+
+// a field read inside flt arithmetic, raw or not
+var p = {m: 2, n: 0}
+p.n = h
+flt t = p.m * p.n + p.n
+console.print(t)
+
+// objects whose fields are also read by position stay plain values
+def Point (var px) {
+	fun get { return px }
+}
+var q = Point(1.5)
+q.px = h * 7
+console.print(q.px, q.get())
+var lit = {w: 1, f: fun { return lit.w }}
+lit.w = h * 9
+console.print(lit.f())

@@ -1,0 +1,44 @@
+// flt writes to an empty array keep its elements as raw f64; generic reads and writes still see values
+import sys as {console}
+
+flt h = 0.5
+var a = []
+a[0] = h
+a[1] = h * 3
+a[2] = h + 2
+a[1] += h
+var copy = a[1]
+a[1] *= 2
+console.print(a, copy, a[1], typeof a[0], sizeof a)
+console.print([...a], a == [0.5, 4, 2.5])
+for x of a { console.print(x) }
+console.print(str.join(a, ' '))
+flt s = a[0] + a[1] + a[2]
+console.print(s)
+
+// a write of anything else boxes the elements again
+a[0] = 'str'
+a[3] = h
+console.print(a, a[3] + 1)
+
+var b = []
+b[0] = h
+b[5] = h
+console.print(b)
+
+var c = [1, 2]
+c[0] = h
+console.print(c, c[0] + c[1])
+
+// every generic use sees the elements as values
+var d = []
+d[0] = h
+d[1] = h * 2
+for var k in d { console.print(k, d[k]) }
+var e = []
+e[0] = h
+console.print(sizeof e, e[-1], e[1])
+var f = []
+f[0] = h
+f[1] = h
+console.print(f, [...f, 1])

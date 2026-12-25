@@ -1,5 +1,6 @@
 // Runs the Computer Language Benchmarks Game ports in tests/clbg against Node. Each benchmark is a pair,
-// name.ally and name.js, at the same problem size. Both run a few times; the best wall time and its peak
+// name.ally and name.js, at the same problem size. A name_flt.ally variant uses 64-bit floats and a name_int.ally
+// variant 64-bit ints; both are compared with name.js too. Both run a few times; the best wall time and its peak
 // memory are reported. Ally's output is checked against its own reference, name.out (written with
 // --update), and compared with Node's, which may differ in the last digits because Ally computes in decimal.
 import {readFileSync, writeFileSync, readdirSync, existsSync} from 'node:fs'
@@ -48,7 +49,9 @@ for (const entry of readdirSync(here).filter(name => name.endsWith('.ally')).sor
 	// the first launch of a fresh binary pays the OS's executable checks, so it is not timed
 	spawnSync(binary, {timeout: 600000, maxBuffer: 1 << 28})
 	const a = best(binary, [])
-	const n = best(process.execPath, [join(here, `${name}.js`)])
+	// a flt or int variant, name_flt.ally or name_int.ally, is checked against the same Node program as name.ally
+	const node = join(here, `${name.replace(/_(flt|int)$/, '')}.js`)
+	const n = best(process.execPath, [node])
 	if (a.status !== 0) {
 		console.log(`FAIL ${name} (ally exit ${a.status ?? a.signal})\n${a.stderr}`)
 		failed = true

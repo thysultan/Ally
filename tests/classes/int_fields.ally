@@ -1,0 +1,12 @@
+// an int that is a field of an object frame holds a value, so it can be read and written by key
+import sys as {console}
+def Counter (int start) {
+	int count = start
+	fun bump { count += 1 }
+	fun get { return count * 2 }
+}
+var c = Counter(4.7)
+c.bump()
+console.print(c.get(), c.count, c.start)
+c.count = 10.9
+console.print(c.get(), c.count)

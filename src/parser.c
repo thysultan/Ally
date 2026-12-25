@@ -207,6 +207,7 @@ static Node *parse_number (double value, long start) {
 	Node *node = lexer_node_num(token_literal, token_number, (int64_t)state_caret, value);
 	int64_t coef, exponent;
 	node->literal_exact = start >= 0 ? lexer_exact_number(start, state_index, &coef, &exponent) : 0;
+	node->literal_integer = start >= 0 && lexer_integer_number(start, state_index, &node->literal_int);
 	if (node->literal_exact) {
 		node->literal_coef = coef;
 		node->props = exponent;
@@ -994,6 +995,13 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 				break;
 			}
 			case token_subroutine:
+				/* a statement's scope and its bodies number their variables after the enclosing frame's, since
+				   a frame kept in the argument area addresses both from the same base, and calls place their
+				   frames past them */
+				if (entry->value == token_enviroment || (child->token == token_statement
+						&& (index > 0 || child->value == token_do || child->value == token_else))) {
+					entry->stack = frame->stack;
+				}
 				parse_verify(value, entry, entry, stack, 0, count, state + 1, scope, list0());
 				break;
 			default:
@@ -1058,6 +1066,7 @@ static Node *parse_lookup (int64_t value, Node *child, Node *frame, NodeList *st
 		Node *entry = nodes_get(stack, (long)--count);
 		if (entry && entry != parse_declaring && child->props == entry->props) {
 			child->types = 0;
+			child->declared = entry->declared;
 			child->index = entry->index;
 			child->state = frame->state - entry->state;
 			if (entry->state) {

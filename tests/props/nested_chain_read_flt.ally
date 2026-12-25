@@ -1,0 +1,21 @@
+import sys as {console}
+
+int N = 20000000
+fun leaf flt x, flt y { return {x: x, y: y} }
+fun wrap flt x, flt y { return {a: {b: leaf(x, y)}} }
+
+var arr = [
+	wrap(1, 2), wrap(2, 3), wrap(3, 4), wrap(4, 5),
+	wrap(5, 6), wrap(6, 7), wrap(7, 8), wrap(8, 9)
+]
+
+fun run {
+	flt sum = 0
+	for int r = 0, r < N, r++ {
+		var o = arr[r & 7]
+		sum += o.a.b.x + o.a.b.y
+	}
+	return sum
+}
+
+console.print(flt.toFixed(run(), 0))

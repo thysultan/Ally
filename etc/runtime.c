@@ -1,6 +1,9 @@
 // Ally runtime, compiled once into runtime.o and linked into every generated program. Its interface,
 // including the fast paths generated code contains inline, is runtime.h.
 #include "runtime.h"
+#include <pthread.h>          // pthread_get_stackaddr_np, the stack a collection scans
+#include <mach-o/dyld.h>      // _dyld_get_image_header
+#include <mach-o/getsect.h>   // getsegmentdata, the static data a collection scans
 
 // registers shared with generated code
 i64 rax, rbx, rcx, rdx, rsi, rdi;
@@ -16,40 +19,148 @@ i64 ally_err = 0;
 i64 arc;
 p64 arv, art, ars, are;
 
-// heap, see runtime.h
+// heap, see runtime.h. Blocks tile each chunk from its start to its end: a free run is one block with
+// GC_FREE in its size word. The bump pointer moves through a free span, heap_top..span_end, and the slow
+// path hands it out to heap_end a piece at a time. Each block's payload start has a bit in its chunk's
+// starts bitmap, set as the block is made, so a collection maps any pointer to its block
 p08 heap_top = 0;
 p08 heap_end = 0;
-static struct { p08 start, end; } *heap_chunks = 0;
+p08 heap_base = 0;
+u64 *heap_bits = 0;
+// below it the current span holds what freed blocks left, so a block taken there is zeroed as it is made
+p08 heap_dirty = 0;
+// the end of the _rs register stack, so a collection scans only the part of it in use
+p64 ars_end = 0;
+// fresh: past it, the chunk has never been handed out and is still zero from calloc. starts and marks:
+// a bit per 16 bytes, at a block's payload; summary: a bit per word of starts that has any, built by
+// each collection. A large chunk holds one block and marks it in its header
+typedef struct { p08 start, end, fresh; u64 *starts, *marks, *summary; int large; } heap_chunk_t;
+static heap_chunk_t *heap_chunks = 0;
 static i64 heap_count = 0;
+static p08 span_end = 0;
+static i64 span_chunk = -1;
+typedef struct { p08 start, end; i64 chunk; } heap_span;
+static heap_span *spans = 0;
+static i64 span_count = 0, span_next = 0, span_cap = 0;
+#define GC_MARK 1
+#define GC_FREE 2
+#define GC_FLOOR (16LL << 20)
+#define GC_GRANT (1LL << 20)
+#define GC_STRESS_GRANT 65536
+// bytes handed to the bump pointer since the last collection, which runs once they pass the threshold
+static i64 gc_granted = 0, gc_threshold = GC_FLOOR;
+static int gc_stress = -1;
+static void gc_collect (void);
 static i64 dummy_slot;
+// the slot a read of a raw f64 field points at: it holds the box the read returned
+static i64 flt_scratch;
 
 static void ally_fail (const char *msg) {
 	fprintf(stderr, "ally: %s\n", msg);
 	exit(1);
 }
 
-static p08 heap_chunk (i64 bytes) {
+static i64 heap_chunk (i64 bytes, int large) {
 	p08 start = calloc(1, bytes);
 	if (!start) ally_fail("out of memory");
 	if ((heap_count & (heap_count - 1)) == 0) {
 		heap_chunks = realloc(heap_chunks, (heap_count ? heap_count * 2 : 1) * sizeof *heap_chunks);
 		if (!heap_chunks) ally_fail("out of memory");
 	}
-	heap_chunks[heap_count].start = start;
-	heap_chunks[heap_count].end = start + bytes;
-	heap_count++;
-	return start;
+	heap_chunk_t c = {start, start + bytes, large ? start + bytes : start, 0, 0, 0, large};
+	if (!large) {
+		size_t words = (size_t)(bytes >> 10), summary = (words + 63) / 64;
+		c.starts = calloc(words * 2 + summary, sizeof(u64));
+		if (!c.starts) ally_fail("out of memory");
+		c.marks = c.starts + words;
+		c.summary = c.marks + words;
+	}
+	heap_chunks[heap_count] = c;
+	return heap_count++;
+}
+
+// the bit of the 16 bytes at p in a chunk's bitmap
+#define heap_bit(c, p) ((u64)((p08)(p) - (c)->start) >> 4)
+
+static void heap_bits_clear (u64 *bits, u64 from, u64 to) {
+	for (; from < to && (from & 63); from++) bits[from >> 6] &= ~(1ULL << (from & 63));
+	for (; from + 64 <= to; from += 64) bits[from >> 6] = 0;
+	for (; from < to; from++) bits[from >> 6] &= ~(1ULL << (from & 63));
+}
+
+// makes at..end of chunk c, a run of whole blocks, one free block
+static void heap_free_run (heap_chunk_t *c, p08 at, p08 end) {
+	if (end - at < 16) return;
+	p64 b = (p64)(at + 16);
+	b[-2] = (end - at - 16) | GC_FREE;
+	b[-1] = 0;
+	u64 i = heap_bit(c, b);
+	c->starts[i >> 6] |= 1ULL << (i & 63);
+}
+
+// stops bumping through the current span, leaving what is left of it a free block
+static void heap_leave_span (void) {
+	if (span_chunk < 0) return;
+	heap_chunk_t *c = &heap_chunks[span_chunk];
+	p08 used = heap_top + (span_end > heap_top ? 16 : 0);
+	if (used > c->fresh) c->fresh = used;
+	heap_free_run(c, heap_top, span_end);
+	heap_top = heap_end = span_end = heap_base = heap_dirty = 0;
+	heap_bits = 0;
+	span_chunk = -1;
+}
+
+static void heap_enter_span (i64 chunk, p08 start, p08 end, p08 dirty) {
+	heap_top = start;
+	heap_dirty = dirty;
+	span_end = end;
+	span_chunk = chunk;
+	heap_base = heap_chunks[chunk].start;
+	heap_bits = heap_chunks[chunk].starts;
+}
+
+// starts bumping through the next free span with room for need bytes
+static int heap_take_span (i64 need) {
+	while (span_next < span_count) {
+		heap_span s = spans[span_next++];
+		if (s.end - s.start < need) continue;
+		heap_chunk_t *c = &heap_chunks[s.chunk];
+		heap_enter_span(s.chunk, s.start, s.end, c->fresh < s.end ? c->fresh : s.end);
+		return 1;
+	}
+	return 0;
 }
 
 p08 heap_alloc_slow (i64 need) {
-	if (need > ALLY_CHUNK_BYTES / 4) return heap_chunk(need);
-	heap_top = heap_chunk(ALLY_CHUNK_BYTES);
-	heap_end = heap_top + ALLY_CHUNK_BYTES;
-	p08 at = heap_top;
-	heap_top += need;
-	return at;
+	if (gc_stress < 0) {
+		gc_stress = getenv("ALLY_GC_STRESS") != NULL;
+		if (gc_stress) gc_threshold = 0;
+		if (getenv("ALLY_GC_OFF")) gc_threshold = INT64_MAX;
+	}
+	if (gc_granted >= gc_threshold) gc_collect();
+	if (need > ALLY_CHUNK_BYTES / 4) {
+		gc_granted += need;
+		return heap_chunks[heap_chunk(need, 1)].start;
+	}
+	for (;;) {
+		if (span_chunk >= 0 && span_end - heap_top >= need) {
+			i64 grant = gc_stress ? GC_STRESS_GRANT : GC_GRANT;
+			p08 lim = heap_top + (need > grant ? need : grant);
+			if (lim > span_end) lim = span_end;
+			gc_granted += lim - heap_top;
+			heap_end = lim;
+			p08 at = heap_top;
+			heap_top += need;
+			u64 i = (u64)(at + 16 - heap_base) >> 4;
+			heap_bits[i >> 6] |= 1ULL << (i & 63);
+			return at;
+		}
+		heap_leave_span();
+		if (heap_take_span(need)) continue;
+		i64 c = heap_chunk(ALLY_CHUNK_BYTES, 0);
+		heap_enter_span(c, heap_chunks[c].start, heap_chunks[c].end, heap_chunks[c].start);
+	}
 }
-
 
 // usable bytes of a heap block, 0 for anything else (null, static string literals, the stack)
 static i64 heap_size (const void *p) {
@@ -67,10 +178,36 @@ static i64 heap_size (const void *p) {
 
 static p64 sub_keys (p64 mem) { return mem ? mem + mem[-2] / 16 : mem; }
 
+// an array of raw f64s or integers goes back to holding values
+void arr_plain (p64 obj) {
+	if (!arr_is_raw(obj)) return;
+	p64 mem = mem_to_get(obj, p64);
+	i64 n = arr_raw_len(obj);
+	if (arr_is_f64(obj)) for (i64 i = 0; i < n; i++) mem[i] = flt_to_any(bits_to_f64(mem[i]));
+	else for (i64 i = 0; i < n; i++) mem[i] = cof_to_dec(mem[i]);
+	len_to_set(obj, n);
+	obj[0] = 0;
+}
+
+// the object of a value, for code that reads an array's length or elements
+p64 any_to_plain (i64 v) {
+	if (any_is_mem(v)) arr_plain(any_to_val(v, p64));
+	return any_to_obj(v, 1);
+}
+
+// key and value of entry i, the value boxed when the field holds a raw f64
+static i64 sub_key (p64 mem, i64 i) { return key_raw(sub_keys(mem)[i]); }
+static i64 sub_val (p64 mem, i64 i) {
+	return key_is_flt(sub_keys(mem)[i]) ? flt_to_any(bits_to_f64(mem[i])) : mem[i];
+}
+
 // a function frame on the C stack that is about to become a value (a constructor's result) moves to
 // the heap; a frame already there is returned as it is
 p64 frame_to_heap (p64 frame) {
-	if (heap_size(frame)) return frame;
+	if (heap_size(frame)) {
+		if (mem_to_get(frame, p64)) mem_to_get(frame, p64)[-1] |= 1;
+		return frame;
+	}
 	p64 obj = new_to_get(4, sizeof(i64));
 	i64 n = len_to_get(frame, i64);
 	obj[0] = frame[0];
@@ -84,6 +221,7 @@ p64 frame_to_heap (p64 frame) {
 			moved[i] = mem[i];
 			mkeys[i] = keys[i];
 		}
+		moved[-1] = 1;
 		mem_to_set(obj, moved);
 	}
 	return obj;
@@ -167,20 +305,168 @@ static __int128 dec_p10 (i64 d) {
 	return x;
 }
 
-// how many decimal digits a positive coefficient has
+// how many decimal digits a positive coefficient has: a number of L bits has at least as many digits as
+// 2^(L-1), which 1233/4096 (just under log10 2) never overestimates, and at most one more
 static i64 dec_digits (__int128 m) {
-	i64 d = 1;
-	while (d < 39 && m >= dec_p10_table[d]) d++;
-	return d;
+	unsigned __int128 u = (unsigned __int128)m;
+	u64 hi = (u64)(u >> 64), lo = (u64)u;
+	i64 bits = hi ? 128 - __builtin_clzll(hi) : lo ? 64 - __builtin_clzll(lo) : 1;
+	i64 d = (((bits - 1) * 1233) >> 12) + 1;
+	return d < 39 && m >= dec_p10_table[d] ? d + 1 : d;
 }
+
+// (u1 * 2^64 + u0) / v for u1 < v, so the quotient fits 64 bits, with two 64-bit hardware divides
+// (Hacker's Delight divlu). arm64 has no 128 by 64 divide, and the library's general one is far slower.
+static inline __attribute__((always_inline)) u64 dec_divlu (u64 u1, u64 u0, u64 v, u64 *rem) {
+	const u64 b = 1ULL << 32;
+	int s = __builtin_clzll(v);
+	v <<= s;
+	u64 vn1 = v >> 32, vn0 = v & 0xFFFFFFFF;
+	u64 un32 = s ? (u1 << s) | (u0 >> (64 - s)) : u1;
+	u64 un10 = u0 << s;
+	u64 un1 = un10 >> 32, un0 = un10 & 0xFFFFFFFF;
+	u64 q1 = un32 / vn1, rhat = un32 - q1 * vn1;
+	while (q1 >= b || q1 * vn0 > b * rhat + un1) {
+		q1--;
+		rhat += vn1;
+		if (rhat >= b) break;
+	}
+	u64 un21 = un32 * b + un1 - q1 * v;
+	u64 q0 = un21 / vn1;
+	rhat = un21 - q0 * vn1;
+	while (q0 >= b || q0 * vn0 > b * rhat + un0) {
+		q0--;
+		rhat += vn1;
+		if (rhat >= b) break;
+	}
+	*rem = (un21 * b + un0 - q0 * v) >> s;
+	return q1 * b + q0;
+}
+
+// (u1 * 2^64 + u0) / 10^k for u1 < 10^k. Each case divides by a constant, which the compiler turns
+// into multiplications; a hardware divide by a variable 10^k costs several times as much.
+static u64 dec_divlu_p10 (u64 u1, u64 u0, i64 k, u64 *rem) {
+	switch (k) {
+		#define DEC_DIVLU_CASE(n, p) case n: return dec_divlu(u1, u0, p, rem);
+		DEC_DIVLU_CASE(1, 10ULL) DEC_DIVLU_CASE(2, 100ULL) DEC_DIVLU_CASE(3, 1000ULL)
+		DEC_DIVLU_CASE(4, 10000ULL) DEC_DIVLU_CASE(5, 100000ULL) DEC_DIVLU_CASE(6, 1000000ULL)
+		DEC_DIVLU_CASE(7, 10000000ULL) DEC_DIVLU_CASE(8, 100000000ULL) DEC_DIVLU_CASE(9, 1000000000ULL)
+		DEC_DIVLU_CASE(10, 10000000000ULL) DEC_DIVLU_CASE(11, 100000000000ULL)
+		DEC_DIVLU_CASE(12, 1000000000000ULL) DEC_DIVLU_CASE(13, 10000000000000ULL)
+		DEC_DIVLU_CASE(14, 100000000000000ULL) DEC_DIVLU_CASE(15, 1000000000000000ULL)
+		DEC_DIVLU_CASE(16, 10000000000000000ULL) DEC_DIVLU_CASE(17, 100000000000000000ULL)
+		DEC_DIVLU_CASE(18, 1000000000000000000ULL) DEC_DIVLU_CASE(19, 10000000000000000000ULL)
+		#undef DEC_DIVLU_CASE
+		default: *rem = 0; return u0;
+	}
+}
+
+// m / 10^k and its remainder for a positive m, through dec_divlu whenever the quotient fits 64 bits
+static __int128 dec_div_p10 (__int128 m, i64 k, __int128 *rem) {
+	__int128 p = dec_p10(k);
+	unsigned __int128 u = (unsigned __int128)m;
+	if (k >= 1 && k <= 19 && (u64)(u >> 64) < (u64)p) {
+		u64 r, q = dec_divlu_p10((u64)(u >> 64), (u64)u, k, &r);
+		*rem = r;
+		return q;
+	}
+	__int128 q = m / p;
+	*rem = m - q * p;
+	return q;
+}
+
+// whether a positive 128-bit coefficient ends in a zero, in 64-bit arithmetic: 2^64 leaves 6 modulo 10
+static int dec_ends_zero (__int128 m) {
+	unsigned __int128 u = (unsigned __int128)m;
+	return ((u64)(u >> 64) % 10 * 6 + (u64)u % 10) % 10 == 0;
+}
+
+// dec_round_at[neg][k]: the least m whose rounding to k fewer digits exceeds the top coefficient, which is
+// DEC_HI, or one more for a negative coefficient
+static __int128 dec_round_at[2][20];
+
+// m / 10^k for m below 2^124 is the top of m * dec_recip[k] shifted right by dec_recip_shift[k], with
+// dec_recip[k] = ceil(2^shift / 10^k) and shift = 124 + ceil(log2 10^k) (Granlund and Montgomery)
+static unsigned __int128 dec_recip[20];
+static int dec_recip_shift[20];
+
+__attribute__((constructor)) static void dec_round_init (void) {
+	for (int neg = 0; neg < 2; neg++) {
+		__int128 top = DEC_HI + neg;
+		dec_round_at[neg][0] = top + 1;
+		for (int k = 1; k < 20; k++) dec_round_at[neg][k] = top * dec_p10_table[k] + dec_p10_table[k] / 2;
+	}
+	for (int k = 1; k < 20; k++) {
+		u64 d = (u64)dec_p10_table[k];
+		int l = 124 + (64 - __builtin_clzll(d - 1));
+		unsigned __int128 r = 0, rem = 0;
+		for (int bit = l; bit >= 0; bit--) {
+			rem = rem * 2 + (bit == l);
+			r *= 2;
+			if (rem >= d) { rem -= d; r |= 1; }
+		}
+		dec_recip[k] = r + (rem != 0);
+		dec_recip_shift[k] = l;
+	}
+}
+
+// m / 10^k with its remainder, for 1 <= k <= 19 and m below 2^124 with a quotient that fits 64 bits
+static inline __attribute__((always_inline)) u64 dec_recip_div (unsigned __int128 m, i64 k, u64 *rem) {
+	u64 m0 = (u64)m, m1 = (u64)(m >> 64), r0 = (u64)dec_recip[k], r1 = (u64)(dec_recip[k] >> 64);
+	unsigned __int128 t = (unsigned __int128)m0 * r0;
+	t = (unsigned __int128)m0 * r1 + (u64)(t >> 64);
+	u64 a1 = (u64)t, a2 = (u64)(t >> 64);
+	t = (unsigned __int128)m1 * r0 + a1;
+	t = (unsigned __int128)m1 * r1 + a2 + (u64)(t >> 64);
+	u64 q = (u64)(t >> (dec_recip_shift[k] - 128));
+	*rem = (u64)(m - (unsigned __int128)q * (u64)dec_p10_table[k]);
+	return q;
+}
+
+// the usual rounding of a positive m above 64 bits or above the top coefficient, in one division: drop
+// the digits beyond 17, or one more when the 17 left would round past the top coefficient. The
+// exponent advances by the digits dropped and trailing fraction zeros go. Returns 0 when m or the
+// exponent is out of this path's reach, for dec_pack's general rounding.
+static inline __attribute__((always_inline)) i64 dec_round (__int128 m, i64 *exponent, int neg) {
+	i64 k = dec_digits(m) - 17;
+	if (k < 0) k = 0;
+	if (k > 18) return 0;
+	k += m >= dec_round_at[neg][k];
+	if (k == 0) return 0;
+	i64 e = *exponent + k;
+	if (e > 127) return 0;
+	unsigned __int128 u = (unsigned __int128)m;
+	u64 r, p = (u64)dec_p10_table[k];
+	u64 s = dec_recip_div(u, k, &r);
+	s += r >= p - r;
+	if (e < 0) while (e < 0 && s % 10 == 0) { s /= 10; e++; }
+	*exponent = e;
+	return (i64)s;
+}
+
+static i64 dec_pack_slow (__int128 c, i64 e);
 
 // pack a coefficient and exponent into a number, normalizing as dec64 requires: excess digits are
 // dropped in one step with a single round half away from zero, so a result is never rounded twice
-static i64 dec_pack (__int128 c, i64 e) {
+static inline __attribute__((always_inline)) i64 dec_pack (__int128 c, i64 e) {
 	if (c == 0) return 0;
+	if (c <= INT64_MAX && c >= INT64_MIN) {
+		i64 s = (i64)c, x = e;
+		while (x < 0 && s % 10 == 0) { s /= 10; x++; }
+		if (s >= (i64)DEC_LO && s <= (i64)DEC_HI && x >= -127 && x <= 127) return cof_to_dec(s) | exp_to_dec(x);
+	}
+	if (e >= -127) {
+		int neg = c < 0;
+		i64 v = dec_round(neg ? -c : c, &e, neg);
+		if (v) return cof_to_dec(neg ? -v : v) | exp_to_dec(e);
+	}
+	return dec_pack_slow(c, e);
+}
+
+static __attribute__((noinline)) i64 dec_pack_slow (__int128 c, i64 e) {
 	// drop trailing fraction zeros, in 64 bits once the coefficient fits; a coefficient and exponent that
 	// then fit DEC64 need nothing else
-	while (e < 0 && (c > INT64_MAX || c < INT64_MIN) && c % 10 == 0) { c /= 10; e++; }
+	while (e < 0 && (c > INT64_MAX || c < INT64_MIN) && dec_ends_zero(c < 0 ? -c : c)) { c /= 10; e++; }
 	if (c <= INT64_MAX && c >= INT64_MIN) {
 		i64 s = (i64)c;
 		while (e < 0 && s % 10 == 0) { s /= 10; e++; }
@@ -198,7 +484,7 @@ static i64 dec_pack (__int128 c, i64 e) {
 	if (k == 0 && m > top) k = 1;
 	if (k > 0) {
 		for (;;) {
-			__int128 p = dec_p10(k), q = m / p, r = m - q * p;
+			__int128 r, p = dec_p10(k), q = dec_div_p10(m, k, &r);
 			if (r >= p - r) q++;
 			if (q <= top || k >= 38) { m = q; break; }
 			k++;
@@ -304,17 +590,12 @@ static const i64 dec_pow10[18] = {1, 10, 100, 1000, 10000, 100000, 1000000, 1000
 i64 num_add_wide (i64 a, i64 b, i64 sign) {
 	if (dec_c(a) == 0) return dec_pack(sign * dec_c(b), dec_e(b));
 	if (dec_c(b) == 0) return dec_pack(dec_c(a), dec_e(a));
-	// exponents a few places apart align exactly in 64 bits: the term with the larger exponent is scaled
-	// to the smaller one, and the sum is normalized as dec_pack would
+	// exponents up to 17 places apart align exactly in 128 bits, the term with the larger exponent scaled
+	// to the smaller one
 	{
-		i64 ea = dec_e(a), eb = dec_e(b), x = get_to_cof(a), y = sign * get_to_cof(b), e = ea < eb ? ea : eb, s, sum;
-		i64 gap = ea > eb ? ea - eb : eb - ea;
-		if (gap <= 17 && !__builtin_mul_overflow(ea > eb ? x : y, dec_pow10[gap], &s)
-			&& !__builtin_add_overflow(s, ea > eb ? y : x, &sum) && sum <= (i64)DEC_HI && sum >= (i64)DEC_LO) {
-			if (sum == 0) return 0;
-			while (e < 0 && sum % 10 == 0) { sum /= 10; e++; }
-			return cof_to_dec(sum) | exp_to_dec(e);
-		}
+		i64 ea = dec_e(a), eb = dec_e(b), x = get_to_cof(a), y = sign * get_to_cof(b);
+		if (ea >= eb && ea - eb <= 17) return dec_pack((__int128)x * dec_pow10[ea - eb] + y, eb);
+		if (eb > ea && eb - ea <= 17) return dec_pack((__int128)y * dec_pow10[eb - ea] + x, ea);
 	}
 	__int128 x, y;
 	i64 e;
@@ -325,8 +606,10 @@ i64 num_add_wide (i64 a, i64 b, i64 sign) {
 	i64 eb = dec_e(a), es = dec_e(b);
 	if (es > eb) { __int128 t = big; big = small; small = t; i64 u = eb; eb = es; es = u; }
 	i64 s = eb - 20 - es;
-	__int128 hi = big * dec_p10(20), lo = s > 38 ? 0 : small / dec_p10(s);
-	int cut = s > 38 ? small != 0 : small % dec_p10(s) != 0;
+	// small is a coefficient, so it fits 64 bits and has at most 17 digits
+	i64 sm = (i64)small;
+	__int128 hi = big * dec_p10(20), lo = s > 17 ? 0 : sm / dec_pow10[s];
+	int cut = s > 17 ? sm != 0 : sm % dec_pow10[s] != 0;
 	__int128 sum = (hi + lo) * 10 + (cut ? (small < 0 ? -5 : 5) : 0);
 	return dec_pack(sum, eb - 21);
 }
@@ -338,8 +621,17 @@ static i64 num_mul (i64 a, i64 b) {
 static i64 num_div (i64 a, i64 b) {
 	if (dec_c(b) == 0) return IS_NIL; // division by zero is nan
 	if (dec_c(a) == 0) return 0;
-	// scale the numerator by 10^18 so the quotient keeps 18 digits beyond the operands
-	return dec_pack((dec_c(a) * dec_p10(18)) / dec_c(b), dec_e(a) - dec_e(b) - 18);
+	// scale the numerator to 18 digits more than the divisor, so the quotient has 18 or 19 digits (beyond
+	// the 17 a coefficient keeps) and still fits 64 bits; truncating it before dec_pack rounds cannot cross
+	// a rounding boundary, since the cut part is below 1
+	__int128 ca = dec_c(a), cb = dec_c(b);
+	int neg = (ca < 0) != (cb < 0);
+	if (ca < 0) ca = -ca;
+	if (cb < 0) cb = -cb;
+	i64 s = dec_digits(cb) + 18 - dec_digits(ca);
+	unsigned __int128 n = (unsigned __int128)(ca * dec_p10(s));
+	u64 r, q = dec_divlu((u64)(n >> 64), (u64)n, (u64)cb, &r);
+	return dec_pack(neg ? -(__int128)q : (__int128)q, dec_e(a) - dec_e(b) - s);
 }
 
 static i64 num_mod (i64 a, i64 b) {
@@ -373,11 +665,47 @@ i64 num_cmp_wide (i64 a, i64 b) {
 
 // integer value of a number, truncated toward zero
 static i64 dec_int (i64 v) {
+	if (any_is_flt(v)) return (i64)flt_to_val(v);
 	__int128 c = dec_c(v);
 	i64 e = dec_e(v);
 	for (i64 k = 0; k < e && k < 20 && c != 0; k++) c *= 10;
 	while (e < 0) { c /= 10; e++; }
 	return (i64)c;
+}
+
+f64 dec_to_f64 (i64 v) {
+	i64 c = get_to_cof(v), e = dec_e(v);
+	if (c == 0) return 0.0;
+	if (e == 0) return (f64)c;
+	if (e > 0 && e <= 17) return (f64)c * (f64)dec_pow10[e];
+	if (e < 0 && -e <= 17) return (f64)c / (f64)dec_pow10[-e];
+	return (f64)c * pow(10.0, (f64)e);
+}
+
+i64 f64_to_dec (f64 v) {
+	if (isnan(v) || isinf(v)) return IS_NIL;
+	if (v == 0.0) return 0;
+	char buf[32];
+	snprintf(buf, sizeof(buf), "%.17g", v);
+	i64 c = 0, e = 0;
+	int neg = 0, i = 0;
+	if (buf[i] == '-') { neg = 1; i++; }
+	int seen_dot = 0;
+	while (buf[i] && buf[i] != 'e' && buf[i] != 'E') {
+		if (buf[i] == '.') { seen_dot = 1; i++; continue; }
+		c = c * 10 + (buf[i] - '0');
+		if (seen_dot) e--;
+		i++;
+	}
+	if (buf[i] == 'e' || buf[i] == 'E') e += strtoll(buf + i + 1, NULL, 10);
+	return dec_pack(neg ? -(__int128)c : (__int128)c, e);
+}
+
+int flt_order (i64 a, i64 b) {
+	f64 x = any_to_f64(a), y = any_to_f64(b);
+	if (x < y) return -1;
+	if (x > y) return 1;
+	return 0;
 }
 
 // wide decimal: c * 10^e with a 34-digit coefficient, twice DEC64's precision, so the elementary
@@ -888,8 +1216,19 @@ static void sb_value (sbuf *b, i64 v) {
 		case IS_VAR:
 			sb_ascii(b, any_to_val(v, i64) ? "true" : "false");
 			return;
+		case IS_FLT: {
+			f64 x = flt_to_val(v);
+			if (isnan(x)) { sb_ascii(b, "NaN"); return; }
+			if (isinf(x)) { sb_ascii(b, x < 0 ? "-Infinity" : "Infinity"); return; }
+			if (x == 0.0) { sb_push(b, '0'); return; }
+			char buf[32];
+			snprintf(buf, sizeof(buf), "%.17g", x);
+			sb_ascii(b, buf);
+			return;
+		}
 		case IS_MEM: {
 			p64 obj = any_to_val(v, p64);
+			arr_plain(obj);
 			i64 len = len_to_get(obj, i64);
 			p64 mem = mem_to_get(obj, p64);
 			sb_push(b, '[');
@@ -907,9 +1246,9 @@ static void sb_value (sbuf *b, i64 v) {
 			sb_push(b, '{');
 			for (i64 i = 0; i < len; i++) {
 				if (i) sb_push(b, ',');
-				sb_value(b, keys[i]);
+				sb_value(b, key_raw(keys[i]));
 				sb_push(b, ':');
-				sb_value(b, mem[i]);
+				sb_value(b, sub_val(mem, i));
 			}
 			sb_push(b, '}');
 			return;
@@ -1015,13 +1354,79 @@ static i64 str_to_num (i64 v) {
 // type casts i.e dec(x), kind: 3 dec, 5 str, 6 obj, 7 var, 8 nil
 static i64 any_truthy (i64 v);
 
+i64 int_to_any_wide (i64 v) {
+	i64 e = 0;
+	while (v != (i64)((u64)v << 8) >> 8) {
+		i64 r = v % 10;
+		v = v / 10 + (r >= 5) - (r <= -5);
+		e++;
+	}
+	return any_to_dec(v, e);
+}
+
+static i64 int_saturate (__int128 c) {
+	if (c > INT64_MAX) return INT64_MAX;
+	if (c < INT64_MIN) return INT64_MIN;
+	return (i64)c;
+}
+
+i64 any_to_int_wide (i64 v) {
+	if (!any_is_nan(v)) {
+		__int128 c = dec_c(v);
+		i64 e = dec_e(v);
+		for (; e > 0 && c != 0 && c == (__int128)int_saturate(c); e--) c *= 10;
+		for (; e < 0 && c != 0; e++) c /= 10;
+		return int_saturate(c);
+	}
+	switch (any_to_tag(v, i64)) {
+		case IS_FLT: {
+			f64 x = flt_to_val(v);
+			if (isnan(x)) return 0;
+			if (x >= 9223372036854775807.0) return INT64_MAX;
+			if (x <= -9223372036854775808.0) return INT64_MIN;
+			return (i64)x;
+		}
+		case IS_VAR: return any_to_val(v, i64) ? 1 : 0;
+		case IS_STR: {
+			i64 n = str_to_num(v);
+			return any_is_nan(n) ? 0 : any_to_int(n);
+		}
+		default: return 0;
+	}
+}
+
+void idx_put_i (i64 container, i64 i, i64 v) {
+	p64 slt;
+	any_to_idx_i(i, container, &slt, &container);
+	*slt = v;
+}
+
+i64 int_div_zero (void) {
+	ally_throw(mkcstr("integer division by zero"));
+	return 0;
+}
+
 i64 any_to_cast (i64 v, i64 kind) {
 	switch (kind) {
+		case 9: return int_to_any(any_to_int(v));
 		case 3: {
 			if (!any_is_nan(v)) return v;
 			switch (any_to_tag(v, i64)) {
+				case IS_FLT: return f64_to_dec(flt_to_val(v));
 				case IS_VAR: return dec_pack(any_to_val(v, i64) ? 1 : 0, 0);
 				case IS_STR: return str_to_num(v);
+				default: return IS_NIL;
+			}
+		}
+		case 4: {
+			if (any_is_flt(v)) return v;
+			if (!any_is_nan(v)) return flt_to_any(dec_to_f64(v));
+			switch (any_to_tag(v, i64)) {
+				case IS_VAR: return flt_to_any(any_to_val(v, i64) ? 1.0 : 0.0);
+				case IS_STR: {
+					i64 n = str_to_num(v);
+					return any_is_nan(n) ? IS_NIL : flt_to_any(dec_to_f64(n));
+				}
 				default: return IS_NIL;
 			}
 		}
@@ -1080,6 +1485,8 @@ static int val_deq (i64 a, i64 b) {
 	if (!any_is_nan(a) || !any_is_nan(b)) return 0;
 	if (any_is_mem(a) && any_is_mem(b)) {
 		p64 x = any_to_val(a, p64), y = any_to_val(b, p64);
+		arr_plain(x);
+		arr_plain(y);
 		i64 n = len_to_get(x, i64);
 		if (n != len_to_get(y, i64)) return 0;
 		p64 mx = mem_to_get(x, p64), my = mem_to_get(y, p64);
@@ -1095,8 +1502,8 @@ static int val_deq (i64 a, i64 b) {
 		p64 mx = mem_to_get(x, p64), my = mem_to_get(y, p64), kx = sub_keys(mx), ky = sub_keys(my);
 		for (i64 i = 0; i < n; i++) {
 			i64 j = 0;
-			while (j < n && !val_eq(kx[i], ky[j])) j++;
-			if (j == n || !val_deq(mx[i], my[j])) return 0;
+			while (j < n && !val_eq(key_raw(kx[i]), key_raw(ky[j]))) j++;
+			if (j == n || !val_deq(sub_val(mx, i), sub_val(my, j))) return 0;
 		}
 		return 1;
 	}
@@ -1119,21 +1526,41 @@ p64 any_to_box (i64 v, i64 kind) {
 
 
 i64 any_to_mul_wide (i64 a, i64 b) {
+	if (any_is_flt(a) || any_is_flt(b)) {
+		if ((any_is_flt(a) || !any_is_nan(a)) && (any_is_flt(b) || !any_is_nan(b)))
+			return flt_to_any(any_to_f64(a) * any_to_f64(b));
+		return IS_NIL;
+	}
 	if (any_is_nan(a) || any_is_nan(b)) return IS_NIL;
 	return num_mul(a, b);
 }
 
 i64 any_to_div_wide (i64 a, i64 b) {
+	if (any_is_flt(a) || any_is_flt(b)) {
+		if ((any_is_flt(a) || !any_is_nan(a)) && (any_is_flt(b) || !any_is_nan(b)))
+			return flt_to_any(any_to_f64(a) / any_to_f64(b));
+		return IS_NIL;
+	}
 	if (any_is_nan(a) || any_is_nan(b)) return IS_NIL;
 	return num_div(a, b);
 }
 
 i64 any_to_mod_wide (i64 a, i64 b) {
+	if (any_is_flt(a) || any_is_flt(b)) {
+		if ((any_is_flt(a) || !any_is_nan(a)) && (any_is_flt(b) || !any_is_nan(b)))
+			return flt_to_any(fmod(any_to_f64(a), any_to_f64(b)));
+		return IS_NIL;
+	}
 	if (any_is_nan(a) || any_is_nan(b)) return IS_NIL;
 	return num_mod(a, b);
 }
 
 i64 any_to_pow (i64 a, i64 b) {
+	if (any_is_flt(a) || any_is_flt(b)) {
+		if ((any_is_flt(a) || !any_is_nan(a)) && (any_is_flt(b) || !any_is_nan(b)))
+			return flt_to_any(pow(any_to_f64(a), any_to_f64(b)));
+		return IS_NIL;
+	}
 	if (any_is_nan(a) || any_is_nan(b)) return IS_NIL;
 	__int128 cb = dec_c(b);
 	i64 eb = dec_e(b);
@@ -1213,7 +1640,8 @@ i64 any_to_umq (i64 a, i64 b) { return var_to_any(!val_deq(a, b)); }
 i64 any_to_len (i64 a, i64 b) {
 	i64 tag = any_is_nan(b) ? any_to_tag(b, i64) : 0;
 	if (tag != IS_FUN && tag != IS_MEM && tag != IS_SUB && tag != IS_STR) return IS_NIL;
-	return any_to_dec(len_to_get(any_to_obj(b, 1), i64), 0);
+	if (tag == IS_MEM && arr_is_raw(any_to_val(b, p64))) return any_to_dec(arr_raw_len(any_to_val(b, p64)), 0);
+	return any_to_dec(len_to_get(any_to_plain(b), i64), 0);
 }
 
 i64 any_to_map (i64 a, i64 b) {
@@ -1222,11 +1650,11 @@ i64 any_to_map (i64 a, i64 b) {
 		i64 n = len_to_get(obj, i64);
 		p64 keys = sub_keys(mem_to_get(obj, p64));
 		p64 out = mkarr_obj(n);
-		for (i64 i = 0; i < n; i++) mem_to_get(out, p64)[i] = keys[i];
+		for (i64 i = 0; i < n; i++) mem_to_get(out, p64)[i] = key_raw(keys[i]);
 		return mem_to_any(out);
 	}
 	if (any_is_mem(a)) {
-		i64 n = len_to_get(any_to_val(a, p64), i64);
+		i64 n = len_to_get(any_to_plain(a), i64);
 		p64 out = mkarr_obj(n);
 		for (i64 i = 0; i < n; i++) mem_to_get(out, p64)[i] = any_to_dec(i, 0);
 		return mem_to_any(out);
@@ -1244,6 +1672,7 @@ i64 any_to_tof (i64 a, i64 b) {
 			case IS_STR: name = "string"; break;
 			case IS_MEM: name = "array"; break;
 			case IS_SUB: name = "object"; break;
+			case IS_FLT: name = "float"; break;
 		}
 	}
 	return mkcstr(name);
@@ -1266,6 +1695,7 @@ i64 any_to_has (i64 a, i64 b) {
 	}
 	if (any_is_mem(b)) {
 		p64 obj = any_to_val(b, p64);
+		arr_plain(obj);
 		i64 n = len_to_get(obj, i64);
 		p64 mem = mem_to_get(obj, p64);
 		for (i64 i = 0; i < n; i++) if (val_eq(a, mem[i])) return var_to_any(1);
@@ -1325,26 +1755,27 @@ void any_to_ext (p64 sub, i64 sup_val) {
 	for (i64 j = 0; j < m; j++) {
 		int found = 0;
 		for (i64 i = 0; i < n; i++) {
-			if (val_eq(pkeys[j], skeys[i])) { found = 1; break; }
+			if (val_eq(key_raw(pkeys[j]), key_raw(skeys[i]))) { found = 1; break; }
 		}
 		if (!found) add++;
 	}
 	if (!add) return;
 	i64 total = n + add;
 	p64 nmem = new_to_get(total * 2, sizeof(i64)), nkeys = sub_keys(nmem);
+	nmem[-1] = 1;
 	for (i64 i = 0; i < n; i++) {
-		nmem[i] = smem[i];
-		nkeys[i] = skeys[i];
+		nmem[i] = sub_val(smem, i);
+		nkeys[i] = key_raw(skeys[i]);
 	}
 	i64 k = n;
 	for (i64 j = 0; j < m; j++) {
 		int found = 0;
 		for (i64 i = 0; i < n; i++) {
-			if (val_eq(pkeys[j], skeys[i])) { found = 1; break; }
+			if (val_eq(key_raw(pkeys[j]), key_raw(skeys[i]))) { found = 1; break; }
 		}
 		if (!found) {
-			nmem[k] = pmem[j];
-			nkeys[k] = pkeys[j];
+			nmem[k] = sub_val(pmem, j);
+			nkeys[k] = key_raw(pkeys[j]);
 			k++;
 		}
 	}
@@ -1387,16 +1818,16 @@ static u64 key_hash (i64 key) {
 #define obj_tag(h) ((i64)((h) >> 40) << 40)
 
 static p64 obj_index (p64 mem, i64 n) {
-	p64 idx = (p64)mem[-1], keys = sub_keys(mem);
+	p64 idx = (p64)(mem[-1] & ~1LL), keys = sub_keys(mem);
 	if (!idx || idx[0] > n || idx[1] + 1 < n * 2) {
 		i64 slots = 16;
 		while (slots < n * 4) slots *= 2;
 		idx = new_to_get(3 + OBJ_ZEROS + slots, sizeof(i64));
 		idx[1] = slots - 1;
-		mem[-1] = (i64)idx;
+		mem[-1] = (i64)idx | sub_closed(mem);
 	}
 	for (; idx[0] < n; idx[0]++) {
-		i64 pos = idx[0], key = keys[pos];
+		i64 pos = idx[0], key = key_raw(keys[pos]);
 		if (key == 0 && idx[2] >= 0) {
 			if (idx[2] == OBJ_ZEROS) idx[2] = -1;
 			else idx[3 + idx[2]++] = pos;
@@ -1414,7 +1845,7 @@ static i64 obj_find (p64 obj, i64 key) {
 	p64 mem = mem_to_get(obj, p64), keys = sub_keys(mem);
 	p64 idx = n >= OBJ_INDEXED && heap_size(mem) ? obj_index(mem, n) : 0;
 	if (!idx || idx[2] < 0) {
-		for (i64 i = 0; i < n; i++) if (val_eq(key, keys[i])) return i;
+		for (i64 i = 0; i < n; i++) if (val_eq(key, key_raw(keys[i]))) return i;
 		return -1;
 	}
 	i64 found = -1;
@@ -1422,11 +1853,11 @@ static i64 obj_find (p64 obj, i64 key) {
 	i64 tag = obj_tag(full);
 	for (u64 h = full & (u64)idx[1]; idx[3 + OBJ_ZEROS + h]; h = (h + 1) & (u64)idx[1]) {
 		i64 slot = idx[3 + OBJ_ZEROS + h], pos = (slot & OBJ_POS) - 1;
-		if ((slot & ~OBJ_POS) == tag && val_eq(key, keys[pos])) { found = pos; break; }
+		if ((slot & ~OBJ_POS) == tag && val_eq(key, key_raw(keys[pos]))) { found = pos; break; }
 	}
 	for (i64 z = 0; z < idx[2]; z++) {
 		i64 pos = idx[3 + z];
-		if ((found < 0 || pos < found) && val_eq(key, keys[pos])) found = pos;
+		if ((found < 0 || pos < found) && val_eq(key, key_raw(keys[pos]))) found = pos;
 	}
 	return found;
 }
@@ -1439,8 +1870,13 @@ static i64 obj_put (p64 obj, i64 key, i64 val) {
 	p64 mem = mem_to_get(obj, p64);
 	if (at >= 0) {
 		mem[at] = val;
+		if (key_is_flt(sub_keys(mem)[at])) {
+			sub_keys(mem)[at] = key_raw(sub_keys(mem)[at]);
+			sub_reshape(obj);
+		}
 		return n;
 	}
+	sub_reshape(obj);
 	if (n + 1 > sub_cap(obj)) {
 		i64 cap = (n + 1) * 2;
 		if (cap < 4) cap = 4;
@@ -1449,6 +1885,7 @@ static i64 obj_put (p64 obj, i64 key, i64 val) {
 			grown[i] = mem[i];
 			gkeys[i] = keys[i];
 		}
+		if (mem) grown[-1] = sub_closed(mem);
 		mem_to_set(obj, grown);
 		mem = grown;
 	}
@@ -1460,7 +1897,7 @@ static i64 obj_put (p64 obj, i64 key, i64 val) {
 
 // dictionary entry [key, value] of an object literal
 i64 any_to_dic (p64 obj, i64 pair) {
-	p64 src = any_to_obj(pair, 0);
+	p64 src = any_to_plain(pair);
 	i64 m = len_to_get(src, i64);
 	p64 smem = mem_to_get(src, p64);
 	return obj_put(obj, m > 0 ? smem[0] : IS_NIL, m > 1 ? smem[1] : IS_NIL);
@@ -1472,9 +1909,21 @@ i64 any_to_dic (p64 obj, i64 pair) {
 i64 any_to_key_wide (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 hint, i64 writable) {
 	if (!obj) obj = any_to_obj(container, 1);
 	p64 mem = mem_to_get(obj, p64);
-	i64 at = hint >= 0 && hint < len_to_get(obj, i64) && val_eq(key, sub_keys(mem)[hint]) ? hint : obj_find(obj, key);
+	i64 at = hint >= 0 && hint < len_to_get(obj, i64) && val_eq(key, sub_key(mem, hint)) ? hint : obj_find(obj, key);
 	if (at >= 0) {
 		*pos = at;
+		if (key_is_flt(sub_keys(mem)[at])) {
+			// a raw f64 field: a write turns it back into a value, a read gets a box
+			i64 boxed = flt_to_any(bits_to_f64(mem[at]));
+			if (!writable) {
+				flt_scratch = boxed;
+				*slot = &flt_scratch;
+				return boxed;
+			}
+			mem[at] = boxed;
+			sub_keys(mem)[at] = key_raw(sub_keys(mem)[at]);
+			sub_reshape(obj);
+		}
 		*slot = &mem[at];
 		return mem[at];
 	}
@@ -1490,6 +1939,500 @@ i64 any_to_key_wide (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 h
 	return IS_NIL;
 }
 
+// interned shapes: a heap block of [count, keys...], found by the hash of its keys
+static p64 *shapes;
+static i64 shape_mask = -1, shape_count;
+
+static u64 shape_hash (p64 keys, i64 n) {
+	u64 h = (u64)n * 0x9E3779B97F4A7C15ULL;
+	for (i64 i = 0; i < n; i++) h = (h ^ (u64)keys[i]) * 0x100000001B3ULL;
+	return h ^ (h >> 29);
+}
+
+static void shape_insert (p64 shape) {
+	u64 h = shape_hash(shape + 1, shape[0]) & (u64)shape_mask;
+	while (shapes[h]) h = (h + 1) & (u64)shape_mask;
+	shapes[h] = shape;
+}
+
+// the shape of a constructed object without inner functions, 0 for any other object
+static i64 sub_shape (p64 obj) {
+	if (obj[0]) return obj[0] & 1 ? obj[0] : 0;
+	i64 n = len_to_get(obj, i64);
+	p64 mem = mem_to_get(obj, p64), keys = sub_keys(mem);
+	if (mem && sub_closed(mem)) return 0;
+	if (shape_count * 2 >= shape_mask + 1) {
+		p64 *old = shapes;
+		i64 slots = old ? (shape_mask + 1) * 2 : 64;
+		shapes = calloc((size_t)slots, sizeof(p64));
+		if (!shapes) ally_fail("out of memory");
+		for (i64 i = 0; old && i <= shape_mask; i++) if (old[i]) {
+			u64 h = shape_hash(old[i] + 1, old[i][0]) & (u64)(slots - 1);
+			while (shapes[h]) h = (h + 1) & (u64)(slots - 1);
+			shapes[h] = old[i];
+		}
+		free(old);
+		shape_mask = slots - 1;
+	}
+	u64 h = shape_hash(keys, n) & (u64)shape_mask;
+	for (; shapes[h]; h = (h + 1) & (u64)shape_mask) {
+		p64 s = shapes[h];
+		if (s[0] == n && (n == 0 || memcmp(s + 1, keys, (size_t)n * sizeof(i64)) == 0)) return obj[0] = (i64)s | 1;
+	}
+	p64 shape = new_to_get(n + 1, sizeof(i64));
+	shape[0] = n;
+	for (i64 i = 0; i < n; i++) shape[i + 1] = keys[i];
+	shape_insert(shape);
+	shape_count++;
+	return obj[0] = (i64)shape | 1;
+}
+
+pcache_e pcache[1 << PCACHE_BITS];
+
+i64 pc_fill (i64 shape, i64 key) {
+	p64 s = (p64)(shape & ~1LL);
+	i64 at = -1;
+	for (i64 i = 0; i < s[0]; i++) {
+		if (val_eq(key, key_raw(s[i + 1]))) {
+			at = i << 1 | key_is_flt(s[i + 1]);
+			break;
+		}
+	}
+	pcache_e *e = &pcache[pc_slot(shape, key)];
+	e->shape = shape;
+	e->key = key;
+	e->at = at;
+	return at;
+}
+
+i64 fast_link_wide (i64 v, i64 key) {
+	if (!any_is_sub(v) || !sub_shape(any_to_val(v, p64))) return IS_NIL;
+	return fast_link(v, key);
+}
+
+i64 fast_link_fill (i64 v, i64 key, p64 site) {
+	i64 r = fast_link(v, key);
+	if (any_is_sub(v)) {
+		i64 shape = any_to_val(v, p64)[0];
+		i64 at = shape & 1 ? pc_find(shape, key) : -1;
+		if (at >= 0 && !(at & 1)) {
+			site[0] = shape;
+			site[1] = at >> 1;
+		}
+	}
+	return r;
+}
+
+// Collection: conservative, non-moving mark-sweep. Any word in the roots or in a live block that
+// points into a block (as a raw pointer, inside it or one past its end, nan-boxed with the pointer
+// shifted left 12, or tagged in bit 0 like a shape) keeps that block. Free runs become the spans the
+// bump pointer moves through next
+static heap_chunk_t **gc_sorted;
+static p08 gc_lo, gc_hi;
+static p64 *gc_stack;
+static i64 gc_sp, gc_cap, gc_live;
+
+// the block p points into, or 0, with its chunk in *in
+static p64 gc_block (u64 p, heap_chunk_t **in) {
+	if (p < (u64)gc_lo || p >= (u64)gc_hi) return 0;
+	heap_chunk_t *c = 0;
+	for (i64 lo = 0, hi = heap_count - 1; lo <= hi;) {
+		i64 mid = (lo + hi) / 2;
+		heap_chunk_t *m = gc_sorted[mid];
+		if (p < (u64)m->start) hi = mid - 1;
+		else if (p >= (u64)m->end) lo = mid + 1;
+		else {
+			c = m;
+			break;
+		}
+	}
+	if (!c) return 0;
+	p64 b;
+	if (c->large) {
+		b = (p64)(c->start + 16);
+	} else {
+		if (p >= (u64)c->fresh) return 0;
+		u64 i = (p - (u64)c->start) >> 4;
+		i64 w = (i64)(i >> 6);
+		u64 bits = c->starts[w] & (~0ULL >> (63 - (i & 63)));
+		if (!bits) {
+			/* the nearest earlier word with a block start, found through the summary */
+			i64 k = w - 1;
+			for (;;) {
+				if (k < 0) return 0;
+				u64 sb = c->summary[k >> 6] & (~0ULL >> (63 - (k & 63)));
+				if (sb) {
+					k = (k & ~63LL) + 63 - __builtin_clzll(sb);
+					break;
+				}
+				k = (k & ~63LL) - 1;
+			}
+			w = k;
+			bits = c->starts[w];
+		}
+		b = (p64)(c->start + ((u64)w * 64 + 63 - (u64)__builtin_clzll(bits)) * 16);
+	}
+	i64 h = b[-2];
+	if ((h & GC_FREE) || p < (u64)b || p > (u64)b + (u64)(h & ~15LL)) return 0;
+	*in = c;
+	return b;
+}
+
+// marks the block p points into, if any, and queues it to be traced
+static void gc_push (u64 p) {
+	heap_chunk_t *c;
+	p64 b = gc_block(p, &c);
+	if (!b) return;
+	if (c->large) {
+		if (b[-2] & GC_MARK) return;
+		b[-2] |= GC_MARK;
+	} else {
+		u64 i = heap_bit(c, b), m = 1ULL << (i & 63);
+		if (c->marks[i >> 6] & m) return;
+		c->marks[i >> 6] |= m;
+	}
+	if (gc_sp == gc_cap) {
+		gc_cap = gc_cap ? gc_cap * 2 : 4096;
+		gc_stack = realloc(gc_stack, (size_t)gc_cap * sizeof *gc_stack);
+		if (!gc_stack) ally_fail("out of memory");
+	}
+	gc_stack[gc_sp++] = b;
+}
+
+#define gc_in(p) ((u64)(p) - (u64)gc_lo < (u64)(gc_hi - gc_lo))
+
+// a word as a raw pointer (4-byte aligned, as heap pointers are), a nan-boxed value (exponent byte
+// 0x80) or a pointer tagged in bit 0
+static inline void gc_mark (i64 w) {
+	if (!(w & 3) && gc_in(w)) gc_push((u64)w);
+	if ((w & 0xFF) == 0x80 && gc_in(w >> 12)) gc_push((u64)(w >> 12));
+	if ((w & 3) == 1 && gc_in(w & ~1LL)) gc_push((u64)w & ~1ULL);
+}
+
+static void gc_scan (const void *lo, const void *hi) {
+	for (const i64 *p = (const i64 *)(((u64)lo + 7) & ~7ULL); (const void *)(p + 1) <= hi; p++) {
+		if (!((u64)p & 63) && (const void *)(p + 8) <= hi && !(p[0] | p[1] | p[2] | p[3] | p[4] | p[5] | p[6] | p[7])) {
+			p += 7;
+			continue;
+		}
+		gc_mark(*p);
+	}
+}
+
+// the _rs register stack, which starts zeroed and keeps what frames leave in it: its use ends before the
+// first long run of zero words
+#define GC_RS_GAP 65536
+static void gc_scan_rs (void) {
+	i64 zeros = 0;
+	for (p64 p = ars; p < ars_end && zeros < GC_RS_GAP; p++) {
+		if (!((u64)p & 63) && p + 8 <= ars_end && !(p[0] | p[1] | p[2] | p[3] | p[4] | p[5] | p[6] | p[7])) {
+			zeros += 8;
+			p += 7;
+			continue;
+		}
+		if (*p) {
+			zeros = 0;
+			gc_mark(*p);
+		} else {
+			zeros++;
+		}
+	}
+}
+
+static __attribute__((noinline)) void gc_scan_stack (void) {
+	volatile i64 here = 0;
+	gc_scan((const void *)&here, pthread_get_stackaddr_np(pthread_self()));
+}
+
+// the program's static data: the runtime's globals and the generated code's statics, past the unused
+// part of the _rs register stack
+static void gc_scan_data (void) {
+	unsigned long size = 0;
+	const u08 *data = getsegmentdata((const struct mach_header_64 *)_dyld_get_image_header(0), "__DATA", &size);
+	const u08 *rs = (const u08 *)ars, *re = (const u08 *)ars_end;
+	if (ars_end && rs >= data && re <= data + size) {
+		gc_scan(data, rs);
+		gc_scan(re, data + size);
+	} else {
+		gc_scan(data, data + size);
+	}
+}
+
+// traces the blocks marked so far: their payloads and header word [-1], which can hold an object's index
+static void gc_drain (void) {
+	while (gc_sp) {
+		p64 b = gc_stack[--gc_sp];
+		i64 n = (b[-2] & ~15LL) / 8;
+		gc_mark(b[-1] & ~1LL);
+		for (i64 i = 0; i < n; i++) gc_mark(b[i]);
+	}
+}
+
+static int gc_by_start (const void *a, const void *b) {
+	p08 x = (*(heap_chunk_t *const *)a)->start, y = (*(heap_chunk_t *const *)b)->start;
+	return x < y ? -1 : x > y;
+}
+
+static void gc_add_span (p08 start, p08 end, i64 chunk) {
+	if (end - start < 64) return;
+	if (span_count == span_cap) {
+		span_cap = span_cap ? span_cap * 2 : 256;
+		spans = realloc(spans, (size_t)span_cap * sizeof *spans);
+		if (!spans) ally_fail("out of memory");
+	}
+	spans[span_count++] = (heap_span){start, end, chunk};
+}
+
+// makes at..end of chunk c a free block and a span: the starts of the blocks it held go
+static void gc_free (heap_chunk_t *c, p08 at, p08 end, i64 chunk) {
+	heap_bits_clear(c->starts, heap_bit(c, at + 16), heap_bit(c, end));
+	heap_free_run(c, at, end);
+	gc_add_span(at, end, chunk);
+}
+
+static void gc_sweep (void) {
+	gc_live = 0;
+	span_count = span_next = 0;
+	i64 kept = 0;
+	for (i64 i = 0; i < heap_count; i++) {
+		heap_chunk_t c = heap_chunks[i];
+		if (c.large) {
+			p64 b = (p64)(c.start + 16);
+			if (!(b[-2] & GC_MARK)) {
+				free(c.start);
+				continue;
+			}
+			b[-2] &= ~GC_MARK;
+			gc_live += c.end - c.start;
+			heap_chunks[kept++] = c;
+			continue;
+		}
+		/* the marked blocks in address order; the runs between them are free, without visiting the
+		   blocks in them */
+		p08 prev = c.start;
+		u64 words = (u64)(c.fresh - c.start + 1023) >> 10;
+		for (u64 w = 0; w < words; w++) {
+			for (u64 bits = c.marks[w]; bits; bits &= bits - 1) {
+				p64 b = (p64)(c.start + (w * 64 + (u64)__builtin_ctzll(bits)) * 16);
+				if ((p08)b - 16 > prev) gc_free(&c, prev, (p08)b - 16, kept);
+				prev = (p08)b + b[-2];
+				gc_live += prev - ((p08)b - 16);
+			}
+			c.marks[w] = 0;
+		}
+		if (prev < c.end) gc_free(&c, prev, c.end, kept);
+		heap_chunks[kept++] = c;
+	}
+	heap_count = kept;
+}
+
+static double gc_now (void) {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
+}
+
+static void gc_collect (void) {
+	jmp_buf regs;
+	__builtin_unwind_init();
+	if (setjmp(regs)) return;
+	static int debug = -1;
+	if (debug < 0) debug = getenv("ALLY_GC_DEBUG") != NULL;
+	double t0 = debug ? gc_now() : 0, t1 = 0, t2 = 0, t3 = 0;
+	heap_leave_span();
+	gc_sorted = realloc(gc_sorted, (size_t)(heap_count ? heap_count : 1) * sizeof *gc_sorted);
+	if (!gc_sorted) ally_fail("out of memory");
+	gc_lo = gc_hi = 0;
+	for (i64 i = 0; i < heap_count; i++) {
+		heap_chunk_t *c = &heap_chunks[i];
+		gc_sorted[i] = c;
+		if (!gc_lo || c->start < gc_lo) gc_lo = c->start;
+		if (c->end > gc_hi) gc_hi = c->end;
+		if (c->large) continue;
+		u64 words = (u64)(c->fresh - c->start + 1023) >> 10;
+		memset(c->summary, 0, (size_t)((words + 63) / 64) * sizeof(u64));
+		for (u64 w = 0; w < words; w++) if (c->starts[w]) c->summary[w >> 6] |= 1ULL << (w & 63);
+	}
+	qsort(gc_sorted, (size_t)heap_count, sizeof *gc_sorted, gc_by_start);
+	memset(pcache, 0, sizeof pcache);
+	if (debug) t1 = gc_now();
+	gc_scan_stack();
+	gc_scan_data();
+	if (ars_end) gc_scan_rs();
+	if (shapes) gc_scan(shapes, shapes + shape_mask + 1);
+	if (class_edges) gc_scan(class_edges, class_edges + class_edges_len);
+	if (debug) t2 = gc_now();
+	gc_drain();
+	if (debug) t3 = gc_now();
+	gc_sweep();
+	if (debug) fprintf(stderr, "gc: prepare %.2f roots %.2f mark %.2f sweep %.2f ms, live %lld KB, chunks %lld\n",
+		t1 - t0, t2 - t1, t3 - t2, gc_now() - t3, gc_live >> 10, heap_count);
+	// stress collects every few grants, but no sooner than a quarter of live data, so the marking work stays linear in allocation
+	if (gc_stress) gc_threshold = gc_live / 4;
+	else gc_threshold = gc_live * 2 > GC_FLOOR ? gc_live * 2 : GC_FLOOR;
+	gc_granted = 0;
+}
+
+// the shape of an object literal just built, interned once per literal by the code that builds it
+i64 sub_shape_new (p64 obj) {
+	return sub_shape(obj);
+}
+
+// fills a flt site from the object it just accessed
+static void fsite_fill (fsite *site, i64 container, i64 pos) {
+	if (!any_is_sub(container) || pos < 0) return;
+	p64 obj = any_to_val(container, p64);
+	i64 shape = sub_shape(obj);
+	if (!shape) return;
+	site->shape = shape;
+	site->pos = pos;
+	site->raw = key_is_flt(sub_keys(mem_to_get(obj, p64))[pos]);
+}
+
+// for a fast block: the position of key on object v, while v has a shape and the key holds a raw f64;
+// a field holding a boxed flt becomes raw, the same value. 0 when v has no shape, lacks the key, or the
+// key holds anything else
+i64 fast_learn (i64 v, i64 key, i64 *pos) {
+	if (!any_is_sub(v)) return 0;
+	p64 obj = any_to_val(v, p64);
+	if (!sub_shape(obj)) return 0;
+	i64 at = obj_find(obj, key);
+	if (at < 0) return 0;
+	p64 mem = mem_to_get(obj, p64);
+	if (!key_is_flt(sub_keys(mem)[at])) {
+		if (!any_is_flt(mem[at])) return 0;
+		mem[at] = f64_to_bits(any_to_f64(mem[at]));
+		sub_keys(mem)[at] = key_to_flt(sub_keys(mem)[at]);
+		sub_reshape(obj);
+		if (!sub_shape(obj)) return 0;
+	}
+	*pos = at;
+	return 1;
+}
+
+f64 key_get_f64_wide (i64 key, i64 container, fsite *site) {
+	if (any_is_sub(container) && any_is_str(key)) {
+		p64 obj = any_to_val(container, p64);
+		i64 at = obj_find(obj, key);
+		if (at >= 0) {
+			p64 mem = mem_to_get(obj, p64);
+			fsite_fill(site, container, at);
+			return key_is_flt(sub_keys(mem)[at]) ? bits_to_f64(mem[at]) : any_to_f64(mem[at]);
+		}
+	}
+	p64 slot;
+	i64 pos = -1;
+	f64 v = any_to_f64(any_to_key_wide(key, container, &slot, 0, &pos, site->pos, 0));
+	fsite_fill(site, container, pos);
+	return v;
+}
+
+// stores v raw when the object allows it, else as a boxed value
+void key_set_f64_wide (i64 key, i64 container, fsite *site, f64 v) {
+	p64 slot;
+	i64 pos = -1;
+	any_to_key_wide(key, container, &slot, 0, &pos, site->pos, 1);
+	if (any_is_sub(container) && any_is_str(key) && pos >= 0) {
+		p64 obj = any_to_val(container, p64), mem = mem_to_get(obj, p64);
+		if (mem && !sub_closed(mem) && slot == &mem[pos]) {
+			mem[pos] = f64_to_bits(v);
+			if (!key_is_flt(sub_keys(mem)[pos])) {
+				sub_keys(mem)[pos] = key_to_flt(sub_keys(mem)[pos]);
+				sub_reshape(obj);
+			}
+			fsite_fill(site, container, pos);
+			return;
+		}
+	}
+	*slot = flt_to_any(v);
+}
+
+// for a fast loop: whether v is an array of raw integers, making an empty array one
+int arr_int_ready (i64 v) {
+	p64 obj = any_to_val(v, p64);
+	if (arr_is_int(obj)) return 1;
+	if (arr_is_raw(obj) ? arr_raw_len(obj) : len_to_get(obj, i64)) return 0;
+	obj[0] = 3;
+	return 1;
+}
+
+// for a fast loop: stores the integer v raw at i past the cached length of an array of raw integers when
+// the general path would store it there, growing it at its end or counting from the end; 0 otherwise
+int idx_put_raw_i (i64 container, i64 i, i64 v) {
+	p64 obj = any_to_val(container, p64);
+	if (!arr_is_int(obj)) return 0;
+	i64 n = arr_raw_len(obj);
+	p64 mem = mem_to_get(obj, p64);
+	if (i < 0 && i + n >= 0) {
+		mem[i + n] = v;
+		return 1;
+	}
+	if (i != n) return 0;
+	if (!mem || n >= heap_size(mem) / (i64)sizeof(i64)) {
+		i64 cap = mem ? heap_size(mem) / (i64)sizeof(i64) * 2 : 8;
+		if (cap < 8) cap = 8;
+		p64 grown = new_to_get(cap, sizeof(i64));
+		for (i64 k = 0; k < n; k++) grown[k] = mem[k];
+		mem_to_set(obj, grown);
+		mem = grown;
+	}
+	mem[n] = v;
+	obj[0] = (n + 1) << 2 | 3;
+	return 1;
+}
+
+f64 idx_get_f64_wide (i64 index, i64 container) {
+	if (any_is_sub(container) && any_is_str(index)) {
+		p64 obj = any_to_val(container, p64);
+		i64 at = obj[0] & 1 ? pc_find(obj[0], index) : -1;
+		if (at >= 0) {
+			i64 v = mem_to_get(obj, p64)[at >> 1];
+			return at & 1 ? bits_to_f64(v) : any_to_f64(v);
+		}
+	}
+	p64 slot;
+	return any_to_f64(any_to_idx(index, container, &slot, 0));
+}
+
+// a flt written to an empty array makes it raw; a raw array grows by one at its end, and any other write
+// (a hole, a negative index) boxes its elements first
+void idx_set_f64_wide (i64 index, i64 container, f64 v) {
+	if (any_is_sub(container) && any_is_str(index)) {
+		p64 obj = any_to_val(container, p64);
+		i64 at = obj[0] & 1 ? pc_find(obj[0], index) : -1;
+		if (at >= 0 && (at & 1)) {
+			mem_to_get(obj, p64)[at >> 1] = f64_to_bits(v);
+			return;
+		}
+	}
+	if (any_is_mem(container) && (index & 0xFF) == 0) {
+		p64 obj = any_to_val(container, p64);
+		if (arr_is_raw(obj) ? arr_raw_len(obj) == 0 : len_to_get(obj, i64) == 0) obj[0] = 1;
+		i64 n = arr_raw_len(obj), i = index >> 8;
+		if (arr_is_f64(obj) && i == n) {
+			p64 mem = mem_to_get(obj, p64);
+			if (!mem || n >= heap_size(mem) / (i64)sizeof(i64)) {
+				i64 cap = mem ? heap_size(mem) / (i64)sizeof(i64) * 2 : 8;
+				if (cap < 8) cap = 8;
+				p64 grown = new_to_get(cap, sizeof(i64));
+				for (i64 k = 0; k < n; k++) grown[k] = mem[k];
+				mem_to_set(obj, grown);
+				mem = grown;
+			}
+			mem[n] = f64_to_bits(v);
+			obj[0] = (n + 1) << 2 | 1;
+			return;
+		}
+		if (arr_is_f64(obj) && i >= 0 && i < n) {
+			mem_to_get(obj, p64)[i] = f64_to_bits(v);
+			return;
+		}
+	}
+	p64 slot;
+	any_to_idx(index, container, &slot, (p64)&slot);
+	*slot = flt_to_any(v);
+}
+
 // index into an array, string, or object
 i64 any_to_idx_wide (i64 index, i64 container, p64 *slot, p64 writable) {
 	if (any_is_str(container)) {
@@ -1501,9 +2444,27 @@ i64 any_to_idx_wide (i64 index, i64 container, p64 *slot, p64 writable) {
 		if (i < 0 || i >= n) return IS_NIL;
 		return chr_to_any((i64)mem_to_get(obj, s32)[i]);
 	}
+	if (any_is_mem(container) && arr_is_raw(any_to_val(container, p64))) {
+		p64 raw = any_to_val(container, p64);
+		i64 n = arr_raw_len(raw), i = dec_int(index);
+		if (i < 0) i += n;
+		if (!writable && i >= 0 && i < n) {
+			i64 e = mem_to_get(raw, p64)[i];
+			flt_scratch = arr_is_f64(raw) ? flt_to_any(bits_to_f64(e)) : cof_to_dec(e);
+			*slot = &flt_scratch;
+			return flt_scratch;
+		}
+		arr_plain(raw);
+	}
 	p64 obj = any_to_obj(container, 1);
 	// objects are indexed by key i.e dict[key]; writes add a missing key
 	if (any_is_sub(container)) {
+		/* a field holding a value, found through the shared cache; a raw f64 one needs a box */
+		i64 at = any_is_str(index) && obj[0] & 1 ? pc_find(obj[0], index) : -1;
+		if (at >= 0 && !(at & 1)) {
+			*slot = &mem_to_get(obj, p64)[at >> 1];
+			return **slot;
+		}
 		i64 pos;
 		return any_to_key(index, container, slot, obj, &pos, 0, writable != 0);
 	}
@@ -1587,9 +2548,14 @@ i64 any_to_mat (i64 src, i64 unused, p64 arr_obj, p64 old_mem, i64 pos, i64 old_
 		}
 		src = mem_to_any(s);
 	}
-	s = any_to_obj(src, 0);
+	s = any_is_mem(src) ? any_to_plain(src) : any_to_obj(src, 0);
 	i64 m = len_to_get(s, i64);
 	p64 smem = mem_to_get(s, p64);
+	if (any_is_sub(src) && m) {
+		p64 vals = new_to_get(m, sizeof(i64));
+		for (i64 i = 0; i < m; i++) vals[i] = sub_val(smem, i);
+		smem = vals;
+	}
 	// call arguments live on the stack and the elements after pos are not written yet
 	if (!arr_obj) {
 		for (i64 i = 0; i < m; i++) old_mem[pos + i] = smem[i];
@@ -1613,7 +2579,7 @@ i64 any_to_sat (i64 src, p64 obj) {
 	p64 s = any_to_val(src, p64);
 	i64 m = len_to_get(s, i64);
 	p64 smem = mem_to_get(s, p64), skeys = sub_keys(smem);
-	for (i64 i = 0; i < m; i++) obj_put(obj, skeys[i], smem[i]);
+	for (i64 i = 0; i < m; i++) obj_put(obj, key_raw(skeys[i]), sub_val(smem, i));
 	return len_to_get(obj, i64);
 }
 
@@ -1627,8 +2593,8 @@ i64 any_to_rst (i64 src, p64 keys, i64 n) {
 		p64 smem = mem_to_get(s, p64), skeys = sub_keys(smem);
 		for (i64 i = 0; i < m; i++) {
 			i64 skip = 0;
-			for (i64 k = 0; k < n; k++) if (val_eq(skeys[i], keys[k])) skip = 1;
-			if (!skip) obj_put(out, skeys[i], smem[i]);
+			for (i64 k = 0; k < n; k++) if (val_eq(key_raw(skeys[i]), keys[k])) skip = 1;
+			if (!skip) obj_put(out, key_raw(skeys[i]), sub_val(smem, i));
 		}
 	}
 	return sub_to_any(out);
@@ -1646,10 +2612,11 @@ i64 any_to_sep (i64 a, i64 b) {
 
 // for-in yields the keys of an object or the indexes of an array, for-of yields the values
 i64 key_in_obj (p64 obj, i64 i, i64 v) {
-	return any_is_sub(v) ? sub_keys(mem_to_get(obj, p64))[i] : any_to_dec(i, 0);
+	return any_is_sub(v) ? sub_key(mem_to_get(obj, p64), i) : any_to_dec(i, 0);
 }
 
 i64 key_of_obj (p64 obj, i64 i, i64 v) {
+	if (any_is_sub(v)) return sub_val(mem_to_get(obj, p64), i);
 	return mem_to_get(obj, p64)[i];
 }
 
@@ -1976,14 +2943,16 @@ static i64 dec_sqrt (i64 v) {
 	while (n < low) { n *= 10; e--; }
 	if (e & 1) { n *= 10; e--; }
 	// the double root is good to about 16 of the 19 digits, so one Newton step leaves it within one
-	u128 r = (u128)sqrt((f64)n);
-	r = (r + n / r) / 2;
+	// n is below 10^37, so its root and n / root fit 64 bits
+	u64 r0 = (u64)sqrt((f64)(u64)(n >> 64) * 18446744073709551616.0 + (f64)(u64)n), rem;
+	u128 r = ((u128)r0 + dec_divlu((u64)(n >> 64), (u64)n, r0, &rem)) / 2;
 	while (r * r > n) r--;
 	while ((r + 1) * (r + 1) <= n) r++;
 	return dec_pack((__int128)(r * 10 + (r * r != n)), e / 2 - 1);
 }
 
 static i64 math_sqrt (i64 arc, p64 arv, p64 art) {
+	if (arc >= 1 && any_is_flt(arv[0])) return flt_to_any(sqrt(flt_to_val(arv[0])));
 	MATH_ARG(1);
 	return dec_sqrt(arv[0]);
 }
@@ -2228,6 +3197,8 @@ static const char *math_constants[] = {
 	"1.414213562373095048801688724209698079",  // SQRT2
 };
 
+i64 math_module, math_sqrt_fun, math_sqrt_key, math_sqrt_at;
+
 i64 mod_math (void) {
 	static i64 module = 0;
 	if (module) return module;
@@ -2252,6 +3223,14 @@ i64 mod_math (void) {
 	mem_to_set(obj, mem);
 	fun_to_set(obj, &fun_of_sub);
 	module = sub_to_any(obj);
+	for (i64 i = 0; i < fns; i++) {
+		if (natives[i] == math_sqrt) {
+			math_sqrt_at = i;
+			math_sqrt_fun = mem[i];
+			math_sqrt_key = sub_keys(mem)[i];
+		}
+	}
+	math_module = module;
 	return module;
 }
 
@@ -2295,13 +3274,15 @@ static void sb_json (sbuf *b, i64 v, int depth) {
 			return;
 		case IS_MEM: {
 			p64 obj = any_to_val(v, p64);
+			arr_plain(obj);
 			i64 len = len_to_get(obj, i64);
 			p64 mem = mem_to_get(obj, p64);
 			sb_push(b, '[');
 			for (i64 i = 0; i < len; i++) {
 				if (i) sb_push(b, ',');
-				if (any_is_nan(mem[i]) && any_to_tag(mem[i], i64) == IS_FUN) sb_ascii(b, "null");
-				else sb_json(b, mem[i], depth + 1);
+				i64 val = mem[i];
+				if (any_is_nan(val) && any_to_tag(val, i64) == IS_FUN) sb_ascii(b, "null");
+				else sb_json(b, val, depth + 1);
 			}
 			sb_push(b, ']');
 			return;
@@ -2313,12 +3294,13 @@ static void sb_json (sbuf *b, i64 v, int depth) {
 			int first = 1;
 			sb_push(b, '{');
 			for (i64 i = 0; i < len; i++) {
-				if (any_is_nan(mem[i]) && any_to_tag(mem[i], i64) == IS_FUN) continue;
+				i64 val = sub_val(mem, i);
+				if (any_is_nan(val) && any_to_tag(val, i64) == IS_FUN) continue;
 				if (!first) sb_push(b, ',');
 				first = 0;
-				sb_json_str(b, sub_keys(mem)[i]);
+				sb_json_str(b, sub_key(mem, i));
 				sb_push(b, ':');
-				sb_json(b, mem[i], depth + 1);
+				sb_json(b, val, depth + 1);
 			}
 			sb_push(b, '}');
 			return;
@@ -2441,7 +3423,7 @@ i64 typ_str_join (i64 arc, p64 arv) {
 		sep = mem_to_get(sobj, s32);
 		seplen = len_to_get(sobj, i64);
 	}
-	p64 arr = any_to_obj(arv[0], 0);
+	p64 arr = any_to_plain(arv[0]);
 	i64 n = len_to_get(arr, i64);
 	p64 items = mem_to_get(arr, p64);
 	sbuf b = {0};
@@ -3196,7 +4178,15 @@ static void typ_dec_fixed (i64 v, int digits, sbuf *b) {
 }
 
 i64 typ_num_toFixed (i64 arc, p64 arv) {
-	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
+	if (arc < 1) return IS_NIL;
+	if (any_is_flt(arv[0])) {
+		i64 digits = 0;
+		if (!typ_index(arc, arv, 1, 0, &digits) || digits < 0 || digits > 100) return IS_NIL;
+		char buf[160];
+		snprintf(buf, sizeof(buf), "%.*f", (int)digits, flt_to_val(arv[0]));
+		return mkcstr(buf);
+	}
+	if (any_is_nan(arv[0])) return IS_NIL;
 	i64 digits = 0;
 	if (!typ_index(arc, arv, 1, 0, &digits) || digits < 0 || digits > 100) return IS_NIL;
 	char m[32];

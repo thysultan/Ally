@@ -1,0 +1,35 @@
+import sys as {console}
+
+// calls to a function with flt or int parameters pass those raw, converted as the function converts them
+fun mix flt a, int b, c {
+	return flt.toFixed(a, 4) + ' ' + b + ' ' + c
+}
+console.print(mix(0.01, 7, 'x'))
+console.print(mix(1, 2.9, null))
+console.print(mix(1.5e3, -2.9, [1]))
+console.print(mix(null, null, 1))
+console.print(mix('2.5', '3', 2))
+int big = 9223372036854775807
+console.print(mix(big, big, 0))
+flt third = 1 / 3.0
+console.print(third)
+console.print(mix(third * 3, big - 1, 0))
+
+// too few or too many arguments take the general call
+console.print(mix(1, 2))
+console.print(mix(1, 2, 3, 4))
+
+// recursion through the raw entry
+fun fib int n {
+	if n < 2 { return n }
+	return fib(n - 1) + fib(n - 2)
+}
+console.print(fib(20))
+
+// the global rebound to another function is called instead
+fun scale flt x {
+	return x * 2
+}
+console.print(scale(1.25))
+scale = fun (x) { return 'other ' + x }
+console.print(scale(1.25))

@@ -1,0 +1,38 @@
+// the same program with the per-point coordinates and iteration state as flt (64-bit floats) and the counters and bits
+// as int (64-bit integers); the scaling is written 2.0 * x since an int divided by an int truncates, as in C
+import sys as {console}
+
+int N = 1000
+
+// the reference program writes a PBM bitmap; this prints a checksum of its bytes instead
+int sum = 0
+int bytes = 0
+for int y = 0, y < N, y++ {
+	flt ci = 2.0 * y / N - 1
+	int bits = 0
+	int bit = 128
+	for int x = 0, x < N, x++ {
+		flt cr = 2.0 * x / N - 1.5
+		flt zr = 0
+		flt zi = 0
+		flt tr = 0
+		flt ti = 0
+		int i = 0
+		while i < 50 && tr + ti <= 4 {
+			zi = 2 * zr * zi + ci
+			zr = tr - ti + cr
+			tr = zr * zr
+			ti = zi * zi
+			i++
+		}
+		if tr + ti <= 4 { bits = bits | bit }
+		bit = bit >> 1
+		if bit == 0 || x == N - 1 {
+			sum = (sum * 31 + bits) % 1000000007
+			bytes++
+			bits = 0
+			bit = 128
+		}
+	}
+}
+console.print(bytes, sum)

@@ -1,0 +1,14 @@
+import sys as {console}
+def Point (flt px) {
+	flt py = px * 2
+	fun get { return px + py }
+	fun bump { px += 1 }
+}
+var q = Point(1.5)
+console.print(q.get(), q.px, q.py)
+q.bump()
+console.print(q.get(), q.px)
+q.px = 10
+console.print(q.get(), q.px)
+q.px += 1
+console.print(q.get(), q.px)

@@ -1,0 +1,49 @@
+import sys as {console}
+
+dec calls = 0
+
+fun counts {
+	calls++
+	dec z = 100
+	for dec i = 0, i < 5, i++ { }
+}
+
+fun loops {
+	for dec n = 0, n < 4, n++ { counts() }
+}
+
+fun keeps {
+	dec c = 7
+	dec s = 0
+	for dec n = 0, n < 3, n++ {
+		dec q = 1
+		counts()
+		s += q
+	}
+	dec t = 0
+	if c > 1 {
+		dec r = 2
+		counts()
+		t = r
+	} else {
+		dec r = 5
+		t = r
+	}
+	dec k = 0
+	do {
+		dec w = 2
+		counts()
+		k += w
+	} while k < 6
+	return [c, s, t, k]
+}
+
+loops()
+console.print(calls)
+console.print(keeps())
+dec outer = 0
+for dec i = 0, i < 3, i++ {
+	counts()
+	outer++
+}
+console.print(outer, calls)

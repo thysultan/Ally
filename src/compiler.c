@@ -1,3 +1,5 @@
+#include <ctype.h>
+#include <stdlib.h>
 /* Code generator: walks the parsed AST and emits C source text. */
 #include <inttypes.h>
 #include <math.h>
@@ -139,14 +141,104 @@ static Text *compile_imports (int64_t value, NodeList *child, Node *frame, int64
 static Text *compile_imports_binding (int64_t value, Node *child, Node *frame, int64_t stack);
 static Text *compile_export (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
 static Text *compile_assemble (Text *body);
+static int frame_has (Node *node, int64_t token);
+static int flt_in_object (Node *child, Node *frame);
+static int is_flt_expr (Node *n);
+static Text *compile_fast_block (int64_t value, NodeList *entries, size_t start, Node *frame, int64_t stack);
+static size_t fast_suffix (NodeList *entries, Node *frame);
+static int vl_prefix (Node *n);
+/* while generating the fast copy of a versioned loop where its iteration has written nothing yet, the
+   label number that restarts the iteration in the general copy; else -1 */
+static int64_t vl_exit = -1;
+/* the loads a fast copy's blocks take once before it runs: nothing in it learns, so they hold */
+static Buf vl_loads;
+static Node *vl_body, *vl_loop;
+static int64_t vl_body_exit = -1;
+static int vl_invariant (Node *n);
+
+/* functions whose parameters are all flt and whose body is one return of arithmetic on them get a typed
+   C twin, funN_f, taking and returning double; calls to the global they are bound to use it directly */
+#define TYPED_MAX 256
+static Node *typed_node[TYPED_MAX];
+static int64_t typed_name[TYPED_MAX], typed_params[TYPED_MAX], typed_slot[TYPED_MAX];
+static int typed_count;
+static int64_t flt_tmp;
+
+/* the object literal whose entries are being compiled when it is sealed (lit_sealable), else NULL */
+static Node *lit_seal;
+/* that literal's field capacity: its keys start at this position of its memory */
+static int64_t lit_cap;
+/* how many loops of the function being compiled enclose the code being compiled */
+static int loop_nest;
+static int lit_sealable (Node *lit);
+static int lit_raw_entry (NodeList *operands);
+static int frame_on_stack (int64_t kind, Node *child);
+
+/* A function whose parameters are plain names, some of them flt or int, gets a second entry, funN_r,
+   taking those raw in its argument area. A call to the global it is bound to checks that the global still
+   holds it, then passes them raw, converted at the call as the function would convert them. */
+static Node *direct_node[TYPED_MAX];
+static int64_t direct_name[TYPED_MAX], direct_slot[TYPED_MAX];
+static int direct_count;
+/* the parameters of the function compiling with a raw entry, and the arguments of the call compiling to
+   one with the kind of each parameter (token_float, token_integer or 0) */
+static Node *direct_params, *direct_args;
+static int64_t direct_kind[8];
+static int direct_pending, direct_hits;
+static int direct_ok (Node *fn);
+static Text *direct_arg (int64_t value, Node *arg, int64_t kind, Node *frame, int64_t stack, int64_t index);
+/* the operands of an operator whose value is discarded (a statement other than the last of its block,
+   or any statement of a loop body, whose value the loop does not produce), and the loop body compiling */
+static NodeList *discarded_op;
+static Node *loop_body;
+
+static void discard (Node *n) {
+	if (n && n->token == token_expression && n->value == token_operator && n->child_kind == CHILD_NODES) discarded_op = n->child.nodes;
+}
+static Node *typed_body (Node *fn);
+static Text *compile_typed (Node *fn, Node *expr, int64_t name);
 
 /* ------------------------------------------------------------------ program and dispatch */
 
 /* The body of main, kept for compile_part */
 static Text *state_body;
 
+/* the position object literals give each key, when they all give it the same one, which fast copies
+   take as a constant once a check before them finds it learned */
+#define PREDICT_KEYS 512
+static Text *predict_name[PREDICT_KEYS];
+static int64_t predict_pos[PREDICT_KEYS];
+static int predict_n;
+
+static void predict_collect (Node *n) {
+	if (!n) return;
+	if (n->token == token_subroutine && n->types == token_subroutine && !n->frame_name && n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) {
+			Node *e = n->child.nodes->items[i];
+			Node *x = e && e->token == token_expression && e->child_kind == CHILD_NODES && e->child.nodes ? nodes_get(e->child.nodes, 0) : NULL;
+			if (!x || x->token != token_identifier || !x->types || x->child_kind != CHILD_STR) continue;
+			int k = 0;
+			while (k < predict_n && !text_equal(predict_name[k], x->child.str)) k++;
+			if (k == predict_n) {
+				if (predict_n == PREDICT_KEYS) continue;
+				predict_name[predict_n] = x->child.str;
+				predict_pos[predict_n++] = x->index;
+			} else if (predict_pos[k] != x->index) {
+				predict_pos[k] = -1;
+			}
+		}
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) for (size_t i = 0; i < n->child.nodes->length; i++) predict_collect(n->child.nodes->items[i]);
+}
+
+static int64_t predict_key (Text *name) {
+	for (int k = 0; k < predict_n; k++) if (text_equal(predict_name[k], name)) return predict_pos[k];
+	return -1;
+}
+
 Text *compile_program (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	(void)frame;
+	predict_collect(child);
 	if (!state_stack) state_stack = texts_new();
 	Text *body = compile_dispatch(value, child, NULL, stack, index);
 	state_count += node_req(child)->count;
@@ -252,7 +344,7 @@ static Text *compile_identifier (int64_t value, Node *child, Node *frame, int64_
 	if (child->self) {
 		Buf buf = buf_new();
 		put_text(&buf, compile_identifier_iterator(child));
-		put(&buf, "rax=sub_to_any(pax);");
+		put(&buf, "sub_close(pax);rax=sub_to_any(pax);");
 		return finish(&buf);
 	}
 	Buf buf = buf_new();
@@ -308,6 +400,25 @@ static Text *compile_identifier_prologue (int64_t value, Node *child, Node *fram
 	return finish(&buf);
 }
 
+/* a flt variable that is a field of an object frame (a def or a literal) holds a value like any field,
+   since the object is read by key from outside; other flt variables hold raw f64 bits */
+static int flt_in_object (Node *child, Node *frame) {
+	if (child->global) return 0;
+	Node *scope = child->frame ? child->frame : frame;
+	Node *target = child->target ? child->target : scope;
+	return target && target->types == token_subroutine;
+}
+
+/* the global slot ars[N] an identifier lives in, as compile_identifier_prologue addresses it, or -1 */
+static int64_t ident_global_slot (Node *child, Node *frame) {
+	if (child->global) return child->value;
+	Node *scope = child->frame ? child->frame : frame;
+	Node *target = child->target ? child->target : scope;
+	if (target && target->types) return -1;
+	if ((scope && scope->state) || child->state) return -1;
+	return child->value;
+}
+
 static Text *compile_identifier_epilogue (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	(void)stack;
 	if (child->types) {
@@ -318,10 +429,19 @@ static Text *compile_identifier_epilogue (int64_t value, Node *child, Node *fram
 				return compile_identifier_iterable(child, index);
 			}
 			Node *scope = child->frame ? child->frame : frame;
-			return compile_identifier_property(child, child->target ? child->target : scope);
+			Text *store = compile_identifier_property(child, child->target ? child->target : scope);
+			if (child->declared != token_float && child->declared != token_integer) return store;
+			Buf buf = buf_new();
+			put(&buf, child->declared == token_float ? "rax=any_to_cast(rax,4);" : "rax=any_to_cast(rax,9);");
+			put_text(&buf, store);
+			return finish(&buf);
 		}
+		if (child->declared == token_float) return text_ascii("*pax=f64_to_bits(any_to_f64(rax));");
+		if (child->declared == token_integer) return text_ascii("*pax=any_to_int(rax);");
 		return text_ascii("*pax=rax;");
 	}
+	if (child->declared == token_float && !flt_in_object(child, frame)) return text_ascii("rax=flt_to_any(bits_to_f64(*pax));");
+	if (child->declared == token_integer && !flt_in_object(child, frame)) return text_ascii("rax=int_to_any(*pax);");
 	return text_ascii("rax=*pax;");
 }
 
@@ -356,9 +476,9 @@ static Text *compile_identifier_property (Node *child, Node *target) {
 	if (text_eq(name, "super")) put(&buf, "rax=_sup;");
 	put(&buf, "*pax=rax;");
 	put_text(&buf, compile_key(name));
-	if (target && target->frame_name) {
+	if (target && (target->frame_name || target == lit_seal)) {
 		put(&buf, "pax[");
-		put_i64(&buf, target->frame_keys);
+		put_i64(&buf, target->frame_name ? target->frame_keys : lit_cap);
 		put(&buf, "]=rax;");
 	} else {
 		put(&buf, "pax[sub_cap(art)]=rax;");
@@ -392,7 +512,27 @@ static Text *compile_literal (int64_t value, Node *child, Node *frame, int64_t s
 		case token_function: {
 			int64_t name = (int64_t)state_stack->length;
 			texts_push(state_stack, text_ascii(""));
+			int direct = direct_count < TYPED_MAX && direct_ok(child);
+			direct_pending = direct;
 			Text *body = compile_function_iterator(child->types, child, frame, 0, index, name);
+			if (direct) {
+				direct_node[direct_count] = child;
+				direct_name[direct_count] = name;
+				direct_slot[direct_count] = -1;
+				direct_count++;
+			}
+			Node *typed = typed_count < TYPED_MAX ? typed_body(child) : NULL;
+			if (typed) {
+				Buf both = buf_new();
+				put_text(&both, body);
+				put_text(&both, compile_typed(child, typed, name));
+				body = finish(&both);
+				typed_node[typed_count] = child;
+				typed_name[typed_count] = name;
+				typed_params[typed_count] = (int64_t)child->child.nodes->items[0]->child.nodes->length;
+				typed_slot[typed_count] = -1;
+				typed_count++;
+			}
 			state_stack->items[name] = body;
 			return compile_function(child, name);
 		}
@@ -526,11 +666,17 @@ static int64_t state_try_depth;
 static const char *const local_registers = "i64 rax=0;p64 pax=0;i08 eax=0;";
 
 static Text *compile_function_iterator (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index, int64_t name) {
+	int direct = direct_pending;
+	direct_pending = 0;
+	Node *outer_params = direct_params;
+	direct_params = direct ? child->child.nodes->items[0] : NULL;
 	int outer_try = state_try;
 	int64_t outer_depth = state_try_depth;
+	int outer_nest = loop_nest;
 	state_try = 0;
 	state_try_depth = 0;
 	state_function_depth++;
+	loop_nest = 0;
 	Buf buf = buf_new();
 	if (value == token_subroutine && child->superclass) {
 		put(&buf, "{");
@@ -541,7 +687,7 @@ static Text *compile_function_iterator (int64_t value, Node *child, Node *frame,
 		put_text(&buf, compile_children_iterator(value, child, stack));
 		put(&buf, "fun_to_set(rbp,&fun");
 		put_i64(&buf, name);
-		put(&buf, ");any_to_ext(rbp,_sup);rax=sub_to_any(rbp);}}");
+		put(&buf, ");any_to_ext(rbp,_sup);sub_close(rbp);rax=sub_to_any(rbp);}}");
 	} else {
 		put_text(&buf, compile_children(value, child, frame, stack, child->count));
 		if (value == token_subroutine) {
@@ -553,14 +699,33 @@ static Text *compile_function_iterator (int64_t value, Node *child, Node *frame,
 	put(&buf, "}while(0);return rax;}");
 	state_function_depth--;
 	Buf head = buf_new();
-	put(&head, "static i64 fun");
-	put_i64(&head, name);
-	put(&head, "(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);");
+	if (direct) {
+		put(&head, "static inline __attribute__((always_inline)) i64 fun");
+		put_i64(&head, name);
+		put(&head, "_b(i64 arc,p64 arv,p64 art,i64 _raw){art=env_to_get(art,p64);");
+	} else {
+		put(&head, "static i64 fun");
+		put_i64(&head, name);
+		put(&head, "(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);");
+	}
 	if (!state_try) put(&head, local_registers);
 	put(&head, "do{");
 	put_text(&head, finish(&buf));
+	if (direct) {
+		const char *entry[2] = {"", "_r"};
+		for (int raw = 0; raw < 2; raw++) {
+			put(&head, "static i64 fun");
+			put_i64(&head, name);
+			put(&head, entry[raw]);
+			put(&head, "(i64 arc,p64 arv,p64 art){return fun");
+			put_i64(&head, name);
+			put(&head, raw ? "_b(arc,arv,art,1);}" : "_b(arc,arv,art,0);}");
+		}
+	}
+	direct_params = outer_params;
 	state_try |= outer_try;
 	state_try_depth = outer_depth;
+	loop_nest = outer_nest;
 	return finish(&head);
 }
 
@@ -572,12 +737,85 @@ static Text *compile_children (int64_t value, Node *child, Node *frame, int64_t 
 		? max_i64(child->index, stack) + index
 		: stack;
 	Buf buf = buf_new();
-	put_text(&buf, compile_children_prologue(value, child, stack, index));
+	Node *outer_seal = lit_seal;
+	Node *seal = value == token_subroutine && lit_sealable(child) ? child : NULL;
+	if (seal) {
+		put(&buf, "i64 rsi=0;i64 rdi=");
+		put_i64(&buf, index);
+		put(&buf, ";p64 rsp;p64 rbp=sub_lit_new(rdi,&rsp);env_to_set(rbp,art);p64 art=rbp;");
+	} else {
+		put_text(&buf, compile_children_prologue(value, child, stack, index));
+	}
+	int64_t outer_cap = lit_cap;
+	lit_seal = seal;
+	lit_cap = index < 2 ? 2 : index;
 	put(&buf, "{");
 	put_text(&buf, compile_children_iterator(value, child, next));
-	put_text(&buf, compile_children_epilogue(value, child));
+	if (lit_seal) {
+		int64_t k = flt_tmp++;
+		put(&buf, "env_to_set(rbp,0);static i64 _ls");
+		put_i64(&buf, k);
+		put(&buf, ";rbp[0]=_ls");
+		put_i64(&buf, k);
+		put(&buf, "?_ls");
+		put_i64(&buf, k);
+		put(&buf, ":(_ls");
+		put_i64(&buf, k);
+		put(&buf, "=sub_shape_new(rbp));rax=sub_to_any(rbp);");
+	} else {
+		put_text(&buf, compile_children_epilogue(value, child));
+	}
+	lit_seal = outer_seal;
+	lit_cap = outer_cap;
 	put(&buf, "}");
 	return finish(&buf);
+}
+
+/* the name of an object literal entry `name: value`, or NULL for any other entry */
+static Text *lit_entry_name (Node *e) {
+	if (!e || e->token != token_expression || e->value != token_operator || e->props != token_initialize) return NULL;
+	if (e->child_kind != CHILD_NODES || !e->child.nodes || e->child.nodes->length != 2) return NULL;
+	Node *l = e->child.nodes->items[0];
+	if (!l || l->token != token_identifier || l->child_kind != CHILD_STR || !l->types) return NULL;
+	if (l->declared == token_float || l->declared == token_integer) return NULL;
+	return l->child.str;
+}
+
+static int node_mentions (Node *n, Text *name) {
+	if (!n) return 0;
+	if (n->child_kind == CHILD_STR) return n->token == token_identifier && text_equal(n->child.str, name);
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) if (node_mentions(n->child.nodes->items[i], name)) return 1;
+	}
+	return 0;
+}
+
+/* An object literal built on the heap from only distinct `name: value` entries and no inner functions
+   always has the same keys, so its shape is interned once and set as it is built */
+static int lit_sealable (Node *lit) {
+	if (lit->types != token_subroutine || lit->frame_name || lit->child_kind != CHILD_NODES || !lit->child.nodes) return 0;
+	if (frame_on_stack(token_subroutine, lit) || frame_has(lit, token_function)) return 0;
+	NodeList *entries = lit->child.nodes;
+	if (!entries->length) return 0;
+	for (size_t i = 0; i < entries->length; i++) {
+		Text *name = lit_entry_name(entries->items[i]);
+		if (!name) return 0;
+		for (size_t j = 0; j < i; j++) if (text_equal(lit_entry_name(entries->items[j]), name)) return 0;
+	}
+	return 1;
+}
+
+/* whether a sealed literal's entry holds its value as raw f64 bits: a flt value no other entry reads by name */
+static int lit_raw_entry (NodeList *operands) {
+	NodeList *entries = lit_seal->child.nodes;
+	Node *e = NULL;
+	for (size_t i = 0; i < entries->length; i++) if (entries->items[i]->child.nodes == operands) e = entries->items[i];
+	Text *name = lit_entry_name(e);
+	if (!name || !is_flt_expr(operands->items[1])) return 0;
+	for (size_t i = 0; i < entries->length; i++) {
+		if (entries->items[i] != e && node_mentions(entries->items[i]->child.nodes->items[1], name)) return 0;
+	}
+	return 1;
 }
 
 /* whether a parameter list destructures an argument into several names */
@@ -643,7 +881,10 @@ static Text *compile_children_epilogue (int64_t value, Node *child) {
 				put(&buf, ");env_to_set(rbp,art);rbp=frame_to_heap(rbp);rax=sub_to_any(rbp);");
 				return finish(&buf);
 			}
-			return frame_on_stack(token_subroutine, child) ? text_ascii("rbp=frame_to_heap(rbp);rax=sub_to_any(rbp);") : text_ascii("rax=sub_to_any(rbp);");
+			if (frame_on_stack(token_subroutine, child)) return text_ascii("rbp=frame_to_heap(rbp);rax=sub_to_any(rbp);");
+			/* inner functions address its fields by position, so they never hold a raw f64 */
+			/* without them its environment is not needed once built, and header word 0 holds its shape */
+			return frame_has(child, token_function) ? text_ascii("sub_close(rbp);rax=sub_to_any(rbp);") : text_ascii("env_to_set(rbp,0);rax=sub_to_any(rbp);");
 		case token_membership:
 			return child->types ? text_ascii("rax=mem_to_any(rbp);") : text_ascii("");
 		default:
@@ -655,10 +896,25 @@ static Text *compile_children_iterator (int64_t value, Node *child, int64_t stac
 	Buf buf = buf_new();
 	put(&buf, "{");
 	NodeList *entries = nodes_req(child);
+	int in_loop = child == loop_body;
+	size_t fast = in_loop && value != token_parameters && value != token_membership && child->types != token_subroutine
+		? fast_suffix(entries, child) : entries->length;
+	int64_t exit = in_loop && child == vl_body ? vl_body_exit : -1;
 	for (size_t i = 0; i < entries->length; i++) {
+		Node *entry = entries->items[i];
+		if (i == fast) {
+			vl_exit = exit;
+			put_text(&buf, compile_fast_block(value, entries, i, child, stack));
+			vl_exit = -1;
+			break;
+		}
+		if (in_loop || i + 1 < entries->length) discard(entry);
+		if (exit >= 0 && !vl_prefix(entry)) exit = -1;
+		vl_exit = exit;
 		put(&buf, "{");
-		put_text(&buf, compile_children_dispatch(value, entries->items[i], child, stack, (int64_t)i));
+		put_text(&buf, compile_children_dispatch(value, entry, child, stack, (int64_t)i));
 		put(&buf, "}");
+		vl_exit = -1;
 	}
 	put(&buf, "}");
 	return finish(&buf);
@@ -693,11 +949,33 @@ static Text *compile_children_dispatch (int64_t value, Node *child, Node *frame,
 				put_i64(&buf, index);
 				put(&buf, "]:null;");
 			}
+			if (frame == direct_params && (child->declared == token_float || child->declared == token_integer)) {
+				put(&buf, "if(_raw){");
+				put_text(&buf, compile_identifier_prologue(0, child, frame, stack, child->index));
+				put(&buf, "*pax=agv[");
+				put_i64(&buf, index);
+				put(&buf, "];}else{");
+				put_text(&buf, compile_dispatch(value, child, frame, stack, index));
+				put(&buf, "}");
+				return finish(&buf);
+			}
 			put_text(&buf, compile_dispatch(value, child, frame, stack, index));
 			return finish(&buf);
 		}
 		case token_membership: {
 			Buf buf = buf_new();
+			if (frame == direct_args && index < 8 && direct_kind[index]) {
+				Node *outer_args = direct_args;
+				direct_args = NULL;
+				put(&buf, "{rsp[");
+				put_i64(&buf, index);
+				put(&buf, "]=");
+				put_text(&buf, direct_arg(value, child, direct_kind[index], frame, stack, index));
+				put(&buf, ";}");
+				direct_args = outer_args;
+				direct_hits++;
+				return finish(&buf);
+			}
 			put(&buf, "{");
 			put_text(&buf, compile_dispatch(value, child, frame, stack, index));
 			put(&buf, "}");
@@ -826,10 +1104,13 @@ static Text *compile_children_allocate (int64_t value, Node *child, int64_t inde
 				}
 			} else {
 				put(&buf, ";p64 rbp=new_to_get(0,8);");
+				/* a literal of only spreads still sets its own rsp, which must not be an enclosing call's */
 				if (index) {
 					put(&buf, value == token_subroutine
 						? "p64 rsp=new_to_get(rdi*2,8);mem_to_set(rbp,rsp);"
 						: "p64 rsp=new_to_get(rdi*1,8);mem_to_set(rbp,rsp);");
+				} else {
+					put(&buf, "p64 rsp=0;");
 				}
 			}
 			put(&buf, "len_to_set(rbp,rdi);env_to_set(rbp,art);p64 art=rbp;");
@@ -840,7 +1121,7 @@ static Text *compile_children_allocate (int64_t value, Node *child, int64_t inde
 			put(&buf, "i64 rsi=0;i64 rdi=");
 			put_i64(&buf, index);
 			put(&buf, ";p64 rbp=new_to_get(0,8);");
-			if (index) put(&buf, "p64 rsp=new_to_get(rdi*1,8);mem_to_set(rbp,rsp);");
+			put(&buf, index ? "p64 rsp=new_to_get(rdi*1,8);mem_to_set(rbp,rsp);" : "p64 rsp=0;");
 			put(&buf, "len_to_set(rbp,rdi);");
 			return finish(&buf);
 		}
@@ -1039,6 +1320,10 @@ static const TypeMethod type_methods[] = {
 	{token_decimal, "toEngineering", "typ_num_toEngineering"},
 	{token_decimal, "format", "typ_num_format"},
 	{token_decimal, "fromString", "typ_num_fromString"},
+	{token_float, "toFixed", "typ_num_toFixed"},
+	{token_float, "toString", "typ_num_toString"},
+	{token_float, "isNaN", "typ_num_isNaN"},
+	{token_float, "isFinite", "typ_num_isFinite"},
 };
 
 static const TypeMethod type_properties[] = {
@@ -1069,6 +1354,8 @@ const char *type_property (int64_t type, Text *name) {
 const char *type_name (int64_t type) {
 	switch (type) {
 		case token_decimal: return "dec";
+		case token_float: return "flt";
+		case token_integer: return "int";
 		case token_nil: return "nil";
 		case token_string: return "str";
 		case token_object: return "obj";
@@ -1092,17 +1379,2462 @@ static Text *compile_method (Node *method, Node *args, Node *frame, int64_t stac
 	return finish(&buf);
 }
 
+static int is_flt_id (Node *n) {
+	return n && n->token == token_identifier && n->declared == token_float;
+}
+
+static Node *flt_sqrt_arg (Node *n) {
+	if (!n || n->token != token_expression || n->value != token_operator || n->props != token_expression) return NULL;
+	Node *callee = nodes_get(n->child.nodes, 0);
+	Node *args = nodes_get(n->child.nodes, 1);
+	if (!callee || !args || !args->child.nodes || args->child.nodes->length != 1) return NULL;
+	if (callee->token != token_expression || callee->value != token_operator || callee->props != token_properties) return NULL;
+	Node *obj = nodes_get(callee->child.nodes, 0);
+	Node *prop = nodes_get(callee->child.nodes, 1);
+	if (!obj || !prop || obj->token != token_identifier || prop->token != token_identifier) return NULL;
+	if (obj->props != TOKEN_H4('m','a','t','h') || prop->props != TOKEN_H4('s','q','r','t')) return NULL;
+	return nodes_get(args->child.nodes, 0);
+}
+
+static int flt_is_number (Node *n) {
+	if (!n || (n->token != token_literal && n->token != token_operator)) return 0;
+	int64_t kind = n->token == token_operator ? n->props : n->value;
+	if (kind == token_identifier || kind == token_variable) kind = n->props;
+	return kind == token_number;
+}
+
+/* an expression without side effects, so a fast path's generic fallback may evaluate it again */
+static int flt_pure (Node *n) {
+	if (!n) return 0;
+	if (n->token == token_identifier) return 1;
+	if (flt_is_number(n)) return 1;
+	if (n->token != token_expression || n->child_kind != CHILD_NODES || !n->child.nodes) return 0;
+	if (n->value != token_operator) return n->child.nodes->length == 1 && flt_pure(n->child.nodes->items[0]);
+	Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
+	switch (n->props) {
+		case token_addition:
+		case token_subtract:
+		case token_multiply:
+		case token_division:
+		case token_membership:
+			return flt_pure(lhs) && flt_pure(rhs);
+		case token_properties:
+			return flt_pure(lhs) && rhs && rhs->token == token_identifier;
+		default: {
+			Node *sq = flt_sqrt_arg(n);
+			return sq && flt_pure(sq);
+		}
+	}
+}
+
+/* functions whose parameters are all flt and whose body is one return of arithmetic on them get a typed
+   C twin, funN_f, taking and returning double; calls to the global they are bound to use it directly */
+
+static int typed_find_node (Node *n) {
+	for (int i = 0; i < typed_count; i++) if (typed_node[i] == n) return i;
+	return -1;
+}
+
+static int typed_find_slot (int64_t slot) {
+	for (int i = typed_count - 1; i >= 0; i--) if (typed_slot[i] == slot) return i;
+	return -1;
+}
+
+static int typed_param_ref (Node *n, Node *params) {
+	if (!n || n->token != token_identifier || n->global || n->declared != token_float) return 0;
+	for (size_t i = 0; i < params->child.nodes->length; i++) {
+		Node *p = params->child.nodes->items[i];
+		if (p->props == n->props && p->index == n->index) return 1;
+	}
+	return 0;
+}
+
+static int typed_expr_ok (Node *n, Node *params) {
+	if (!n) return 0;
+	if (n->token == token_identifier) return typed_param_ref(n, params);
+	if (flt_is_number(n)) return n->literal_exact != 2;
+	if (n->token != token_expression || n->child_kind != CHILD_NODES || !n->child.nodes) return 0;
+	if (n->value != token_operator) return n->child.nodes->length == 1 && typed_expr_ok(n->child.nodes->items[0], params);
+	switch (n->props) {
+		case token_addition:
+		case token_subtract:
+		case token_multiply:
+		case token_division:
+			return typed_expr_ok(nodes_get(n->child.nodes, 0), params) && typed_expr_ok(nodes_get(n->child.nodes, 1), params);
+		default:
+			return 0;
+	}
+}
+
+/* the returned expression when fn qualifies for a typed twin, else NULL */
+static Node *typed_body (Node *fn) {
+	if (!fn || fn->superclass || fn->child_kind != CHILD_NODES || !fn->child.nodes || fn->child.nodes->length != 2) return NULL;
+	Node *params = fn->child.nodes->items[0], *body = fn->child.nodes->items[1];
+	if (!params || params->token != token_expression || params->props != token_parameters) return NULL;
+	if (params->child_kind != CHILD_NODES || !params->child.nodes || params->child.nodes->length > 8) return NULL;
+	for (size_t i = 0; i < params->child.nodes->length; i++) {
+		Node *p = params->child.nodes->items[i];
+		if (!p || p->token != token_identifier || p->declared != token_float) return NULL;
+	}
+	if (!body || body->child_kind != CHILD_NODES || !body->child.nodes || body->child.nodes->length != 1) return NULL;
+	Node *ret = body->child.nodes->items[0];
+	if (!ret || ret->token != token_statement || ret->value != token_return) return NULL;
+	if (ret->child_kind != CHILD_NODES || !ret->child.nodes || ret->child.nodes->length != 1) return NULL;
+	Node *expr = ret->child.nodes->items[0];
+	return typed_expr_ok(expr, params) ? expr : NULL;
+}
+
+static Text *compile_flt_expr (Node *n, Node *frame, int64_t stack, int64_t index);
+
+static Text *compile_typed (Node *fn, Node *expr, int64_t name) {
+	Node *params = fn->child.nodes->items[0];
+	size_t count = params->child.nodes->length;
+	Buf buf = buf_new();
+	put(&buf, "static f64 fun");
+	put_i64(&buf, name);
+	put(&buf, "_f(");
+	for (size_t i = 0; i < count; i++) {
+		if (i) put(&buf, ",");
+		put(&buf, "f64 a");
+		put_i64(&buf, (int64_t)i);
+	}
+	if (!count) put(&buf, "void");
+	put(&buf, "){i64 arv[");
+	put_i64(&buf, count ? (int64_t)count : 1);
+	put(&buf, "];p64 pax=0;(void)pax;");
+	for (size_t i = 0; i < count; i++) {
+		put(&buf, "arv[");
+		put_i64(&buf, (int64_t)i);
+		put(&buf, "]=f64_to_bits(a");
+		put_i64(&buf, (int64_t)i);
+		put(&buf, ");");
+	}
+	put(&buf, "return ");
+	put_text(&buf, compile_flt_expr(expr, fn, 0, 0));
+	put(&buf, ";}");
+	return finish(&buf);
+}
+
+/* the key node of a plain property access obj.key (read or assignment target), else NULL */
+static Node *flt_field_key (Node *n) {
+	if (!n || n->token != token_expression || n->value != token_operator) return NULL;
+	if (n->props != token_properties && n->props != token_assignment_properties) return NULL;
+	if (n->child_kind != CHILD_NODES || !n->child.nodes || n->child.nodes->length != 2) return NULL;
+	Node *key = n->child.nodes->items[1];
+	if (!key || key->token != token_identifier || key->child_kind != CHILD_STR) return NULL;
+	return key;
+}
+
+/* the index node of a single-index element access arr[i] (read or assignment target), else NULL */
+static Node *flt_element_index (Node *n) {
+	if (!n || n->token != token_expression || n->value != token_operator) return NULL;
+	if (n->props != token_membership && n->props != token_assignment_membership) return NULL;
+	if (n->child_kind != CHILD_NODES || !n->child.nodes || n->child.nodes->length != 2) return NULL;
+	Node *idx = n->child.nodes->items[1];
+	if (!idx) return NULL;
+	if (idx->token == token_identifier || idx->token == token_literal) return idx;
+	if (idx->token == token_expression && idx->value == token_operator && (idx->props == token_addition
+			|| idx->props == token_subtract || idx->props == token_multiply)) return idx;
+	return NULL;
+}
+
+/* ------------------------------------------------------------------ fast blocks
+
+   The statements at the end of a loop body that only assign flt locals and object fields from flt
+   arithmetic (field reads, typed calls, math.sqrt) are compiled twice. Before them, one check per object
+   (its shape) and per guarded call (math is the math module, a typed global still holds its function)
+   picks the copy that loads and stores each field directly at the position learned for that shape;
+   otherwise the general copy runs and then learns the shapes and positions. The direct copy calls no
+   user code, so no shape can change while it runs, and nothing else sees the flt locals it uses: it holds
+   them in C locals, loaded before it and stored back after, so its field stores do not reload them.
+
+   Inside a loop that calls nothing but math.sqrt, assigns no global and writes no sqrt key, math.sqrt
+   cannot change, so the outermost such loop checks it once before it runs and its blocks read that. */
+
+#define FAST_OBJS 8
+#define FAST_KEYS 32
+static int fast_on;
+static int64_t fast_id, fast_counter;
+/* each block's learned shapes and positions live at file level, so every copy of a block shares them */
+#define FAST_BLOCKS 512
+static NodeList *fast_block_list[FAST_BLOCKS];
+static size_t fast_block_at[FAST_BLOCKS];
+static int64_t fast_block_name[FAST_BLOCKS];
+static int fast_nblocks;
+static Buf fast_statics;
+/* each chain link's last shape and position, shared by every copy of its block like the above: a link
+   is its function, the code of the chain before it, and its key */
+#define FAST_LINKS 1024
+static Node *fast_link_frame[FAST_LINKS];
+static Text *fast_link_prefix[FAST_LINKS], *fast_link_key[FAST_LINKS];
+static int fast_nlinks;
+/* the exit of the versioned loop whose fast copy is being built, where a link that misses goes; else -1 */
+static int64_t fast_link_exit = -1;
+
+static Text *fast_obj[FAST_OBJS];
+static Node *fast_obj_node[FAST_OBJS];
+static int fast_nobj;
+static Text *fast_key[FAST_KEYS];
+static int fast_key_obj[FAST_KEYS];
+/* in a fast copy, the position a key is read at as a constant, else -1 */
+static int64_t fast_key_const[FAST_KEYS];
+static int fast_nkey;
+static Text *fast_guard[FAST_KEYS];
+static int fast_nguard;
+static Text *fast_local[FAST_KEYS];
+/* fast_local_store: assigned in the block and still visible after it, so stored back */
+static int fast_local_store[FAST_KEYS], fast_local_declared[FAST_KEYS];
+static int fast_nlocal;
+
+static int fast_expr (Node *n);
+
+static int hoist_on, hoist_n;
+static int64_t hoist_counter, hoist_name[FAST_KEYS];
+static Text *hoist_guard[FAST_KEYS];
+static int is_int_expr (Node *n);
+static int int_literal (Node *n, int64_t *out);
+
+static int is_sqrt_key (Node *key) {
+	static Text *sqrt_name;
+	if (!sqrt_name) sqrt_name = text_ascii("sqrt");
+	return !key || key->child_kind != CHILD_STR || text_equal(key->child.str, sqrt_name);
+}
+
+/* whether running n can change what math.sqrt is */
+static int hoist_pure (Node *n) {
+	int64_t v;
+	if (!n) return 1;
+	switch (n->token) {
+		case token_literal: return n->value != token_function && n->props != token_function;
+		case token_identifier:
+		case token_operator: return 1;
+		case token_subroutine: break;
+		case token_statement:
+			if (n->value != token_while && n->value != token_for && n->value != token_if && n->value != token_else) return 0;
+			break;
+		case token_expression:
+			if (n->value != token_operator) break;
+			if (flt_sqrt_arg(n)) {
+				Node *math = nodes_get(nodes_get(n->child.nodes, 0)->child.nodes, 0);
+				return math->global && hoist_pure(flt_sqrt_arg(n));
+			}
+			switch (n->props) {
+				case token_initialize: case token_assignment: case token_assignment_addition:
+				case token_assignment_subtract: case token_assignment_multiply: case token_assignment_division:
+				case token_assignment_modulous: case token_assignment_bitwise_or: case token_assignment_bitwise_xor:
+				case token_assignment_bitwise_and: case token_assignment_shift_arithmetic_left:
+				case token_assignment_shift_arithmetic_right: case token_assignment_shift_logical_left:
+				case token_assignment_shift_logical_right: case token_increment: case token_decrement: {
+					Node *lhs = nodes_get(n->child.nodes, 0);
+					if (!lhs) return 0;
+					if (lhs->token == token_identifier) {
+						if (lhs->global) return 0;
+					} else if (lhs->token == token_expression && lhs->value == token_operator
+							&& (lhs->props == token_membership || lhs->props == token_assignment_membership)) {
+						Node *i = nodes_get(lhs->child.nodes, 1);
+						if (!is_int_expr(i) && !int_literal(i, &v)) return 0;
+					} else if (!flt_field_key(lhs) || is_sqrt_key(flt_field_key(lhs))) {
+						return 0;
+					}
+					break;
+				}
+				case token_separator: case token_addition: case token_subtract: case token_multiply:
+				case token_division: case token_modulous: case token_bitwise_or: case token_bitwise_xor:
+				case token_bitwise_and: case token_bitwise_not: case token_shift_arithmetic_left:
+				case token_shift_arithmetic_right: case token_shift_logical_left: case token_shift_logical_right:
+				case token_less_than: case token_greater_than: case token_equal_less_than: case token_equal_greater_than:
+				case token_compare: case token_uncompare: case token_logical_not: case token_logical_and:
+				case token_logical_or: case token_membership: case token_properties: case token_float:
+				case token_integer:
+				/* assignment targets, checked with their assignment */
+				case token_assignment_membership: case token_assignment_properties:
+					break;
+				default: return 0;
+			}
+			break;
+		default: return 0;
+	}
+	if (n->child_kind != CHILD_NODES || !n->child.nodes) return 1;
+	for (size_t i = 0; i < n->child.nodes->length; i++) if (!hoist_pure(n->child.nodes->items[i])) return 0;
+	return 1;
+}
+
+/* starts hoisting for loop when no enclosing loop does and it fits; 1 when it started */
+static int hoist_begin (Node *loop) {
+	if (hoist_on || !hoist_pure(loop)) return 0;
+	hoist_on = 1;
+	hoist_n = 0;
+	return 1;
+}
+
+/* loop's code behind the checks its blocks hoisted */
+static Text *hoist_end (Text *code) {
+	hoist_on = 0;
+	if (!hoist_n) return code;
+	Buf buf = buf_new();
+	put(&buf, "{");
+	for (int h = 0; h < hoist_n; h++) {
+		put(&buf, "i64 _hs");
+		put_i64(&buf, hoist_name[h]);
+		put(&buf, "=1;{i64 _fg=1;");
+		put_text(&buf, hoist_guard[h]);
+		put(&buf, "_hs");
+		put_i64(&buf, hoist_name[h]);
+		put(&buf, "=_fg;}");
+	}
+	put_text(&buf, code);
+	put(&buf, "}");
+	return finish(&buf);
+}
+
+/* a block's check, read from the hoisted copy while a loop hoists */
+static void fast_add_guard (Text *code);
+static void fast_add_check (Text *code) {
+	int h = 0;
+	if (!hoist_on) {
+		fast_add_guard(code);
+		return;
+	}
+	while (h < hoist_n && !text_equal(hoist_guard[h], code)) h++;
+	if (h == hoist_n) {
+		if (hoist_n == FAST_KEYS) {
+			fast_add_guard(code);
+			return;
+		}
+		hoist_guard[hoist_n] = code;
+		hoist_name[hoist_n++] = hoist_counter++;
+	}
+	Buf buf = buf_new();
+	put(&buf, "if(!_hs");
+	put_i64(&buf, hoist_name[h]);
+	put(&buf, ")_fg=0;");
+	fast_add_guard(finish(&buf));
+}
+
+/* a plain variable, or a chain of named fields from one, like o.a.b, up to 4 links */
+static int fast_chain (Node *n, int links) {
+	if (n && n->token == token_identifier) return 1;
+	return links < 4 && flt_field_key(n) && fast_chain(nodes_get(n->child.nodes, 0), links + 1);
+}
+
+/* a field of a plain variable or of a chain from one */
+static int fast_field (Node *n) {
+	return flt_field_key(n) && fast_chain(nodes_get(n->child.nodes, 0), 0);
+}
+
+/* code leaving in rax the object of a fast field: a variable, or the end of a chain whose every link is
+   read through fast_link, so a broken one leaves null */
+static Text *fast_chain_code (Node *n, Node *frame, int64_t stack, int64_t index) {
+	if (n->token == token_identifier) return compile_dispatch(0, n, frame, stack, index);
+	Text *prefix = fast_chain_code(nodes_get(n->child.nodes, 0), frame, stack, index);
+	int64_t exit = fast_link_exit;
+	fast_link_exit = -1;
+	Text *same = exit < 0 ? prefix : fast_chain_code(nodes_get(n->child.nodes, 0), frame, stack, index);
+	fast_link_exit = exit;
+	Text *key = flt_field_key(n)->child.str;
+	int link = 0;
+	while (link < fast_nlinks && !(fast_link_frame[link] == frame && text_equal(fast_link_prefix[link], same)
+			&& text_equal(fast_link_key[link], key))) link++;
+	if (link == fast_nlinks) {
+		if (fast_nlinks == FAST_LINKS) return text_ascii("rax=null;");
+		fast_link_frame[link] = frame;
+		fast_link_prefix[link] = same;
+		fast_link_key[link] = key;
+		fast_nlinks++;
+		put(&fast_statics, "static i64 _lk");
+		put_i64(&fast_statics, link);
+		put(&fast_statics, "[2]={-1,0};");
+	}
+	char name[32];
+	snprintf(name, sizeof(name), "_lk%d", link);
+	Buf buf = buf_new();
+	put_text(&buf, prefix);
+	put(&buf, "{i64 _cv=rax;");
+	if (fast_link_exit >= 0) {
+		put(&buf, "if(!any_is_sub(_cv)||any_to_val(_cv,p64)[0]!=");
+		put(&buf, name);
+		put(&buf, "[0])goto _vg");
+		put_i64(&buf, fast_link_exit);
+		put(&buf, ";rax=mem_to_get(any_to_val(_cv,p64),p64)[");
+		put(&buf, name);
+		put(&buf, "[1]];}");
+		return finish(&buf);
+	}
+	put_text(&buf, compile_key(flt_field_key(n)->child.str));
+	put(&buf, "rax=fast_link_at(_cv,rax,");
+	put(&buf, name);
+	put(&buf, ");}");
+	return finish(&buf);
+}
+
+static int fast_typed_call (Node *n) {
+	if (!n || n->token != token_expression || n->value != token_operator || n->props != token_expression
+			|| n->child_kind != CHILD_NODES || !n->child.nodes) return 0;
+	Node *callee = nodes_get(n->child.nodes, 0), *args = nodes_get(n->child.nodes, 1);
+	int t = callee && callee->token == token_identifier && callee->global ? typed_find_slot(callee->value) : -1;
+	if (t < 0 || !args || args->child_kind != CHILD_NODES || !args->child.nodes
+			|| (int64_t)args->child.nodes->length != typed_params[t]) return 0;
+	for (size_t i = 0; i < args->child.nodes->length; i++) if (!fast_expr(args->child.nodes->items[i])) return 0;
+	return 1;
+}
+
+static int fast_expr (Node *n) {
+	if (!n) return 0;
+	if (n->token == token_identifier) return 1;
+	if (flt_is_number(n)) return 1;
+	if (flt_field_key(n)) return fast_field(n);
+	Node *sq = flt_sqrt_arg(n);
+	if (sq) {
+		Node *math = nodes_get(nodes_get(n->child.nodes, 0)->child.nodes, 0);
+		return math->global && is_flt_expr(sq) && fast_expr(sq);
+	}
+	if (fast_typed_call(n)) return 1;
+	if (n->token != token_expression || n->child_kind != CHILD_NODES || !n->child.nodes) return 0;
+	if (n->value != token_operator) return n->child.nodes->length == 1 && fast_expr(n->child.nodes->items[0]);
+	Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
+	switch (n->props) {
+		case token_addition:
+		case token_subtract:
+		case token_multiply:
+		case token_division:
+			return fast_expr(lhs) && fast_expr(rhs);
+		case token_float:
+			return fast_expr(rhs);
+		default:
+			return 0;
+	}
+}
+
+/* arithmetic over fields, number literals and typed values only; with a field among them it is a flt
+   expression, since a raw f64 field makes the arithmetic flt */
+static int fast_num_expr (Node *n, int *fields) {
+	if (!n) return 0;
+	if (flt_field_key(n)) {
+		(*fields)++;
+		return fast_field(n);
+	}
+	if (flt_is_number(n) || is_flt_id(n) || is_int_expr(n)) return 1;
+	if (n->token != token_expression || n->child_kind != CHILD_NODES || !n->child.nodes) return 0;
+	if (n->value != token_operator) return n->child.nodes->length == 1 && fast_num_expr(n->child.nodes->items[0], fields);
+	switch (n->props) {
+		case token_addition:
+		case token_subtract:
+		case token_multiply:
+		case token_division:
+			return fast_num_expr(nodes_get(n->child.nodes, 0), fields) && fast_num_expr(nodes_get(n->child.nodes, 1), fields);
+		default:
+			return 0;
+	}
+}
+
+/* what a fast block may store in a field: a flt expression, or arithmetic that reads a field (a compound
+   assignment reads the one it stores) */
+static int fast_field_rhs (int64_t op, Node *rhs) {
+	if (is_flt_expr(rhs)) return 1;
+	int fields = op != token_assignment;
+	return fast_num_expr(rhs, &fields) && fields > 0;
+}
+
+static int fast_stmt (Node *n, Node *frame) {
+	if (!n || n->token != token_expression || n->value != token_operator || n->child_kind != CHILD_NODES || !n->child.nodes) return 0;
+	Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
+	switch (n->props) {
+		case token_initialize:
+		case token_assignment:
+		case token_assignment_addition:
+		case token_assignment_subtract:
+		case token_assignment_multiply:
+		case token_assignment_division:
+			break;
+		default:
+			return 0;
+	}
+	if (!fast_expr(rhs)) return 0;
+	if (is_flt_id(lhs) && !flt_in_object(lhs, frame) && (!lhs->types || node_req(frame)->types != token_subroutine)) return 1;
+	return n->props != token_initialize && fast_field(lhs) && fast_field_rhs(n->props, rhs);
+}
+
+/* the first of the trailing statements a fast block takes, or the count when there are none worth it */
+static size_t fast_suffix (NodeList *entries, Node *frame) {
+	size_t start = entries->length;
+	while (start > 0 && fast_stmt(entries->items[start - 1], frame)) start--;
+	int fields = 0;
+	for (size_t i = start; i < entries->length; i++) {
+		Node *n = entries->items[i];
+		fields += frame_has(n, token_properties) + frame_has(n, token_assignment_properties);
+	}
+	return fields ? start : entries->length;
+}
+
+static int fast_find_obj (Text *code, Node *node) {
+	for (int i = 0; i < fast_nobj; i++) if (text_equal(fast_obj[i], code)) return i;
+	if (fast_nobj == FAST_OBJS) return -1;
+	fast_obj[fast_nobj] = code;
+	fast_obj_node[fast_nobj] = node;
+	return fast_nobj++;
+}
+
+static int fast_find_key (int obj, Text *name) {
+	for (int i = 0; i < fast_nkey; i++) {
+		if (fast_key_obj[i] == obj && text_equal(fast_key[i], name)) return i;
+	}
+	if (fast_nkey == FAST_KEYS) return -1;
+	fast_key[fast_nkey] = name;
+	fast_key_obj[fast_nkey] = obj;
+	fast_key_const[fast_nkey] = -1;
+	return fast_nkey++;
+}
+
+static void fast_add_guard (Text *code) {
+	for (int i = 0; i < fast_nguard; i++) if (text_equal(fast_guard[i], code)) return;
+	if (fast_nguard < FAST_KEYS) fast_guard[fast_nguard++] = code;
+}
+
+static int text_prefix (Text *t, const char *prefix) {
+	size_t n = strlen(prefix);
+	if (t->length < n) return 0;
+	for (size_t i = 0; i < n; i++) if (t->units[i] != (unsigned char)prefix[i]) return 0;
+	return 1;
+}
+
+/* a flt local held raw in its slot, which the direct copy keeps in a C local */
+static int fast_local_id (Node *n, Node *frame) {
+	return is_flt_id(n) && !flt_in_object(n, frame) && (!n->types || node_req(frame)->types != token_subroutine);
+}
+
+/* the C local of a flt variable in the direct copy, registered when collecting; -1 when there is none */
+static int fast_find_local (Node *n, Node *frame, int64_t stack, int add) {
+	if (!fast_local_id(n, frame)) return -1;
+	Text *place = compile_identifier_prologue(0, n, frame, stack, n->index);
+	for (int i = 0; i < fast_nlocal; i++) if (text_equal(fast_local[i], place)) return i;
+	if (!add || fast_nlocal == FAST_KEYS) return -1;
+	fast_local[fast_nlocal] = place;
+	fast_local_store[fast_nlocal] = fast_local_declared[fast_nlocal] = 0;
+	return fast_nlocal++;
+}
+
+/* the key slot of a field access, registering its object and key; -1 when there is no room */
+static int fast_slot (Node *n, Node *frame, int64_t stack, int64_t index, int written) {
+	Node *o = nodes_get(n->child.nodes, 0);
+	int obj = fast_find_obj(fast_chain_code(o, frame, stack, index), o);
+	(void)written;
+	return obj < 0 ? -1 : fast_find_key(obj, flt_field_key(n)->child.str);
+}
+
+/* registers what an expression or statement of a fast block needs; 0 when it does not fit */
+static int fast_collect (Node *n, Node *frame, int64_t stack, int64_t index, int written) {
+	if (n && n->token == token_identifier) {
+		fast_find_local(n, frame, stack, 1);
+		return 1;
+	}
+	if (!n || flt_is_number(n)) return 1;
+	if (flt_field_key(n)) return fast_slot(n, frame, stack, index, written) >= 0;
+	Node *sq = flt_sqrt_arg(n);
+	if (sq) {
+		Node *math = nodes_get(nodes_get(n->child.nodes, 0)->child.nodes, 0);
+		Buf buf = buf_new();
+		put(&buf, "{");
+		put_text(&buf, compile_identifier_prologue(0, math, frame, stack, math->index));
+		put(&buf, "if(!math_sqrt_native(*pax))_fg=0;}");
+		fast_add_check(finish(&buf));
+		return fast_collect(sq, frame, stack, index, 0);
+	}
+	if (fast_typed_call(n)) {
+		Node *callee = nodes_get(n->child.nodes, 0), *args = nodes_get(n->child.nodes, 1);
+		Buf buf = buf_new();
+		put(&buf, "{");
+		put_text(&buf, compile_identifier_prologue(0, callee, frame, stack, callee->index));
+		put(&buf, "if(!(any_is_fun(*pax)&&fun_to_get(any_to_val(*pax,p64),x64)==&fun");
+		put_i64(&buf, typed_name[typed_find_slot(callee->value)]);
+		put(&buf, "))_fg=0;}");
+		fast_add_guard(finish(&buf));
+		for (size_t i = 0; i < args->child.nodes->length; i++) {
+			if (!fast_collect(args->child.nodes->items[i], frame, stack, index, 0)) return 0;
+		}
+		return 1;
+	}
+	if (n->child_kind != CHILD_NODES || !n->child.nodes) return 1;
+	if (n->token == token_expression && n->value == token_operator) {
+		Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
+		int assigns = n->props == token_assignment || n->props == token_assignment_addition || n->props == token_assignment_subtract
+			|| n->props == token_assignment_multiply || n->props == token_assignment_division;
+		if (assigns && fast_field(lhs)) {
+			if (fast_slot(lhs, frame, stack, index, 1) < 0) return 0;
+		} else if (!fast_collect(lhs, frame, stack, index, 0)) return 0;
+		int local = lhs && lhs->token == token_identifier ? fast_find_local(lhs, frame, stack, 0) : -1;
+		if (local >= 0 && lhs->types && (n->props == token_initialize || n->props == token_assignment)) {
+			/* declared here in a stack slot, so dead after the block, which ends its body */
+			fast_local_declared[local] = text_prefix(fast_local[local], "pax=&arv[") || text_prefix(fast_local[local], "pax=&f");
+		}
+		if (local >= 0 && (assigns || n->props == token_initialize)) fast_local_store[local] = 1;
+		return fast_collect(rhs, frame, stack, index, 0);
+	}
+	for (size_t i = 0; i < n->child.nodes->length; i++) {
+		if (!fast_collect(n->child.nodes->items[i], frame, stack, index, 0)) return 0;
+	}
+	return 1;
+}
+
+static void put_fast_name (Buf *buf, const char *prefix, int64_t i) {
+	put(buf, prefix);
+	put_i64(buf, fast_id);
+	put(buf, "_");
+	put_i64(buf, i);
+}
+
+/* [position] of key k */
+static void put_fast_at (Buf *buf, int k) {
+	put(buf, "[");
+	if (fast_key_const[k] >= 0) put_i64(buf, fast_key_const[k]);
+	else put_fast_name(buf, "_fp", k);
+	put(buf, "]");
+}
+
+/* a field in the direct copy: its value as f64, or the place to store a raw f64 */
+static Text *fast_field_read (Node *n, Node *frame, int64_t stack, int64_t index) {
+	int k = fast_slot(n, frame, stack, index, 0);
+	Buf buf = buf_new();
+	put(&buf, "bits_to_f64(");
+	put_fast_name(&buf, "_fm", fast_key_obj[k]);
+	put_fast_at(&buf, k);
+	put(&buf, ")");
+	return finish(&buf);
+}
+
+static Text *fast_field_place (Node *n, Node *frame, int64_t stack, int64_t index) {
+	int k = fast_slot(n, frame, stack, index, 1);
+	Buf buf = buf_new();
+	put_fast_name(&buf, "_fm", fast_key_obj[k]);
+	put_fast_at(&buf, k);
+	return finish(&buf);
+}
+
+static Text *compile_fast_block_in (int64_t value, NodeList *entries, size_t start, Node *frame, int64_t stack);
+
+static Text *compile_fast_block (int64_t value, NodeList *entries, size_t start, Node *frame, int64_t stack) {
+	int64_t outer = fast_link_exit;
+	fast_link_exit = vl_exit;
+	Text *code = compile_fast_block_in(value, entries, start, frame, stack);
+	fast_link_exit = outer;
+	return code;
+}
+
+static Text *compile_fast_block_in (int64_t value, NodeList *entries, size_t start, Node *frame, int64_t stack) {
+	int64_t exit = vl_exit;
+	vl_exit = -1;
+	Buf general = buf_new();
+	for (size_t i = start; i < entries->length; i++) {
+		discard(entries->items[i]);
+		put(&general, "{");
+		put_text(&general, compile_children_dispatch(value, entries->items[i], frame, stack, (int64_t)i));
+		put(&general, "}");
+	}
+	fast_nobj = fast_nkey = fast_nguard = fast_nlocal = 0;
+	int fits = 1;
+	for (size_t i = start; fits && i < entries->length; i++) {
+		fits = fast_collect(entries->items[i], frame, stack, (int64_t)i, 0);
+	}
+	if (!fits || !fast_nobj) return finish(&general);
+	int seen = -1;
+	for (int b = 0; b < fast_nblocks && seen < 0; b++) {
+		if (fast_block_list[b] == entries && fast_block_at[b] == start) seen = b;
+	}
+	if (seen >= 0) {
+		fast_id = fast_block_name[seen];
+	} else {
+		fast_id = fast_counter++;
+		if (fast_nblocks < FAST_BLOCKS) {
+			fast_block_list[fast_nblocks] = entries;
+			fast_block_at[fast_nblocks] = start;
+			fast_block_name[fast_nblocks++] = fast_id;
+		}
+		for (int k = 0; k < fast_nkey; k++) {
+			put_fast_name(&fast_statics, "static i64 _fq", k);
+			put(&fast_statics, "[4];");
+		}
+		for (int o = 0; o < fast_nobj; o++) {
+			put_fast_name(&fast_statics, "static i64 _fh", o);
+			put_fast_name(&fast_statics, "[4]={-1,-1,-1,-1};static i64 _fk", o);
+			put(&fast_statics, ";");
+		}
+	}
+	Buf buf = buf_new();
+	put(&buf, "{i64 _fg=1;");
+	int fixed[FAST_OBJS];
+	for (int o = 0; o < fast_nobj; o++) {
+		fixed[o] = exit >= 0 && vl_invariant(fast_obj_node[o]);
+		/* a fast copy of a versioned loop runs only on the first shape learned */
+		if (exit >= 0) {
+			put_fast_name(&vl_loads, "i64 _fc", o);
+			put_fast_name(&vl_loads, "=_fh", o);
+			put(&vl_loads, "[0];");
+		}
+		if (fixed[o]) continue;
+		put(&buf, "p64 ");
+		put_fast_name(&buf, "_fm", o);
+		if (exit >= 0) {
+			put(&buf, "=0;{");
+			put_text(&buf, fast_obj[o]);
+			put(&buf, "if(any_is_sub(rax)&&any_to_val(rax,p64)[0]==");
+			put_fast_name(&buf, "_fc", o);
+			put(&buf, ")");
+			put_fast_name(&buf, "_fm", o);
+			put(&buf, "=mem_to_get(any_to_val(rax,p64),p64);else _fg=0;}");
+			continue;
+		}
+		/* _fe: which of the shapes learned, up to 4, the object has, or -1 for another shape once all 4
+		   are taken, _fs, whose positions come from the shared cache */
+		put_fast_name(&buf, "=0;i64 _fe", o);
+		put_fast_name(&buf, "=0,_fs", o);
+		put(&buf, "=0;{");
+		put_text(&buf, fast_obj[o]);
+		put(&buf, "if(any_is_sub(rax)){i64 _s=any_to_val(rax,p64)[0];p64 _h=");
+		put_fast_name(&buf, "_fh", o);
+		put(&buf, ";");
+		put_fast_name(&buf, "_fe", o);
+		put(&buf, "=_s==_h[0]?0:_s==_h[1]?1:_s==_h[2]?2:_s==_h[3]?3:-1;if(");
+		put_fast_name(&buf, "_fe", o);
+		put(&buf, "<0&&_h[3]!=-1&&(_s&1))");
+		put_fast_name(&buf, "_fs", o);
+		put(&buf, "=_s;if(");
+		put_fast_name(&buf, "_fe", o);
+		put(&buf, ">=0||");
+		put_fast_name(&buf, "_fs", o);
+		put(&buf, ")");
+		put_fast_name(&buf, "_fm", o);
+		put(&buf, "=mem_to_get(any_to_val(rax,p64),p64);else{");
+		put_fast_name(&buf, "_fe", o);
+		put(&buf, "=0;_fg=0;}}else _fg=0;}");
+	}
+	if (exit < 0) for (int g = 0; g < fast_nguard; g++) put_text(&buf, fast_guard[g]);
+	for (int k = 0; k < fast_nkey; k++) {
+		int64_t at = exit >= 0 ? predict_key(fast_key[k]) : -1;
+		if (at >= 0) {
+			fast_key_const[k] = at;
+			continue;
+		}
+		Buf *to = exit >= 0 ? &vl_loads : &buf;
+		put_fast_name(to, "i64 _fp", k);
+		put_fast_name(to, "=_fq", k);
+		if (exit >= 0) {
+			put(to, "[0];");
+		} else {
+			int o = fast_key_obj[k];
+			put_fast_name(to, "[_fe", o);
+			put_fast_name(to, "<0?0:_fe", o);
+			put_fast_name(to, "];if(_fe", o);
+			put_fast_name(to, "<0&&(_fp", k);
+			put_fast_name(to, "=pc_flt(_fs", o);
+			put(to, ",({");
+			put_text(to, compile_key(fast_key[k]));
+			put(to, "rax;})))<0)_fg=0;");
+		}
+	}
+	if (exit >= 0) {
+		/* an object whose learned positions are not all the predicted ones fails its guard */
+		for (int o = 0; o < fast_nobj; o++) {
+			put_fast_name(&vl_loads, "if(!_fk", o);
+			put_fast_name(&vl_loads, ")_fc", o);
+			put(&vl_loads, "=-2;");
+		}
+		/* checks that hold for the whole loop, made once before it: its guards, and the objects of
+		   variables it does not assign, whose shapes only blocks touch, and those keep them */
+		put(&vl_loads, "{i64 _fg=1;");
+		for (int g = 0; g < fast_nguard; g++) put_text(&vl_loads, fast_guard[g]);
+		put(&vl_loads, "if(!_fg)goto _vg");
+		put_i64(&vl_loads, exit);
+		put(&vl_loads, ";}");
+		for (int o = 0; o < fast_nobj; o++) {
+			if (!fixed[o]) continue;
+			put_fast_name(&vl_loads, "p64 _fm", o);
+			put(&vl_loads, ";{");
+			put_text(&vl_loads, fast_obj[o]);
+			put(&vl_loads, "if(!any_is_sub(rax)||any_to_val(rax,p64)[0]!=");
+			put_fast_name(&vl_loads, "_fc", o);
+			put(&vl_loads, ")goto _vg");
+			put_i64(&vl_loads, exit);
+			put_fast_name(&vl_loads, ";_fm", o);
+			put(&vl_loads, "=mem_to_get(any_to_val(rax,p64),p64);}");
+		}
+	}
+	if (exit >= 0) {
+		/* nothing is written before the guards, so a block that does not fit restarts the iteration in
+		   the general copy, whose block learns */
+		put(&buf, "if(!_fg)goto _vg");
+		put_i64(&buf, exit);
+		put(&buf, ";{");
+	} else {
+		put(&buf, "if(_fg){");
+	}
+	for (int l = 0; l < fast_nlocal; l++) {
+		put_fast_name(&buf, "f64 _fl", l);
+		put(&buf, "=({");
+		put_text(&buf, fast_local[l]);
+		put(&buf, "bits_to_f64(*pax);});");
+	}
+	fast_on = 1;
+	for (size_t i = start; i < entries->length; i++) {
+		discard(entries->items[i]);
+		put(&buf, "{");
+		put_text(&buf, compile_children_dispatch(value, entries->items[i], frame, stack, (int64_t)i));
+		put(&buf, "}");
+	}
+	fast_on = 0;
+	for (int l = 0; l < fast_nlocal; l++) {
+		if (!fast_local_store[l] || fast_local_declared[l]) continue;
+		put(&buf, "{");
+		put_text(&buf, fast_local[l]);
+		put_fast_name(&buf, "*pax=f64_to_bits(_fl", l);
+		put(&buf, ");}");
+	}
+	if (exit >= 0) {
+		put(&buf, "}}");
+		return finish(&buf);
+	}
+	put(&buf, "}else{");
+	put_text(&buf, finish(&general));
+	/* learn each object's shape with the position of every key it is used with, each holding a raw f64,
+	   into the entry already holding that shape, else the first free one, else the last */
+	for (int o = 0; o < fast_nobj; o++) {
+		put(&buf, "{");
+		put_text(&buf, fast_obj[o]);
+		put(&buf, "i64 _fv=rax,_fk=1;");
+		for (int k = 0; k < fast_nkey; k++) {
+			if (fast_key_obj[k] != o) continue;
+			put(&buf, "i64 _lq");
+			put_i64(&buf, k);
+			put(&buf, "=0;{");
+			put_text(&buf, compile_key(fast_key[k]));
+			put(&buf, "_fk&=fast_learn(_fv,rax,&_lq");
+			put_i64(&buf, k);
+			put(&buf, ");}");
+		}
+		put(&buf, "if(_fk){i64 _s=any_to_val(_fv,p64)[0];p64 _h=");
+		put_fast_name(&buf, "_fh", o);
+		put(&buf, ";i64 _e=0;while(_e<3&&_h[_e]!=-1&&_h[_e]!=_s)_e++;");
+		for (int k = 0; k < fast_nkey; k++) {
+			if (fast_key_obj[k] != o) continue;
+			put_fast_name(&buf, "_fq", k);
+			put(&buf, "[_e]=_lq");
+			put_i64(&buf, k);
+			put(&buf, ";");
+		}
+		put(&buf, "_h[_e]=_s;if(_e==0)");
+		put_fast_name(&buf, "_fk", o);
+		put(&buf, "=1");
+		for (int k = 0; k < fast_nkey; k++) {
+			int64_t at = predict_key(fast_key[k]);
+			if (fast_key_obj[k] != o || at < 0) continue;
+			put(&buf, "&&_lq");
+			put_i64(&buf, k);
+			put(&buf, "==");
+			put_i64(&buf, at);
+		}
+		put(&buf, ";}}");
+	}
+	put(&buf, "}}");
+	return finish(&buf);
+}
+
+/* ------------------------------------------------------------------ int
+
+   An expression built only from int variables, int(...) casts and integer literals with + - * / % & | ^
+   and shifts, containing at least one int variable or cast, is int: it compiles to a C i64 expression
+   that wraps on overflow, divides and takes remainders as C does, and masks shift counts to 0..63.
+   Integer literals alone keep decimal arithmetic. */
+
+static int is_int_id (Node *n) {
+	return n && n->token == token_identifier && n->declared == token_integer;
+}
+
+/* a number literal spelled as an integer that fits an i64, stored to *out */
+static int int_literal (Node *n, int64_t *out) {
+	if (!flt_is_number(n) || n->token != token_literal || !n->literal_integer) return 0;
+	*out = n->literal_int;
+	return 1;
+}
+
+static int int_cast (Node *n) {
+	return n && n->token == token_expression && n->value == token_operator && n->props == token_integer;
+}
+
+static const char *int_operator (int64_t op) {
+	switch (op) {
+		case token_addition: return "+";
+		case token_subtract: return "-";
+		case token_multiply: return "*";
+		case token_division: return "/";
+		case token_modulous: return "%";
+		case token_bitwise_and: return "&";
+		case token_bitwise_or: return "|";
+		case token_bitwise_xor: return "^";
+		case token_shift_arithmetic_left:
+		case token_shift_logical_left: return "<<";
+		case token_shift_arithmetic_right: return ">>";
+		case token_shift_logical_right: return ">>>";
+		default: return NULL;
+	}
+}
+
+/* the arithmetic operator of a compound int assignment */
+static const char *int_assign_operator (int64_t op) {
+	switch (op) {
+		case token_assignment_addition: return int_operator(token_addition);
+		case token_assignment_subtract: return int_operator(token_subtract);
+		case token_assignment_multiply: return int_operator(token_multiply);
+		case token_assignment_division: return int_operator(token_division);
+		case token_assignment_modulous: return int_operator(token_modulous);
+		case token_assignment_bitwise_and: return int_operator(token_bitwise_and);
+		case token_assignment_bitwise_or: return int_operator(token_bitwise_or);
+		case token_assignment_bitwise_xor: return int_operator(token_bitwise_xor);
+		case token_assignment_shift_arithmetic_left:
+		case token_assignment_shift_logical_left: return "<<";
+		case token_assignment_shift_arithmetic_right: return ">>";
+		case token_assignment_shift_logical_right: return ">>>";
+		default: return NULL;
+	}
+}
+
+/* whether n is made of int pieces; *typed is set when one of them is an int variable or cast */
+static int int_ok (Node *n, int *typed) {
+	int64_t v;
+	if (!n) return 0;
+	if (is_int_id(n) || int_cast(n)) return *typed = 1;
+	if (int_literal(n, &v)) return 1;
+	if (n->token == token_operator && (n->props == token_subtract || n->props == token_addition)) return 1;
+	if (n->token != token_expression || n->child_kind != CHILD_NODES || !n->child.nodes) return 0;
+	if (n->value != token_operator) return n->child.nodes->length == 1 && int_ok(n->child.nodes->items[0], typed);
+	if (!int_operator(n->props)) return 0;
+	return int_ok(nodes_get(n->child.nodes, 0), typed) && int_ok(nodes_get(n->child.nodes, 1), typed);
+}
+
+static int is_int_expr (Node *n) {
+	int typed = 0;
+	return int_ok(n, &typed) && typed;
+}
+
+/* the C operation a op b on i64 operands */
+static Text *int_apply (const char *op, Text *a, Text *b) {
+	Buf buf = buf_new();
+	if (!strcmp(op, "/") || !strcmp(op, "%")) {
+		put(&buf, *op == '/' ? "int_div(" : "int_mod(");
+		put_text(&buf, a);
+		put(&buf, ",");
+		put_text(&buf, b);
+		put(&buf, ")");
+	} else if (!strcmp(op, "<<") || !strcmp(op, ">>>")) {
+		put(&buf, "(i64)((u64)(");
+		put_text(&buf, a);
+		put(&buf, *op == '<' ? ")<<((" : ")>>((");
+		put_text(&buf, b);
+		put(&buf, ")&63))");
+	} else if (!strcmp(op, ">>")) {
+		put(&buf, "((");
+		put_text(&buf, a);
+		put(&buf, ")>>((");
+		put_text(&buf, b);
+		put(&buf, ")&63))");
+	} else if (*op == '+' || *op == '-' || *op == '*') {
+		put(&buf, "(i64)((u64)(");
+		put_text(&buf, a);
+		put(&buf, ")");
+		put(&buf, op);
+		put(&buf, "(u64)(");
+		put_text(&buf, b);
+		put(&buf, "))");
+	} else {
+		put(&buf, "((");
+		put_text(&buf, a);
+		put(&buf, ")");
+		put(&buf, op);
+		put(&buf, "(");
+		put_text(&buf, b);
+		put(&buf, "))");
+	}
+	return finish(&buf);
+}
+
+/* any expression as a C i64: int pieces directly, flt by saturating truncation, anything else through
+   its value */
+static Text *compile_int_expr (Node *n, Node *frame, int64_t stack, int64_t index) {
+	int64_t v;
+	char num[32];
+	if (!n) return text_ascii("0LL");
+	if (is_int_id(n)) {
+		Buf buf = buf_new();
+		put(&buf, "({");
+		put_text(&buf, compile_identifier_prologue(0, n, frame, stack, n->index));
+		put(&buf, flt_in_object(n, frame) ? "any_to_int(*pax);})" : "*pax;})");
+		return finish(&buf);
+	}
+	if (int_literal(n, &v)) {
+		snprintf(num, sizeof(num), "(%lldLL)", (long long)v);
+		return text_ascii(num);
+	}
+	if (n->token == token_operator && (n->props == token_subtract || n->props == token_addition)) return text_ascii("0LL");
+	if (int_cast(n)) return compile_int_expr(nodes_get(n->child.nodes, 1), frame, stack, index);
+	if (is_flt_expr(n)) {
+		Buf buf = buf_new();
+		put(&buf, "f64_to_int(");
+		put_text(&buf, compile_flt_expr(n, frame, stack, index));
+		put(&buf, ")");
+		return finish(&buf);
+	}
+	int typed = 0;
+	if (n->token == token_expression && n->child_kind == CHILD_NODES && n->child.nodes && int_ok(n, &typed)) {
+		if (n->value != token_operator) return compile_int_expr(n->child.nodes->items[0], frame, stack, index);
+		return int_apply(int_operator(n->props), compile_int_expr(nodes_get(n->child.nodes, 0), frame, stack, index),
+			compile_int_expr(nodes_get(n->child.nodes, 1), frame, stack, index));
+	}
+	Buf buf = buf_new();
+	put(&buf, "({");
+	put_text(&buf, compile_dispatch(0, n, frame, stack, index));
+	put(&buf, "any_to_int(rax);})");
+	return finish(&buf);
+}
+
+/* assignments to an int variable, and int comparisons and arithmetic; NULL when the operation is not one */
+static Text *compile_int_operator (int64_t value, Node *lhs, Node *rhs, int used, Node *frame, int64_t stack, int64_t index) {
+	if (is_int_id(lhs) && (!lhs->types || node_req(frame)->types != token_subroutine)) {
+		int boxed = flt_in_object(lhs, frame);
+		const char *load = boxed ? "any_to_int(*pax)" : "*pax";
+		const char *aop = value == token_initialize || value == token_assignment ? "" : int_assign_operator(value);
+		Text *rhs_code = NULL;
+		if (value == token_increment || value == token_decrement) {
+			aop = value == token_increment ? "+" : "-";
+			rhs_code = text_ascii("1LL");
+		} else if (aop) {
+			rhs_code = compile_int_expr(rhs, frame, stack, index);
+		}
+		if (aop) {
+			Buf buf = buf_new();
+			put(&buf, "{i64 _iv=");
+			put_text(&buf, rhs_code);
+			put(&buf, ";");
+			put_text(&buf, compile_identifier_prologue(0, lhs, frame, stack, lhs->index));
+			if (*aop) {
+				put(&buf, "_iv=");
+				put_text(&buf, int_apply(aop, text_ascii(load), text_ascii("_iv")));
+				put(&buf, ";");
+			}
+			put(&buf, boxed ? "*pax=int_to_any(_iv);" : "*pax=_iv;");
+			if (used) put(&buf, "rax=int_to_any(_iv);");
+			put(&buf, "}");
+			return finish(&buf);
+		}
+	}
+	int lt = 0, rt = 0;
+	if (!int_ok(lhs, &lt) || !int_ok(rhs, &rt) || !(lt || rt)) return NULL;
+	const char *cmp = NULL;
+	switch (value) {
+		case token_less_than: cmp = "<"; break;
+		case token_equal_less_than: cmp = "<="; break;
+		case token_greater_than: cmp = ">"; break;
+		case token_equal_greater_than: cmp = ">="; break;
+		case token_compare: cmp = "=="; break;
+		case token_uncompare: cmp = "!="; break;
+	}
+	Buf buf = buf_new();
+	if (cmp) {
+		put(&buf, "{i64 _il=");
+		put_text(&buf, compile_int_expr(lhs, frame, stack, index));
+		put(&buf, ";i64 _ir=");
+		put_text(&buf, compile_int_expr(rhs, frame, stack, index));
+		put(&buf, ";rax=var_to_any(_il");
+		put(&buf, cmp);
+		put(&buf, "_ir);}");
+		return finish(&buf);
+	}
+	const char *op = int_operator(value);
+	if (!op) return NULL;
+	put(&buf, "{i64 _il=");
+	put_text(&buf, compile_int_expr(lhs, frame, stack, index));
+	put(&buf, ";i64 _ir=");
+	put_text(&buf, compile_int_expr(rhs, frame, stack, index));
+	put(&buf, ";rax=int_to_any(");
+	put_text(&buf, int_apply(op, text_ascii("_il"), text_ascii("_ir")));
+	put(&buf, ");}");
+	return finish(&buf);
+}
+
+/* ------------------------------------------------------------------ fast loops
+
+   A while or for loop whose condition, step and body only assign int variables, plain variables and
+   array elements, nested loops and ifs of the same kind included, has a second copy that runs on C
+   locals: each variable is loaded before it and stored back after, and each array's elements and length
+   are cached. Every
+   expression in it is evaluated as the general copy evaluates it, int parts as C i64 and the rest with
+   the same runtime operators on values, so the two copies agree. Its guard checks that each array
+   variable holds an array of values; otherwise the general copy runs. The copy calls no user code, so
+   nothing else sees those variables while it runs. An element access past the cached length takes the
+   general element path, which may grow an array, so the copy reloads every array after a write there.
+
+   When every array holds raw integers, or is empty and so can, a raw copy runs instead: it keeps integer
+   elements as raw coefficients and converts them only where a value is needed. A write of anything else,
+   or past the end other than growing at it, turns the arrays back into arrays of values, does that write
+   as the general copy does, and jumps to the same point in the copy for arrays of values. */
+
+#define LOOP_VARS 32
+#define LOOP_FRAMES 64
+static Text *lf_place[LOOP_VARS];
+/* lf_array: 0 an int held raw, 1 an array, 2 a plain variable held as a value */
+static int lf_array[LOOP_VARS], lf_inner[LOOP_VARS];
+static int lf_n;
+static int64_t lf_frames[LOOP_FRAMES];
+static int lf_nframes, lf_full;
+static int64_t lf_id, lf_counter, lf_tmp;
+/* lf_raw: generating the raw copy; lf_site: the element writes so far in the copy being generated */
+static int lf_raw;
+static int64_t lf_site;
+
+static void lf_collect_frames (Node *n) {
+	if (!n) return;
+	if (n->frame_name) {
+		if (lf_nframes == LOOP_FRAMES) lf_full = 1;
+		else lf_frames[lf_nframes++] = n->frame_name;
+	}
+	if (n->child_kind != CHILD_NODES || !n->child.nodes) return;
+	for (size_t i = 0; i < n->child.nodes->length; i++) lf_collect_frames(n->child.nodes->items[i]);
+}
+
+/* the slot of a variable addressed directly (ars[N], arv[N] or fK[N]) as C text, or NULL; *frame_name
+   is K for a stack frame, else 0 */
+static Text *lf_slot (Node *n, Node *frame, int64_t *frame_name) {
+	if (!n || n->token != token_identifier || n->self) return NULL;
+	Text *p = compile_identifier_prologue(0, n, frame, 0, n->index);
+	char s[64];
+	if (p->length < 9 || p->length >= sizeof(s)) return NULL;
+	for (size_t i = 0; i < p->length; i++) s[i] = (char)p->units[i];
+	s[p->length] = 0;
+	if (strncmp(s, "pax=&", 5) || s[p->length - 1] != ';' || s[p->length - 2] != ']') return NULL;
+	for (size_t i = 5; i < p->length - 1; i++) if (s[i] == ';' || s[i] == '(' || s[i] == '>') return NULL;
+	*frame_name = 0;
+	if (s[5] == 'f') for (size_t i = 6; s[i] >= '0' && s[i] <= '9'; i++) *frame_name = *frame_name * 10 + (s[i] - '0');
+	s[p->length - 1] = 0;
+	return text_ascii(s + 5);
+}
+
+/* the C local of a variable, registered while checking; -1 when it does not fit */
+static int lf_var (Node *n, Node *frame, int array) {
+	int64_t name;
+	Text *place = lf_slot(n, frame, &name);
+	if (!place) return -1;
+	for (int i = 0; i < lf_n; i++) {
+		if (text_equal(lf_place[i], place)) return lf_array[i] == array ? i : -1;
+	}
+	if (lf_n == LOOP_VARS) return -1;
+	int inner = 0;
+	for (int i = 0; i < lf_nframes; i++) if (name && lf_frames[i] == name) inner = 1;
+	if (inner && array == 1) return -1;
+	lf_place[lf_n] = place;
+	lf_array[lf_n] = array;
+	lf_inner[lf_n] = inner;
+	return lf_n++;
+}
+
+/* an int variable held raw, as compile_int_operator assigns it */
+static int lf_int_var (Node *n, Node *frame) {
+	return is_int_id(n) && !flt_in_object(n, frame) && (!n->types || node_req(frame)->types != token_subroutine)
+		&& lf_var(n, frame, 0) >= 0;
+}
+
+/* a variable without a type, held as a value */
+static int lf_value_var (Node *n, Node *frame) {
+	return n && n->token == token_identifier && !is_int_id(n) && !is_flt_id(n) && n->declared != token_integer
+		&& n->declared != token_float && (!n->types || node_req(frame)->types != token_subroutine)
+		&& lf_var(n, frame, 2) >= 0;
+}
+
+/* true, false or null as C text, or NULL */
+static const char *lf_constant (Node *n) {
+	if (!n || n->token != token_literal) return NULL;
+	int64_t kind = n->value == token_identifier || n->value == token_variable ? n->props : n->value;
+	if (kind == token_true) return "true";
+	if (kind == token_false) return "false";
+	if (kind == token_null || (kind == token_number && n->literal_exact == 2)) return "null";
+	return NULL;
+}
+
+/* the runtime operator the general copy applies to two values */
+static const char *lf_operator (int64_t op) {
+	switch (op) {
+		case token_addition: return "any_to_add";
+		case token_subtract: return "any_to_sub";
+		case token_multiply: return "any_to_mul";
+		case token_division: return "any_to_div";
+		case token_modulous: return "any_to_mod";
+		case token_bitwise_or: return "any_to_nor";
+		case token_bitwise_xor: return "any_to_xor";
+		case token_bitwise_and: return "any_to_and";
+		case token_shift_arithmetic_left: return "any_to_sal";
+		case token_shift_arithmetic_right: return "any_to_sar";
+		case token_shift_logical_left: return "any_to_sll";
+		case token_shift_logical_right: return "any_to_slr";
+		case token_compare: return "any_to_cmp";
+		case token_uncompare: return "any_to_ump";
+		case token_less_than: return "any_to_ltn";
+		case token_greater_than: return "any_to_gtn";
+		case token_equal_less_than: return "any_to_lte";
+		case token_equal_greater_than: return "any_to_gte";
+		default: return NULL;
+	}
+}
+
+static const char *lf_compare (int64_t op) {
+	switch (op) {
+		case token_less_than: return "<";
+		case token_equal_less_than: return "<=";
+		case token_greater_than: return ">";
+		case token_equal_greater_than: return ">=";
+		case token_compare: return "==";
+		case token_uncompare: return "!=";
+		default: return NULL;
+	}
+}
+
+static const char *lf_compound (int64_t op) {
+	switch (op) {
+		case token_assignment_addition: return lf_operator(token_addition);
+		case token_assignment_subtract: return lf_operator(token_subtract);
+		case token_assignment_multiply: return lf_operator(token_multiply);
+		case token_assignment_division: return lf_operator(token_division);
+		case token_assignment_modulous: return lf_operator(token_modulous);
+		case token_assignment_bitwise_and: return lf_operator(token_bitwise_and);
+		case token_assignment_bitwise_or: return lf_operator(token_bitwise_or);
+		case token_assignment_bitwise_xor: return lf_operator(token_bitwise_xor);
+		case token_assignment_shift_arithmetic_left: return lf_operator(token_shift_arithmetic_left);
+		case token_assignment_shift_arithmetic_right: return lf_operator(token_shift_arithmetic_right);
+		case token_assignment_shift_logical_left: return lf_operator(token_shift_logical_left);
+		case token_assignment_shift_logical_right: return lf_operator(token_shift_logical_right);
+		default: return NULL;
+	}
+}
+
+static int lf_int_ok (Node *n, Node *frame);
+
+/* an operator expression the general copy compiles as int (compile_int_operator) */
+static int lf_typed (Node *n) {
+	int lt = 0, rt = 0;
+	return n->token == token_expression && n->value == token_operator && n->child_kind == CHILD_NODES && n->child.nodes
+		&& (int_operator(n->props) || lf_compare(n->props))
+		&& int_ok(nodes_get(n->child.nodes, 0), &lt) && int_ok(nodes_get(n->child.nodes, 1), &rt) && (lt || rt);
+}
+
+/* an element a[i] of a plain variable a with an int index, which the general copy reads with any_to_idx_i */
+static int lf_element_ok (Node *n, Node *frame) {
+	int64_t v;
+	if (!n || n->token != token_expression || n->value != token_operator) return 0;
+	if (n->props != token_membership && n->props != token_assignment_membership) return 0;
+	if (n->child_kind != CHILD_NODES || !n->child.nodes || n->child.nodes->length != 2) return 0;
+	Node *a = n->child.nodes->items[0], *i = n->child.nodes->items[1];
+	if (!a || a->token != token_identifier || a->declared == token_integer || a->declared == token_float) return 0;
+	if (!is_int_expr(i) && !int_literal(i, &v)) return 0;
+	return lf_var(a, frame, 1) >= 0 && lf_int_ok(i, frame);
+}
+
+/* an expression evaluated to a value */
+static int lf_value_ok (Node *n, Node *frame) {
+	if (!n) return 0;
+	if (lf_constant(n)) return 1;
+	if (n->token == token_literal) return n->value == token_number && n->literal_exact == 1;
+	if (n->token == token_identifier) return is_int_id(n) ? lf_int_var(n, frame) : lf_value_var(n, frame);
+	if (n->token != token_expression || n->child_kind != CHILD_NODES || !n->child.nodes) return 0;
+	if (n->value != token_operator) return n->child.nodes->length == 1 && lf_value_ok(n->child.nodes->items[0], frame);
+	if (lf_typed(n)) return lf_int_ok(nodes_get(n->child.nodes, 0), frame) && lf_int_ok(nodes_get(n->child.nodes, 1), frame);
+	if (lf_element_ok(n, frame)) return 1;
+	if (int_cast(n)) return lf_value_ok(nodes_get(n->child.nodes, 1), frame);
+	if (!lf_operator(n->props)) return 0;
+	return lf_value_ok(nodes_get(n->child.nodes, 0), frame) && lf_value_ok(nodes_get(n->child.nodes, 1), frame);
+}
+
+/* an expression evaluated to a C i64, as compile_int_expr evaluates it */
+static int lf_int_ok (Node *n, Node *frame) {
+	int64_t v;
+	int typed = 0;
+	if (!n) return 0;
+	if (int_literal(n, &v)) return 1;
+	if (n->token == token_operator && (n->props == token_subtract || n->props == token_addition)) return 1;
+	if (is_int_id(n)) return lf_int_var(n, frame);
+	if (int_cast(n)) return lf_int_ok(nodes_get(n->child.nodes, 1), frame);
+	if (is_flt_expr(n)) return 0;
+	if (n->token == token_expression && n->child_kind == CHILD_NODES && n->child.nodes && int_ok(n, &typed)) {
+		if (n->value != token_operator) return lf_int_ok(n->child.nodes->items[0], frame);
+		return lf_int_ok(nodes_get(n->child.nodes, 0), frame) && lf_int_ok(nodes_get(n->child.nodes, 1), frame);
+	}
+	return lf_value_ok(n, frame);
+}
+
+static int lf_loop_ok (Node *n);
+
+static int lf_body_ok (Node *body);
+
+static int lf_statement_ok (Node *n, Node *frame) {
+	if (!n) return 0;
+	if (n->token == token_statement && n->value == token_if) {
+		if (n->child_kind != CHILD_NODES || !n->child.nodes || n->child.nodes->length < 2) return 0;
+		Node *otherwise = nodes_get(n->child.nodes, 2);
+		return lf_value_ok(nodes_get(n->child.nodes, 0), frame) && lf_statement_ok(nodes_get(n->child.nodes, 1), frame)
+			&& (!otherwise || lf_statement_ok(otherwise, frame));
+	}
+	if (n->token == token_statement && n->value == token_else) {
+		return n->child_kind == CHILD_NODES && n->child.nodes && n->child.nodes->length == 1
+			&& lf_statement_ok(n->child.nodes->items[0], frame);
+	}
+	if (n->token == token_statement) return lf_loop_ok(n);
+	if (n->token == token_subroutine) return lf_body_ok(n);
+	if (n->token != token_expression || n->child_kind != CHILD_NODES || !n->child.nodes) return 0;
+	if (n->value != token_operator) return n->child.nodes->length == 1 && lf_statement_ok(n->child.nodes->items[0], frame);
+	Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
+	int plain = n->props == token_initialize || n->props == token_assignment;
+	if (lhs && lhs->token == token_identifier && !is_int_id(lhs)) return plain && lf_value_var(lhs, frame) && lf_value_ok(rhs, frame);
+	if (lhs && lhs->token == token_identifier) {
+		if (!lf_int_var(lhs, frame)) return 0;
+		if (n->props == token_increment || n->props == token_decrement) return 1;
+		return (plain || int_assign_operator(n->props)) && lf_int_ok(rhs, frame);
+	}
+	if ((!plain && !lf_compound(n->props)) || !lf_element_ok(lhs, frame)) return 0;
+	return lf_value_ok(rhs, frame);
+}
+
+static int lf_body_ok (Node *body) {
+	if (!body || body->token != token_subroutine || body->child_kind != CHILD_NODES || !body->child.nodes) return 0;
+	for (size_t i = 0; i < body->child.nodes->length; i++) {
+		if (!lf_statement_ok(body->child.nodes->items[i], body)) return 0;
+	}
+	return 1;
+}
+
+/* a while or for statement that fits */
+static int lf_loop_ok (Node *n) {
+	if (!n || n->token != token_statement || n->child_kind != CHILD_NODES || !n->child.nodes) return 0;
+	NodeList *parts = n->child.nodes;
+	if (parts->length < 2 || (parts->length > 2 && parts->items[2])) return 0;
+	if (n->value == token_while) return lf_value_ok(parts->items[0], n) && lf_body_ok(parts->items[1]);
+	if (n->value != token_for) return 0;
+	Node *head = parts->items[0];
+	if (!head || head->props != token_separator || head->child_kind != CHILD_NODES || !head->child.nodes) return 0;
+	NodeList *entries = head->child.nodes;
+	if (entries->length < 2) return 0;
+	for (size_t i = 0; i + 2 < entries->length; i++) if (!lf_statement_ok(entries->items[i], n)) return 0;
+	return lf_value_ok(entries->items[entries->length - 2], n)
+		&& lf_statement_ok(entries->items[entries->length - 1], n) && lf_body_ok(parts->items[1]);
+}
+
+static void put_lf_name (Buf *buf, const char *prefix, int k) {
+	put(buf, prefix);
+	put_i64(buf, lf_id);
+	put(buf, "_");
+	put_i64(buf, k);
+}
+
+static Text *lf_local (Node *n, Node *frame, int array) {
+	Buf buf = buf_new();
+	put_lf_name(&buf, "_lv", lf_var(n, frame, array));
+	return finish(&buf);
+}
+
+static Text *lf_reload (void) {
+	Buf buf = buf_new();
+	for (int k = 0; k < lf_n; k++) {
+		if (lf_array[k] != 1) continue;
+		put(&buf, "{p64 _lo=any_to_val(");
+		put_lf_name(&buf, "_lv", k);
+		put(&buf, ",p64);");
+		put_lf_name(&buf, "_la", k);
+		put(&buf, "=mem_to_get(_lo,p64);");
+		put_lf_name(&buf, "_ln", k);
+		put(&buf, lf_raw ? "=arr_raw_len(_lo);}" : "=len_to_get(_lo,u64);}");
+	}
+	return finish(&buf);
+}
+
+/* turns every array back into an array of values */
+static Text *lf_plain (void) {
+	Buf buf = buf_new();
+	for (int k = 0; k < lf_n; k++) {
+		if (lf_array[k] != 1) continue;
+		put_lf_name(&buf, "arr_plain(any_to_val(_lv", k);
+		put(&buf, ",p64));");
+	}
+	return finish(&buf);
+}
+
+static Text *lf_int (Node *n, Node *frame);
+static Text *lf_value (Node *n, Node *frame);
+
+/* element i of array k, where i names a C local */
+static void put_lf_at (Buf *buf, int k, const char *i) {
+	put(buf, "(__builtin_expect((u64)");
+	put(buf, i);
+	put(buf, "<");
+	put_lf_name(buf, "_ln", k);
+	put(buf, lf_raw ? ",1)?cof_to_dec(" : ",1)?(");
+	put_lf_name(buf, "_la", k);
+	put(buf, "[");
+	put(buf, i);
+	put(buf, "]):idx_get_i(");
+	put_lf_name(buf, "_lv", k);
+	put(buf, ",");
+	put(buf, i);
+	put(buf, "))");
+}
+
+static Text *lf_element (Node *n, Node *frame) {
+	int k = lf_var(n->child.nodes->items[0], frame, 1);
+	char i[32];
+	snprintf(i, sizeof(i), "_li%lld", (long long)lf_tmp++);
+	Buf buf = buf_new();
+	put(&buf, "({i64 ");
+	put(&buf, i);
+	put(&buf, "=");
+	put_text(&buf, lf_int(n->child.nodes->items[1], frame));
+	put(&buf, ";");
+	put_lf_at(&buf, k, i);
+	put(&buf, ";})");
+	return finish(&buf);
+}
+
+static Text *lf_call (const char *function, Text *a, Text *b) {
+	Buf buf = buf_new();
+	put(&buf, function);
+	put(&buf, "(");
+	put_text(&buf, a);
+	put(&buf, ",");
+	put_text(&buf, b);
+	put(&buf, ")");
+	return finish(&buf);
+}
+
+static Text *lf_value (Node *n, Node *frame) {
+	if (lf_constant(n)) return text_ascii(lf_constant(n));
+	if (n->token == token_literal) {
+		Buf buf = buf_new();
+		put(&buf, "any_to_dec(");
+		put_i64(&buf, n->literal_coef);
+		put(&buf, ",");
+		put_i64(&buf, n->props);
+		put(&buf, ")");
+		return finish(&buf);
+	}
+	if (n->token == token_identifier && !is_int_id(n)) return lf_local(n, frame, 2);
+	if (n->token == token_identifier) {
+		Buf buf = buf_new();
+		put(&buf, "int_to_any(");
+		put_text(&buf, lf_local(n, frame, 0));
+		put(&buf, ")");
+		return finish(&buf);
+	}
+	if (n->value != token_operator) return lf_value(n->child.nodes->items[0], frame);
+	Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
+	if (lf_typed(n)) {
+		Buf buf = buf_new();
+		const char *cmp = lf_compare(n->props);
+		put(&buf, cmp ? "var_to_any(" : "int_to_any(");
+		if (cmp) {
+			put(&buf, "(");
+			put_text(&buf, lf_int(lhs, frame));
+			put(&buf, ")");
+			put(&buf, cmp);
+			put(&buf, "(");
+			put_text(&buf, lf_int(rhs, frame));
+			put(&buf, ")");
+		} else {
+			put_text(&buf, int_apply(int_operator(n->props), lf_int(lhs, frame), lf_int(rhs, frame)));
+		}
+		put(&buf, ")");
+		return finish(&buf);
+	}
+	if (n->props == token_membership) return lf_element(n, frame);
+	if (int_cast(n)) return lf_call("any_to_cast", lf_value(rhs, frame), text_ascii("9"));
+	return lf_call(lf_operator(n->props), lf_value(lhs, frame), lf_value(rhs, frame));
+}
+
+static Text *lf_int (Node *n, Node *frame) {
+	int64_t v;
+	int typed = 0;
+	char num[32];
+	if (int_literal(n, &v)) {
+		snprintf(num, sizeof(num), "(%lldLL)", (long long)v);
+		return text_ascii(num);
+	}
+	if (n->token == token_operator) return text_ascii("0LL");
+	if (is_int_id(n)) return lf_local(n, frame, 0);
+	if (lf_raw && n->token == token_expression && n->value == token_operator && n->props == token_membership) {
+		int k = lf_var(n->child.nodes->items[0], frame, 1);
+		char i[32];
+		snprintf(i, sizeof(i), "_li%lld", (long long)lf_tmp++);
+		Buf buf = buf_new();
+		put(&buf, "({i64 ");
+		put(&buf, i);
+		put(&buf, "=");
+		put_text(&buf, lf_int(n->child.nodes->items[1], frame));
+		put(&buf, ";__builtin_expect((u64)");
+		put(&buf, i);
+		put_lf_name(&buf, "<_ln", k);
+		put_lf_name(&buf, ",1)?_la", k);
+		put(&buf, "[");
+		put(&buf, i);
+		put_lf_name(&buf, "]:any_to_int(idx_get_i(_lv", k);
+		put(&buf, ",");
+		put(&buf, i);
+		put(&buf, "));})");
+		return finish(&buf);
+	}
+	if (int_cast(n)) return lf_int(nodes_get(n->child.nodes, 1), frame);
+	if (n->token == token_expression && int_ok(n, &typed)) {
+		if (n->value != token_operator) return lf_int(n->child.nodes->items[0], frame);
+		return int_apply(int_operator(n->props), lf_int(nodes_get(n->child.nodes, 0), frame), lf_int(nodes_get(n->child.nodes, 1), frame));
+	}
+	Buf buf = buf_new();
+	put(&buf, "any_to_int(");
+	put_text(&buf, lf_value(n, frame));
+	put(&buf, ")");
+	return finish(&buf);
+}
+
+/* a loop condition as a C truth value */
+static Text *lf_condition (Node *n, Node *frame) {
+	while (n->token == token_expression && n->value != token_operator && n->child.nodes->length == 1) n = n->child.nodes->items[0];
+	Buf buf = buf_new();
+	const char *cmp = n->token == token_expression ? lf_compare(n->props) : NULL;
+	if (cmp && lf_typed(n)) {
+		put(&buf, "((");
+		put_text(&buf, lf_int(nodes_get(n->child.nodes, 0), frame));
+		put(&buf, ")");
+		put(&buf, cmp);
+		put(&buf, "(");
+		put_text(&buf, lf_int(nodes_get(n->child.nodes, 1), frame));
+		put(&buf, "))");
+		return finish(&buf);
+	}
+	put(&buf, "any_to_bit(");
+	put_text(&buf, lf_value(n, frame));
+	put(&buf, ",i64)");
+	return finish(&buf);
+}
+
+static Text *lf_loop (Node *n);
+
+static Text *lf_body (Node *body);
+
+/* the end of a raw copy's write of element i of array k: the element as a raw integer _lw when _lz, else
+   as the value x; value is the assigned expression, or NULL for a compound assignment n */
+static Text *lf_raw_write (Buf *buf, int k, const char *i, const char *x, Node *value, Node *n, Node *frame) {
+	int64_t site = lf_site++;
+	put(buf, ";i64 ");
+	put(buf, x);
+	put(buf, "=0,_lw;int _lz;");
+	while (value && value->token == token_expression && value->value != token_operator && value->child_kind == CHILD_NODES
+			&& value->child.nodes && value->child.nodes->length == 1) value = value->child.nodes->items[0];
+	int64_t v;
+	if (value && (is_int_expr(value) || int_literal(value, &v))) {
+		/* an int is stored as int_to_any stores it, raw when that is exact */
+		put(buf, "_lw=");
+		put_text(buf, lf_int(value, frame));
+		put(buf, ";_lz=_lw==((i64)((u64)_lw<<8)>>8);if(!_lz)");
+		put(buf, x);
+		put(buf, "=int_to_any(_lw);");
+	} else if (value && value->token == token_expression && value->value == token_operator && value->props == token_membership) {
+		int from = lf_var(value->child.nodes->items[0], frame, 1);
+		put(buf, "{i64 _lj=");
+		put_text(buf, lf_int(value->child.nodes->items[1], frame));
+		put(buf, ";if(__builtin_expect((u64)_lj<");
+		put_lf_name(buf, "_ln", from);
+		put_lf_name(buf, ",1)){_lw=_la", from);
+		put(buf, "[_lj];_lz=1;}else{");
+		put(buf, x);
+		put_lf_name(buf, "=idx_get_i(_lv", from);
+		put(buf, ",_lj);_lz=any_to_exo(");
+		put(buf, x);
+		put(buf, ")==0;_lw=");
+		put(buf, x);
+		put(buf, ">>8;}}");
+	} else {
+		put(buf, x);
+		put(buf, "=");
+		if (value) {
+			put_text(buf, lf_value(value, frame));
+		} else {
+			Buf at = buf_new();
+			put_lf_at(&at, k, i);
+			put_text(buf, lf_call(lf_compound(n->props), finish(&at), lf_value(nodes_get(n->child.nodes, 1), frame)));
+		}
+		put(buf, ";_lz=any_to_exo(");
+		put(buf, x);
+		put(buf, ")==0;_lw=");
+		put(buf, x);
+		put(buf, ">>8;");
+	}
+	put(buf, "if(__builtin_expect(_lz&&(u64)");
+	put(buf, i);
+	put_lf_name(buf, "<_ln", k);
+	put_lf_name(buf, ",1))_la", k);
+	put(buf, "[");
+	put(buf, i);
+	put(buf, "]=_lw;else if(_lz&&idx_put_raw_i(");
+	put_lf_name(buf, "_lv", k);
+	put(buf, ",");
+	put(buf, i);
+	put(buf, ",_lw)){");
+	put_text(buf, lf_reload());
+	put(buf, "}else{if(_lz)");
+	put(buf, x);
+	put(buf, "=cof_to_dec(_lw);");
+	put_text(buf, lf_plain());
+	lf_raw = 0;
+	put_lf_name(buf, "idx_put_i(_lv", k);
+	put(buf, ",");
+	put(buf, i);
+	put(buf, ",");
+	put(buf, x);
+	put(buf, ");");
+	put_text(buf, lf_reload());
+	lf_raw = 1;
+	put_lf_name(buf, "goto _lp", (int)site);
+	put(buf, ";}}");
+	return finish(buf);
+}
+
+static Text *lf_statement (Node *n, Node *frame) {
+	if (n->token == token_statement && n->value == token_if) {
+		Node *otherwise = nodes_get(n->child.nodes, 2);
+		Buf buf = buf_new();
+		put(&buf, "if(");
+		put_text(&buf, lf_condition(nodes_get(n->child.nodes, 0), frame));
+		put(&buf, "){");
+		put_text(&buf, lf_statement(nodes_get(n->child.nodes, 1), frame));
+		put(&buf, "}");
+		if (otherwise) {
+			put(&buf, "else{");
+			put_text(&buf, lf_statement(otherwise, frame));
+			put(&buf, "}");
+		}
+		return finish(&buf);
+	}
+	if (n->token == token_statement && n->value == token_else) return lf_statement(n->child.nodes->items[0], frame);
+	if (n->token == token_statement) return lf_loop(n);
+	if (n->token == token_subroutine) return lf_body(n);
+	if (n->value != token_operator) return lf_statement(n->child.nodes->items[0], frame);
+	Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
+	Buf buf = buf_new();
+	if (lhs->token == token_identifier && !is_int_id(lhs)) {
+		put_text(&buf, lf_local(lhs, frame, 2));
+		put(&buf, "=");
+		put_text(&buf, lf_value(rhs, frame));
+		put(&buf, ";");
+		return finish(&buf);
+	}
+	if (lhs->token == token_identifier) {
+		Text *var = lf_local(lhs, frame, 0);
+		put_text(&buf, var);
+		put(&buf, "=");
+		if (n->props == token_increment || n->props == token_decrement) {
+			put_text(&buf, int_apply(n->props == token_increment ? "+" : "-", var, text_ascii("1LL")));
+		} else if (n->props == token_initialize || n->props == token_assignment) {
+			put_text(&buf, lf_int(rhs, frame));
+		} else {
+			put_text(&buf, int_apply(int_assign_operator(n->props), var, lf_int(rhs, frame)));
+		}
+		put(&buf, ";");
+		return finish(&buf);
+	}
+	int k = lf_var(lhs->child.nodes->items[0], frame, 1);
+	char i[32], x[32];
+	int64_t t = lf_tmp++;
+	snprintf(i, sizeof(i), "_li%lld", (long long)t);
+	snprintf(x, sizeof(x), "_lx%lld", (long long)t);
+	put(&buf, "{i64 ");
+	put(&buf, i);
+	put(&buf, "=");
+	put_text(&buf, lf_int(lhs->child.nodes->items[1], frame));
+	int plain = n->props == token_initialize || n->props == token_assignment;
+	if (lf_raw) return lf_raw_write(&buf, k, i, x, plain ? rhs : NULL, n, frame);
+	put(&buf, ";i64 ");
+	put(&buf, x);
+	put(&buf, "=");
+	if (plain) {
+		put_text(&buf, lf_value(rhs, frame));
+	} else {
+		Buf at = buf_new();
+		put_lf_at(&at, k, i);
+		put_text(&buf, lf_call(lf_compound(n->props), finish(&at), lf_value(rhs, frame)));
+	}
+	int64_t site = lf_site++;
+	put(&buf, ";if(__builtin_expect((u64)");
+	put(&buf, i);
+	put(&buf, "<");
+	put_lf_name(&buf, "_ln", k);
+	put(&buf, ",1))");
+	put_lf_name(&buf, "_la", k);
+	put(&buf, "[");
+	put(&buf, i);
+	put(&buf, "]=");
+	put(&buf, x);
+	put(&buf, ";else{idx_put_i(");
+	put_lf_name(&buf, "_lv", k);
+	put(&buf, ",");
+	put(&buf, i);
+	put(&buf, ",");
+	put(&buf, x);
+	put(&buf, ");");
+	put_text(&buf, lf_reload());
+	put(&buf, "}}");
+	put_lf_name(&buf, "_lp", (int)site);
+	put(&buf, ":;");
+	return finish(&buf);
+}
+
+static Text *lf_body (Node *body) {
+	Buf buf = buf_new();
+	for (size_t i = 0; i < body->child.nodes->length; i++) put_text(&buf, lf_statement(body->child.nodes->items[i], body));
+	return finish(&buf);
+}
+
+static Text *lf_loop (Node *n) {
+	NodeList *parts = n->child.nodes;
+	Buf buf = buf_new();
+	put(&buf, "{");
+	if (n->value == token_while) {
+		put(&buf, "while(");
+		put_text(&buf, lf_condition(parts->items[0], n));
+		put(&buf, "){");
+		put_text(&buf, lf_body(parts->items[1]));
+		put(&buf, "}}");
+		return finish(&buf);
+	}
+	NodeList *entries = parts->items[0]->child.nodes;
+	for (size_t i = 0; i + 2 < entries->length; i++) put_text(&buf, lf_statement(entries->items[i], n));
+	put(&buf, "while(");
+	put_text(&buf, lf_condition(entries->items[entries->length - 2], n));
+	put(&buf, "){");
+	put_text(&buf, lf_body(parts->items[1]));
+	put_text(&buf, lf_statement(entries->items[entries->length - 1], n));
+	put(&buf, "}}");
+	return finish(&buf);
+}
+
+/* the loop n with a fast copy in front of general, its compiled general copy, when it fits */
+static Text *compile_fast_loop (Node *n, Text *general) {
+	lf_n = lf_nframes = lf_full = 0;
+	lf_collect_frames(n);
+	if (lf_full || !lf_loop_ok(n)) return general;
+	int arrays = 0;
+	for (int k = 0; k < lf_n; k++) arrays += lf_array[k] == 1;
+	if (!arrays) return general;
+	lf_id = lf_counter++;
+	Buf buf = buf_new();
+	put(&buf, "{i64 _lg=1;");
+	for (int k = 0; k < lf_n; k++) {
+		put_lf_name(&buf, "i64 _lv", k);
+		put(&buf, "=");
+		if (lf_inner[k]) put(&buf, "0");
+		else put_text(&buf, lf_place[k]);
+		put(&buf, ";");
+		if (lf_array[k] != 1) continue;
+		put_lf_name(&buf, "p64 _la", k);
+		put_lf_name(&buf, "=0;u64 _ln", k);
+		put(&buf, "=0;if(!any_is_mem(");
+		put_lf_name(&buf, "_lv", k);
+		put(&buf, ")||arr_is_f64(any_to_val(");
+		put_lf_name(&buf, "_lv", k);
+		put(&buf, ",p64)))_lg=0;");
+	}
+	put(&buf, "if(_lg){i64 _lk=1;");
+	for (int k = 0; k < lf_n; k++) {
+		if (lf_array[k] != 1) continue;
+		put_lf_name(&buf, "if(!arr_int_ready(_lv", k);
+		put(&buf, "))_lk=0;");
+	}
+	put(&buf, "if(_lk){");
+	lf_raw = 1;
+	lf_site = 0;
+	put_text(&buf, lf_reload());
+	put_text(&buf, lf_loop(n));
+	lf_raw = 0;
+	put_lf_name(&buf, "goto _ld", 0);
+	put(&buf, ";}");
+	put_text(&buf, lf_plain());
+	put_text(&buf, lf_reload());
+	lf_site = 0;
+	put_text(&buf, lf_loop(n));
+	put_lf_name(&buf, "_ld", 0);
+	put(&buf, ":;");
+	for (int k = 0; k < lf_n; k++) {
+		if (lf_array[k] == 1 || lf_inner[k]) continue;
+		put_text(&buf, lf_place[k]);
+		put_lf_name(&buf, "=_lv", k);
+		put(&buf, ";");
+	}
+	put(&buf, "rax=false;}else{");
+	put_text(&buf, general);
+	put(&buf, "}}");
+	return finish(&buf);
+}
+
+/* ------------------------------------------------------------------ versioned loops
+
+   A loop that calls nothing, whose body starts with statements x = a[i] (an int index, a not x) or
+   is one fast block after them, has a fast copy in front of the general one. Until the first other
+   statement an iteration has only set such locals, which running it again sets the same, so there
+   the copy reads an element in place and a block skips its general path: an element past the length
+   or of something not an array, or a block whose guard fails, jumps to the same iteration in the
+   general copy, which runs the rest of the loop. The general copy does not version its inner loops. */
+
+static int64_t vl_counter;
+static int vl_off;
+
+/* x = a[i] with x a local, a another variable and i an int */
+static int vl_prefix (Node *n) {
+	int64_t v;
+	while (n && n->token == token_expression && n->value != token_operator && n->child_kind == CHILD_NODES && n->child.nodes
+			&& n->child.nodes->length == 1) n = n->child.nodes->items[0];
+	if (!n || n->token != token_expression || n->value != token_operator || n->child_kind != CHILD_NODES || !n->child.nodes) return 0;
+	if (n->props != token_initialize && n->props != token_assignment) return 0;
+	Node *x = nodes_get(n->child.nodes, 0), *r = nodes_get(n->child.nodes, 1);
+	if (!x || x->token != token_identifier || x->global || x->self || x->child_kind != CHILD_STR) return 0;
+	while (r && r->token == token_expression && r->value != token_operator && r->child_kind == CHILD_NODES && r->child.nodes
+			&& r->child.nodes->length == 1) r = r->child.nodes->items[0];
+	if (!r || r->token != token_expression || r->value != token_operator || r->props != token_membership
+			|| r->child_kind != CHILD_NODES || !r->child.nodes || r->child.nodes->length != 2) return 0;
+	Node *a = r->child.nodes->items[0], *i = r->child.nodes->items[1];
+	if (!a || a->token != token_identifier || a->self || a->child_kind != CHILD_STR || text_equal(a->child.str, x->child.str)) return 0;
+	return is_int_expr(i) || int_literal(i, &v);
+}
+
+/* whether the loop with this body gets a fast copy */
+static int vl_fits (Node *loop, Node *body) {
+	if (vl_off || !body || body->token != token_subroutine || body->child_kind != CHILD_NODES || !body->child.nodes) return 0;
+	if (body->types == token_subroutine || !hoist_pure(loop) || frame_has(body, token_continue)) return 0;
+	lf_n = lf_nframes = lf_full = 0;
+	lf_collect_frames(loop);
+	if (!lf_full && lf_loop_ok(loop)) {
+		for (int k = 0; k < lf_n; k++) if (lf_array[k] == 1) return 0;
+	}
+	NodeList *entries = body->child.nodes;
+	size_t fast = fast_suffix(entries, body), p = 0;
+	while (p < fast && vl_prefix(entries->items[p])) p++;
+	return p > 0 || (p == fast && fast < entries->length);
+}
+
+/* whether anything in n assigns a variable named name */
+static int vl_assigns (Node *n, Text *name) {
+	if (!n) return 0;
+	if (n->token == token_expression && n->value == token_operator && n->child_kind == CHILD_NODES && n->child.nodes) {
+		Node *x = nodes_get(n->child.nodes, 0);
+		int writes = n->props != token_membership && n->props != token_properties && n->props != token_expression
+			&& (n->props == token_initialize || n->props == token_assignment || n->props == token_increment
+				|| n->props == token_decrement || lf_compound(n->props));
+		if (writes && x && x->token == token_identifier && x->child_kind == CHILD_STR && text_equal(x->child.str, name)) return 1;
+	}
+	if (n->child_kind != CHILD_NODES || !n->child.nodes) return 0;
+	for (size_t i = 0; i < n->child.nodes->length; i++) if (vl_assigns(n->child.nodes->items[i], name)) return 1;
+	return 0;
+}
+
+/* a variable the loop being versioned never assigns */
+static int vl_invariant (Node *n) {
+	return vl_loop && n && n->token == token_identifier && !n->self && n->child_kind == CHILD_STR && !vl_assigns(vl_loop, n->child.str);
+}
+
+static void put_vl_label (Buf *buf, const char *prefix, int64_t exit) {
+	put(buf, prefix);
+	put_i64(buf, exit);
+	put(buf, ":;");
+}
+
+static int is_flt_expr (Node *n) {
+	if (!n) return 0;
+	if (is_flt_id(n)) return 1;
+	Node *sq = flt_sqrt_arg(n);
+	if (sq && is_flt_expr(sq)) return 1;
+	if (n->token == token_expression) {
+		if (n->value == token_operator) {
+			if (n->props == token_float) return 1;
+			switch (n->props) {
+				case token_addition:
+				case token_subtract:
+				case token_multiply:
+				case token_division:
+					return is_flt_expr(nodes_get(n->child.nodes, 0)) || is_flt_expr(nodes_get(n->child.nodes, 1));
+				default: return 0;
+			}
+		}
+		if (n->child.nodes && n->child.nodes->length == 1) {
+			return is_flt_expr(n->child.nodes->items[0]);
+		}
+	}
+	return 0;
+}
+
+static Text *compile_flt_expr (Node *n, Node *frame, int64_t stack, int64_t index) {
+	if (!n) return text_ascii("0.0");
+	Node *sq = flt_sqrt_arg(n);
+	Node *sq_obj = sq ? nodes_get(nodes_get(n->child.nodes, 0)->child.nodes, 0) : NULL;
+	if (fast_on && sq && sq_obj->global && is_flt_expr(sq)) {
+		Buf buf = buf_new();
+		put(&buf, "sqrt(");
+		put_text(&buf, compile_flt_expr(sq, frame, stack, index));
+		put(&buf, ")");
+		return finish(&buf);
+	}
+	if (fast_on && fast_typed_call(n)) {
+		Node *callee = nodes_get(n->child.nodes, 0), *args = nodes_get(n->child.nodes, 1);
+		Buf buf = buf_new();
+		put(&buf, "fun");
+		put_i64(&buf, typed_name[typed_find_slot(callee->value)]);
+		put(&buf, "_f(");
+		for (size_t i = 0; i < args->child.nodes->length; i++) {
+			if (i) put(&buf, ",");
+			put_text(&buf, compile_flt_expr(args->child.nodes->items[i], frame, stack, index));
+		}
+		put(&buf, ")");
+		return finish(&buf);
+	}
+	if (fast_on && fast_field(n)) return fast_field_read(n, frame, stack, index);
+	int local = fast_on ? fast_find_local(n, frame, stack, 0) : -1;
+	if (local >= 0) {
+		Buf buf = buf_new();
+		put_fast_name(&buf, "_fl", local);
+		return finish(&buf);
+	}
+	if (is_int_expr(n)) {
+		Buf buf = buf_new();
+		put(&buf, "((f64)");
+		put_text(&buf, compile_int_expr(n, frame, stack, index));
+		put(&buf, ")");
+		return finish(&buf);
+	}
+	if (sq && is_flt_expr(sq) && flt_pure(sq) && sq_obj->global) {
+		/* the hardware root while math is still the math module with its own sqrt; otherwise the
+		   generic call, which may evaluate the pure argument again */
+		int64_t t = flt_tmp++;
+		Buf buf = buf_new();
+		put(&buf, "({i64 _sm");
+		put_i64(&buf, t);
+		put(&buf, ";{");
+		put_text(&buf, compile_identifier_prologue(0, sq_obj, frame, stack, sq_obj->index));
+		put(&buf, "_sm");
+		put_i64(&buf, t);
+		put(&buf, "=*pax;}f64 _sx");
+		put_i64(&buf, t);
+		put(&buf, "=");
+		put_text(&buf, compile_flt_expr(sq, frame, stack, index));
+		put(&buf, ";math_sqrt_native(_sm");
+		put_i64(&buf, t);
+		put(&buf, ")?sqrt(_sx");
+		put_i64(&buf, t);
+		put(&buf, "):({");
+		put_text(&buf, compile_dispatch(0, n, frame, stack, index));
+		put(&buf, "any_to_f64(rax);});})");
+		return finish(&buf);
+	}
+	if (n->token == token_expression && n->value == token_operator && n->props == token_expression
+			&& n->child_kind == CHILD_NODES && n->child.nodes) {
+		Node *callee = nodes_get(n->child.nodes, 0), *args = nodes_get(n->child.nodes, 1);
+		int t = callee && callee->token == token_identifier && callee->global ? typed_find_slot(callee->value) : -1;
+		int ok = t >= 0 && args && args->child_kind == CHILD_NODES && args->child.nodes
+			&& (int64_t)args->child.nodes->length == typed_params[t];
+		for (size_t i = 0; ok && i < args->child.nodes->length; i++) ok = flt_pure(args->child.nodes->items[i]);
+		if (ok) {
+			/* the typed twin while the global still holds that function; otherwise the generic call */
+			int64_t k = flt_tmp++;
+			Buf buf = buf_new();
+			put(&buf, "({i64 _tc");
+			put_i64(&buf, k);
+			put(&buf, ";{");
+			put_text(&buf, compile_identifier_prologue(0, callee, frame, stack, callee->index));
+			put(&buf, "_tc");
+			put_i64(&buf, k);
+			put(&buf, "=*pax;}");
+			for (size_t i = 0; i < args->child.nodes->length; i++) {
+				put(&buf, "f64 _ta");
+				put_i64(&buf, k);
+				put(&buf, "_");
+				put_i64(&buf, (int64_t)i);
+				put(&buf, "=");
+				put_text(&buf, compile_flt_expr(args->child.nodes->items[i], frame, stack, index));
+				put(&buf, ";");
+			}
+			put(&buf, "(any_is_fun(_tc");
+			put_i64(&buf, k);
+			put(&buf, ")&&fun_to_get(any_to_val(_tc");
+			put_i64(&buf, k);
+			put(&buf, ",p64),x64)==&fun");
+			put_i64(&buf, typed_name[t]);
+			put(&buf, ")?fun");
+			put_i64(&buf, typed_name[t]);
+			put(&buf, "_f(");
+			for (size_t i = 0; i < args->child.nodes->length; i++) {
+				if (i) put(&buf, ",");
+				put(&buf, "_ta");
+				put_i64(&buf, k);
+				put(&buf, "_");
+				put_i64(&buf, (int64_t)i);
+			}
+			put(&buf, "):({");
+			put_text(&buf, compile_dispatch(0, n, frame, stack, index));
+			put(&buf, "any_to_f64(rax);});})");
+			return finish(&buf);
+		}
+	}
+	if (is_flt_id(n)) {
+		Buf buf = buf_new();
+		put(&buf, "({");
+		put_text(&buf, compile_identifier_prologue(0, n, frame, stack, n->index));
+		put(&buf, flt_in_object(n, frame) ? "any_to_f64(*pax);})" : "bits_to_f64(*pax);})");
+		return finish(&buf);
+	}
+	Node *element = flt_element_index(n);
+	if (element) {
+		int64_t k = flt_tmp++;
+		Buf buf = buf_new();
+		put(&buf, "({");
+		put_text(&buf, compile_dispatch(0, nodes_get(n->child.nodes, 0), frame, stack, index));
+		put(&buf, "i64 _ao");
+		put_i64(&buf, k);
+		put(&buf, "=rax;");
+		put_text(&buf, compile_dispatch(0, element, frame, stack, index));
+		put(&buf, "idx_get_f64(rax,_ao");
+		put_i64(&buf, k);
+		put(&buf, ");})");
+		return finish(&buf);
+	}
+	Node *field = flt_field_key(n);
+	if (field) {
+		int64_t k = flt_tmp++;
+		Buf buf = buf_new();
+		put(&buf, "({");
+		put_text(&buf, compile_dispatch(0, nodes_get(n->child.nodes, 0), frame, stack, index));
+		put(&buf, "i64 _ko");
+		put_i64(&buf, k);
+		put(&buf, "=rax;");
+		put_text(&buf, compile_key(field->child.str));
+		put(&buf, "static fsite _kp");
+		put_i64(&buf, k);
+		put(&buf, "={-1};key_get_f64(rax,_ko");
+		put_i64(&buf, k);
+		put(&buf, ",&_kp");
+		put_i64(&buf, k);
+		put(&buf, ");})");
+		return finish(&buf);
+	}
+	if (n->token == token_literal || n->token == token_operator) {
+		int64_t kind = n->token == token_operator ? n->props : n->value;
+		if (kind == token_identifier || kind == token_variable) kind = n->props;
+		if (kind == token_number) {
+			char num[64];
+			if (n->literal_exact == 1) {
+				double v = (double)n->literal_coef * pow(10.0, (double)n->props);
+				snprintf(num, sizeof(num), "(%a)", v);
+			} else {
+				snprintf(num, sizeof(num), "(%a)", n->child.num);
+			}
+			return text_ascii(num);
+		}
+		if (kind == token_subtract || kind == token_addition) return text_ascii("0.0");
+	}
+	if (n->token == token_expression) {
+		if (n->value == token_operator) {
+			Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
+			if (n->props == token_float) return compile_flt_expr(rhs, frame, stack, index);
+			const char *op = NULL;
+			switch (n->props) {
+				case token_addition: op = "+"; break;
+				case token_subtract: op = "-"; break;
+				case token_multiply: op = "*"; break;
+				case token_division: op = "/"; break;
+			}
+			if (op) {
+				Buf buf = buf_new();
+				put(&buf, "(");
+				put_text(&buf, compile_flt_expr(lhs, frame, stack, index));
+				put(&buf, op);
+				put_text(&buf, compile_flt_expr(rhs, frame, stack, index));
+				put(&buf, ")");
+				return finish(&buf);
+			}
+		} else if (n->child.nodes && n->child.nodes->length == 1) {
+			return compile_flt_expr(n->child.nodes->items[0], frame, stack, index);
+		}
+	}
+	Buf buf = buf_new();
+	put(&buf, "({");
+	put_text(&buf, compile_dispatch(0, n, frame, stack, index));
+	put(&buf, "any_to_f64(rax);})");
+	return finish(&buf);
+}
+
+static int direct_ok (Node *fn) {
+	if (!fn || fn->superclass || fn->types == token_subroutine || frame_has(fn, token_try)) return 0;
+	if (fn->child_kind != CHILD_NODES || !fn->child.nodes || fn->child.nodes->length != 2) return 0;
+	Node *params = fn->child.nodes->items[0];
+	if (!params || params->token != token_expression || params->props != token_parameters) return 0;
+	if (params->child_kind != CHILD_NODES || !params->child.nodes || params->child.nodes->length > 8) return 0;
+	int typed = 0;
+	for (size_t i = 0; i < params->child.nodes->length; i++) {
+		Node *p = params->child.nodes->items[i];
+		if (!p || p->token != token_identifier || p->props == token_iterable) return 0;
+		if (p->declared != token_float && p->declared != token_integer) continue;
+		if (flt_in_object(p, params)) return 0;
+		typed = 1;
+	}
+	return typed;
+}
+
+/* the function a call of callee with args goes to directly, or -1 */
+static int direct_call (Node *callee, Node *args, Node *frame) {
+	(void)frame;
+	if (!callee || callee->token != token_identifier || !callee->global) return -1;
+	int d = direct_count - 1;
+	while (d >= 0 && direct_slot[d] != callee->value) d--;
+	if (d < 0) return -1;
+	size_t count = direct_node[d]->child.nodes->items[0]->child.nodes->length;
+	size_t given = args && args->child_kind == CHILD_NODES && args->child.nodes ? args->child.nodes->length : 0;
+	if (given != count) return -1;
+	for (size_t i = 0; i < given; i++) {
+		Node *a = args->child.nodes->items[i];
+		if (!a || a->props == token_iterable || !hoist_pure(a)) return -1;
+	}
+	return d;
+}
+
+/* an argument for a raw parameter of kind, converted as the parameter converts the value */
+static Text *direct_arg (int64_t value, Node *arg, int64_t kind, Node *frame, int64_t stack, int64_t index) {
+	Buf buf = buf_new();
+	if (kind == token_float && arg->token == token_literal && arg->value == token_number && arg->literal_exact == 1
+			&& arg->props >= -17 && arg->props <= 17) {
+		/* dec_to_f64 of the literal, done here */
+		static const int64_t pow10[18] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000,
+			1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000,
+			1000000000000000, 10000000000000000, 100000000000000000};
+		int64_t c = arg->literal_coef, e = arg->props;
+		double x = c == 0 ? 0.0 : e == 0 ? (double)c : e > 0 ? (double)c * (double)pow10[e] : (double)c / (double)pow10[-e];
+		char num[64];
+		snprintf(num, sizeof(num), "f64_to_bits(%a)", x);
+		put(&buf, num);
+		return finish(&buf);
+	}
+	if (kind == token_float && is_flt_expr(arg)) {
+		put(&buf, "f64_to_bits(");
+		put_text(&buf, compile_flt_expr(arg, frame, stack, index));
+		put(&buf, ")");
+		return finish(&buf);
+	}
+	if (kind == token_float && is_int_expr(arg)) {
+		put(&buf, "f64_to_bits(int_to_f64(");
+		put_text(&buf, compile_int_expr(arg, frame, stack, index));
+		put(&buf, "))");
+		return finish(&buf);
+	}
+	if (kind == token_integer && is_int_expr(arg)) {
+		put(&buf, "any_to_int(int_to_any(");
+		put_text(&buf, compile_int_expr(arg, frame, stack, index));
+		put(&buf, "))");
+		return finish(&buf);
+	}
+	put(&buf, "({");
+	put_text(&buf, compile_dispatch(value, arg, frame, stack, index));
+	put(&buf, kind == token_float ? "f64_to_bits(any_to_f64(rax));})" : "any_to_int(rax);})");
+	return finish(&buf);
+}
+
 static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Node *callee = nodes_get(child, 0);
 	if (value == token_expression && callee && callee->token == token_method) {
 		return compile_method(callee, nodes_get(child, 1), frame, stack, index);
 	}
+	Node *lhs = nodes_get(child, 0), *rhs = nodes_get(child, 1);
+	int used = child != discarded_op;
+	if (lit_seal && value == token_initialize && frame == lit_seal && lit_raw_entry(child)) {
+		Buf buf = buf_new();
+		put(&buf, "{f64 _fv=");
+		put_text(&buf, compile_flt_expr(rhs, frame, stack, index));
+		put(&buf, ";");
+		put_text(&buf, compile_dispatch(value, lhs, frame, stack, index));
+		put(&buf, "*pax=f64_to_bits(_fv);pax[");
+		put_i64(&buf, lit_cap);
+		put(&buf, "]=key_to_flt(rax);}");
+		return finish(&buf);
+	}
+	Node *element = flt_element_index(lhs);
+	if (element && is_flt_expr(rhs)) {
+		const char *aop = NULL;
+		switch (value) {
+			case token_assignment: aop = ""; break;
+			case token_assignment_addition: aop = "+"; break;
+			case token_assignment_subtract: aop = "-"; break;
+			case token_assignment_multiply: aop = "*"; break;
+			case token_assignment_division: aop = "/"; break;
+		}
+		if (aop) {
+			/* stored raw when the array holds raw f64s */
+			Buf buf = buf_new();
+			put(&buf, "{");
+			put_text(&buf, compile_dispatch(0, nodes_get(lhs->child.nodes, 0), frame, stack, index));
+			put(&buf, "i64 _ao=rax;");
+			put_text(&buf, compile_dispatch(0, element, frame, stack, index));
+			put(&buf, "i64 _ai=rax;");
+			if (*aop) put(&buf, "f64 _fo=idx_get_f64(_ai,_ao);");
+			put(&buf, "f64 _fv=");
+			if (*aop) {
+				put(&buf, "_fo");
+				put(&buf, aop);
+				put(&buf, "(");
+			}
+			put_text(&buf, compile_flt_expr(rhs, frame, stack, index));
+			if (*aop) put(&buf, ")");
+			put(&buf, ";idx_set_f64(_ai,_ao,_fv);");
+			if (used) put(&buf, "rax=flt_to_any(_fv);");
+			put(&buf, "}");
+			return finish(&buf);
+		}
+	}
+	Node *field = flt_field_key(lhs);
+	if (fast_on && fast_field(lhs) && fast_field_rhs(value, rhs)) {
+		const char *aop = NULL;
+		switch (value) {
+			case token_assignment: aop = ""; break;
+			case token_assignment_addition: aop = "+"; break;
+			case token_assignment_subtract: aop = "-"; break;
+			case token_assignment_multiply: aop = "*"; break;
+			case token_assignment_division: aop = "/"; break;
+		}
+		if (aop) {
+			Text *place = fast_field_place(lhs, frame, stack, index);
+			Buf buf = buf_new();
+			put(&buf, "{f64 _fv=");
+			if (*aop) {
+				put(&buf, "bits_to_f64(");
+				put_text(&buf, place);
+				put(&buf, ")");
+				put(&buf, aop);
+				put(&buf, "(");
+			}
+			put_text(&buf, compile_flt_expr(rhs, frame, stack, index));
+			if (*aop) put(&buf, ")");
+			put(&buf, ";");
+			put_text(&buf, place);
+			put(&buf, "=f64_to_bits(_fv);}");
+			return finish(&buf);
+		}
+	}
+	if (field && is_flt_expr(rhs)) {
+		const char *aop = NULL;
+		switch (value) {
+			case token_assignment: aop = ""; break;
+			case token_assignment_addition: aop = "+"; break;
+			case token_assignment_subtract: aop = "-"; break;
+			case token_assignment_multiply: aop = "*"; break;
+			case token_assignment_division: aop = "/"; break;
+		}
+		if (aop) {
+			/* stored raw in the field when the object allows it, so nothing is allocated */
+			int64_t k = flt_tmp++;
+			Buf buf = buf_new();
+			put(&buf, "{");
+			put_text(&buf, compile_dispatch(0, nodes_get(lhs->child.nodes, 0), frame, stack, index));
+			put(&buf, "i64 _ko=rax;");
+			put_text(&buf, compile_key(field->child.str));
+			put(&buf, "i64 _kk=rax;static fsite _kp");
+			put_i64(&buf, k);
+			put(&buf, "={-1};");
+			if (*aop) {
+				put(&buf, "f64 _fo=key_get_f64(_kk,_ko,&_kp");
+				put_i64(&buf, k);
+				put(&buf, ");");
+			}
+			put(&buf, "f64 _fv=");
+			if (*aop) {
+				put(&buf, "_fo");
+				put(&buf, aop);
+				put(&buf, "(");
+			}
+			put_text(&buf, compile_flt_expr(rhs, frame, stack, index));
+			if (*aop) put(&buf, ")");
+			put(&buf, ";key_set_f64(_kk,_ko,&_kp");
+			put_i64(&buf, k);
+			put(&buf, ",_fv);");
+			if (used) put(&buf, "rax=flt_to_any(_fv);");
+			put(&buf, "}");
+			return finish(&buf);
+		}
+	}
+	int local = fast_on ? fast_find_local(lhs, frame, stack, 0) : -1;
+	if (local >= 0) {
+		const char *aop = NULL;
+		switch (value) {
+			case token_initialize:
+			case token_assignment: aop = ""; break;
+			case token_assignment_addition: aop = "+"; break;
+			case token_assignment_subtract: aop = "-"; break;
+			case token_assignment_multiply: aop = "*"; break;
+			case token_assignment_division: aop = "/"; break;
+		}
+		if (aop) {
+			Buf buf = buf_new();
+			put(&buf, "{f64 _fv=");
+			put_text(&buf, compile_flt_expr(rhs, frame, stack, index));
+			put(&buf, ";");
+			put_fast_name(&buf, "_fl", local);
+			put(&buf, "=");
+			if (*aop) {
+				put_fast_name(&buf, "_fl", local);
+				put(&buf, aop);
+			}
+			put(&buf, "_fv;}");
+			return finish(&buf);
+		}
+	}
+	if (is_flt_id(lhs) && (!lhs->types || (node_req(frame)->types != token_subroutine))) {
+		int boxed = flt_in_object(lhs, frame);
+		const char *load = boxed ? "any_to_f64(*pax)" : "bits_to_f64(*pax)";
+		const char *store = boxed ? "*pax=flt_to_any(" : "*pax=f64_to_bits(";
+		const char *aop = NULL;
+		switch (value) {
+			case token_initialize:
+			case token_assignment: aop = ""; break;
+			case token_assignment_addition: aop = "+"; break;
+			case token_assignment_subtract: aop = "-"; break;
+			case token_assignment_multiply: aop = "*"; break;
+			case token_assignment_division: aop = "/"; break;
+			case token_increment:
+			case token_decrement: {
+				Buf buf = buf_new();
+				put(&buf, "{");
+				put_text(&buf, compile_identifier_prologue(0, lhs, frame, stack, lhs->index));
+				put(&buf, store);
+				put(&buf, load);
+				put(&buf, value == token_increment ? "+1.0" : "-1.0");
+				put(&buf, ");}");
+				return finish(&buf);
+			}
+		}
+		if (aop) {
+			Buf buf = buf_new();
+			put(&buf, "{f64 _fv=");
+			put_text(&buf, compile_flt_expr(rhs, frame, stack, index));
+			put(&buf, ";");
+			put_text(&buf, compile_identifier_prologue(0, lhs, frame, stack, lhs->index));
+			put(&buf, store);
+			if (*aop) {
+				put(&buf, load);
+				put(&buf, aop);
+			}
+			put(&buf, "_fv);");
+			if (used) {
+				put(&buf, "rax=flt_to_any(");
+				put(&buf, load);
+				put(&buf, ");");
+			}
+			put(&buf, "}");
+			return finish(&buf);
+		}
+	}
+	Text *integer = compile_int_operator(value, lhs, rhs, used, frame, stack, index);
+	if (integer) return integer;
+	int64_t literal;
+	if ((value == token_membership || value == token_assignment_membership) && (is_int_expr(rhs) || int_literal(rhs, &literal))) {
+		Buf buf = buf_new();
+		put(&buf, "{");
+		put_text(&buf, compile_dispatch(value, lhs, frame, stack, index));
+		put(&buf, "i64 rbx=rax;p64 pbx=pax;{i64 _ii=");
+		put_text(&buf, compile_int_expr(rhs, frame, stack, index));
+		if (value == token_membership && vl_exit >= 0) {
+			/* an element of an array of values within its length; anything else restarts the iteration
+			   in the general copy */
+			put(&buf, ";p64 _vo=any_to_val(rbx,p64);if(__builtin_expect(!any_is_mem(rbx)||(u64)_ii>=len_to_get(_vo,u64),0))goto _vg");
+			put_i64(&buf, vl_exit);
+			put(&buf, ";pax=&mem_to_get(_vo,p64)[_ii];rax=*pax;}}");
+			return finish(&buf);
+		}
+		put(&buf, value == token_membership ? ";p64 slt;rax=any_to_idx_i(_ii,rbx,&slt,0);pax=slt;}}"
+			: ";p64 slt;rax=any_to_idx_i(_ii,rbx,&slt,pbx);pax=slt;}}");
+		return finish(&buf);
+	}
+	if (is_flt_expr(lhs) || is_flt_expr(rhs)) {
+		const char *cmp = NULL;
+		switch (value) {
+			case token_less_than: cmp = "<"; break;
+			case token_equal_less_than: cmp = "<="; break;
+			case token_greater_than: cmp = ">"; break;
+			case token_equal_greater_than: cmp = ">="; break;
+			case token_compare: cmp = "=="; break;
+			case token_uncompare: cmp = "!="; break;
+		}
+		if (cmp) {
+			Buf buf = buf_new();
+			put(&buf, "{f64 _fl=");
+			put_text(&buf, compile_flt_expr(lhs, frame, stack, index));
+			put(&buf, ";f64 _fr=");
+			put_text(&buf, compile_flt_expr(rhs, frame, stack, index));
+			put(&buf, ";rax=var_to_any(_fl");
+			put(&buf, cmp);
+			put(&buf, "_fr);}");
+			return finish(&buf);
+		}
+		const char *op = NULL;
+		switch (value) {
+			case token_addition: op = "+"; break;
+			case token_subtract: op = "-"; break;
+			case token_multiply: op = "*"; break;
+			case token_division: op = "/"; break;
+		}
+		if (op) {
+			Buf buf = buf_new();
+			put(&buf, "{f64 _fl=");
+			put_text(&buf, compile_flt_expr(lhs, frame, stack, index));
+			put(&buf, ";f64 _fr=");
+			put_text(&buf, compile_flt_expr(rhs, frame, stack, index));
+			put(&buf, ";rax=flt_to_any(_fl");
+			put(&buf, op);
+			put(&buf, "_fr);}");
+			return finish(&buf);
+		}
+	}
+	int d = value == token_expression ? direct_call(lhs, rhs, frame) : -1;
+	Text *args = NULL;
 	Buf buf = buf_new();
 	put(&buf, "{");
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 0), frame, stack, index));
 	put(&buf, "i64 rbx=rax;p64 pbx=pax;{");
+	if (d >= 0) {
+		Node *params = direct_node[d]->child.nodes->items[0];
+		for (size_t i = 0; i < params->child.nodes->length; i++) {
+			Node *p = params->child.nodes->items[i];
+			direct_kind[i] = p->declared == token_float || p->declared == token_integer ? p->declared : 0;
+		}
+		int typed = 0;
+		for (size_t i = 0; i < params->child.nodes->length; i++) typed += direct_kind[i] != 0;
+		Node *outer_args = direct_args;
+		int outer_hits = direct_hits;
+		direct_args = rhs;
+		direct_hits = 0;
+		args = compile_dispatch(value, rhs, frame, stack, index);
+		int hits = direct_hits;
+		direct_args = outer_args;
+		direct_hits = outer_hits;
+		if (hits != typed) d = -1;
+	}
+	if (d >= 0) {
+		put(&buf, "if(any_is_fun(rbx)&&fun_to_get(any_to_val(rbx,p64),x64)==&fun");
+		put_i64(&buf, direct_name[d]);
+		put(&buf, "){");
+		put_text(&buf, args);
+		put(&buf, "pbx=any_to_obj(rbx,1);rax=fun");
+		put_i64(&buf, direct_name[d]);
+		put(&buf, "_r(rdi,rsp,pbx);}else{");
+		put_text(&buf, compile_operator_epilogue(value, nodes_get(child, 1), frame, stack, index));
+		put(&buf, "}}}");
+		return finish(&buf);
+	}
 	put_text(&buf, compile_operator_epilogue(value, nodes_get(child, 1), frame, stack, index));
 	put(&buf, "}}");
+	if ((value == token_initialize || value == token_assignment) && lhs && lhs->token == token_identifier) {
+		int t = typed_find_node(rhs);
+		int64_t slot = ident_global_slot(lhs, frame);
+		if (t >= 0 && slot >= 0) typed_slot[t] = slot;
+		for (int d = 0; d < direct_count; d++) if (direct_node[d] == rhs && slot >= 0) direct_slot[d] = slot;
+	}
 	return finish(&buf);
 }
 
@@ -1114,8 +3846,8 @@ static Text *compile_operator_epilogue (int64_t value, Node *child, Node *frame,
 			put(&buf, "if(rbp==0){{");
 			put_text(&buf, compile_dispatch(value, child, frame, stack, index));
 			put(&buf, value == token_for_in
-				? "}rsi=rax;rbp=any_to_obj(rax,1);}if(rdi<len_to_get(rbp,i64)){rax=*pbx=key_in_obj(rbp,rdi++,rsi);}else{break;}"
-				: "}rsi=rax;rbp=any_to_obj(rax,1);}if(rdi<len_to_get(rbp,i64)){rax=*pbx=key_of_obj(rbp,rdi++,rsi);}else{break;}");
+				? "}rsi=rax;rbp=any_to_plain(rax);}if(rdi<len_to_get(rbp,i64)){rax=*pbx=key_in_obj(rbp,rdi++,rsi);}else{break;}"
+				: "}rsi=rax;rbp=any_to_plain(rax);}if(rdi<len_to_get(rbp,i64)){rax=*pbx=key_of_obj(rbp,rdi++,rsi);}else{break;}");
 			return finish(&buf);
 		}
 		case token_logical_if: {
@@ -1183,6 +3915,8 @@ static Text *compound (int64_t op, Node *child, Node *frame, int64_t stack, int6
 static Text *compile_operator_dispatch (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	switch (value) {
 		case token_decimal: return text_ascii("rax=any_to_cast(rax,3);");
+		case token_float: return text_ascii("rax=any_to_cast(rax,4);");
+		case token_integer: return text_ascii("rax=any_to_cast(rax,9);");
 		case token_nil: return text_ascii("rax=any_to_cast(rax,8);");
 		case token_string: return text_ascii("rax=any_to_cast(rax,5);");
 		case token_object: return text_ascii("rax=any_to_cast(rax,6);");
@@ -1374,13 +4108,22 @@ static Text *compile_case (int64_t value, NodeList *child, Node *frame, int64_t 
 }
 
 static Text *compile_range (void) {
-	return text_ascii("if(!cfg){i64 rbp=any_to_obj(rax,1);p64 rsp=mem_to_get(rbp,p64);i64 rdi=len_to_get(rbp,i64);i64 rbx=sfg;for(i64 rsi=0;rsi<rdi;rsi++){if(cfg)break;rax=rsp[rsi];rax=any_to_cmp(rbx,rax);if(rax==true)zfg=cfg=1;}}");
+	return text_ascii("if(!cfg){i64 rbp=any_to_plain(rax);p64 rsp=mem_to_get(rbp,p64);i64 rdi=len_to_get(rbp,i64);i64 rbx=sfg;for(i64 rsi=0;rsi<rdi;rsi++){if(cfg)break;rax=rsp[rsi];rax=any_to_cmp(rbx,rax);if(rax==true)zfg=cfg=1;}}");
 }
 
 /* A loop body sits in its own block, since a body frame on the chain rebinds art for the rest of its
    block. When the body has a continue, the do-while condition and the for step run at the top of the
    next pass, behind lfg, so that continue reaches them. */
+static Text *compile_do_in (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+
 static Text *compile_do (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
+	loop_nest++;
+	Text *code = compile_do_in(value, child, frame, stack, index);
+	loop_nest--;
+	return code;
+}
+
+static Text *compile_do_in (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
 	if (!frame_has(nodes_get(child, 0), token_continue)) {
 		put(&buf, "while(1){{");
@@ -1402,28 +4145,266 @@ static Text *compile_do (int64_t value, NodeList *child, Node *frame, int64_t st
 	return finish(&buf);
 }
 
-static Text *compile_while (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
+/* one copy of a while loop */
+static Text *compile_while_copy (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
 	put(&buf, "while(1){");
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 0), frame, stack, index));
 	put(&buf, "i64 zfg=any_to_bit(rax,i64);if(!zfg)break;{");
+	Node *outer_body = loop_body;
+	loop_body = nodes_get(child, 1);
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 1), frame, stack, index));
+	loop_body = outer_body;
 	put(&buf, "}");
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 2), frame, stack, index));
 	put(&buf, "}");
 	return finish(&buf);
 }
 
+/* one copy of a for loop after its prologue */
+static Text *compile_for_copy (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
+	Buf buf = buf_new();
+	put(&buf, "while(1){");
+	put_text(&buf, compile_for_epilogue(value, child, frame, stack, 0));
+	put_text(&buf, compile_dispatch(value, nodes_get(child, 2), frame, stack, index));
+	put(&buf, "}");
+	return finish(&buf);
+}
+
+typedef Text *(*LoopCopy) (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+
+static int text_find (Text *t, size_t from, const char *s) {
+	size_t n = strlen(s);
+	for (size_t i = from; i + n <= t->length; i++) {
+		size_t j = 0;
+		while (j < n && t->units[i + j] == (unsigned char)s[j]) j++;
+		if (j == n) return (int)i;
+	}
+	return -1;
+}
+
+static int text_count (Text *t, const char *s) {
+	int c = 0;
+	for (int i = text_find(t, 0, s); i >= 0; i = text_find(t, (size_t)i + 1, s)) c++;
+	return c;
+}
+
+/* t with every s replaced by r */
+static Text *text_replace (Text *t, const char *s, Text *r) {
+	Buf buf = buf_new();
+	size_t n = strlen(s), at = 0;
+	for (int i = text_find(t, 0, s); i >= 0; i = text_find(t, at, s)) {
+		Text piece = {t->units + at, (size_t)i - at};
+		put_text(&buf, &piece);
+		put_text(&buf, r);
+		at = (size_t)i + n;
+	}
+	Text rest = {t->units + at, t->length - at};
+	put_text(&buf, &rest);
+	return finish(&buf);
+}
+
+/* a fast copy that is only element reads and one fitting block keeps the variables it addresses
+   directly in C locals: it calls no user code and throws nothing, it leaves only at its end or at a
+   jump to the general copy, where they are stored back, and globals are only read in it */
+#define VL_SLOTS 32
+static int vl_plain_calls (Text *fast) {
+	static const char *plain[] = {"__builtin_expect", "any_is_mem", "any_is_sub", "any_to_bit", "any_to_val", "bits_to_f64",
+		"f64_to_bits", "if", "len_to_get", "mem_to_get", "sqrt", "var_to_any", "while", "for", "switch", "int_to_any", "any_to_int",
+		"any_is_int", "fun_to_get", NULL};
+	for (size_t i = 0; i < fast->length; i++) {
+		if (fast->units[i] != '(') continue;
+		size_t b = i;
+		while (b > 0 && fast->units[b - 1] < 128 && (isalnum(fast->units[b - 1]) || fast->units[b - 1] == '_')) b--;
+		if (b == i) continue;
+		size_t n = i - b;
+		int ok = 0;
+		for (int k = 0; plain[k] && !ok; k++) {
+			ok = strlen(plain[k]) == n;
+			for (size_t c = 0; c < n && ok; c++) ok = fast->units[b + c] == (unsigned char)plain[k][c];
+		}
+		if (!ok) return 0;
+	}
+	return 1;
+}
+
+static Text *vl_locals (Text *fast, int64_t exit) {
+	char jump[48], slot[48], from[48];
+	snprintf(jump, sizeof(jump), "if(!_fg)goto _vg%lld;", (long long)exit);
+	if (text_find(fast, 0, jump) < 0 || !vl_plain_calls(fast)) return fast;
+	char names[VL_SLOTS][32];
+	int n = 0;
+	for (int i = text_find(fast, 0, "pax=&"); i >= 0 && n < VL_SLOTS; i = text_find(fast, (size_t)i + 1, "pax=&")) {
+		size_t j = (size_t)i + 5, len = 0;
+		char name[32];
+		while (j < fast->length && fast->units[j] != ';' && len + 1 < sizeof(name)) name[len++] = (char)fast->units[j++];
+		name[len] = 0;
+		if (j >= fast->length || len < 4 || name[len - 1] != ']') continue;
+		if (strncmp(name, "ars[", 4) && strncmp(name, "arv[", 4) && !(name[0] == 'f' && name[1] >= '0' && name[1] <= '9')) continue;
+		int ok = 1;
+		for (size_t c = 0; c < len && ok; c++) if (!strchr("abcdefghijklmnopqrstuvwxyz0123456789[]", name[c])) ok = 0;
+		for (int k = 0; k < n && ok; k++) if (!strcmp(names[k], name)) ok = 0;
+		if (!ok) continue;
+		snprintf(from, sizeof(from), "pax=&%s;", name);
+		if (text_count(fast, name) != text_count(fast, from)) continue;
+		if (name[0] == 'f') {
+			char decl[40];
+			size_t b = strcspn(name, "[");
+			snprintf(decl, sizeof(decl), "i64 %.*s[", (int)b, name);
+			if (text_find(fast, 0, decl) >= 0) continue;
+		}
+		strcpy(names[n++], name);
+	}
+	if (!n) return fast;
+	Buf store = buf_new();
+	for (int k = 0; k < n; k++) {
+		if (!strncmp(names[k], "ars[", 4)) continue;
+		snprintf(slot, sizeof(slot), "%s=_lc%lld_%d;", names[k], (long long)exit, k);
+		put(&store, slot);
+	}
+	Text *stores = finish(&store);
+	for (int k = 0; k < n; k++) {
+		snprintf(from, sizeof(from), "pax=&%s;", names[k]);
+		snprintf(slot, sizeof(slot), "pax=&_lc%lld_%d;", (long long)exit, k);
+		fast = text_replace(fast, from, text_ascii(slot));
+	}
+	char go[48];
+	snprintf(go, sizeof(go), "goto _vg%lld;", (long long)exit);
+	Buf leave = buf_new();
+	put(&leave, "{");
+	put_text(&leave, stores);
+	put(&leave, go);
+	put(&leave, "}");
+	fast = text_replace(fast, go, finish(&leave));
+	Buf buf = buf_new();
+	for (int k = 0; k < n; k++) {
+		snprintf(slot, sizeof(slot), "i64 _lc%lld_%d=%s;", (long long)exit, k, names[k]);
+		put(&buf, slot);
+	}
+	put_text(&buf, fast);
+	put_text(&buf, stores);
+	return finish(&buf);
+}
+
+/* "||c[0]==-1" for each cache c named prefix<digits and _> read as c[0] in t: an empty one */
+static void vl_cold (Buf *buf, Text *t, const char *prefix) {
+	char seen[16][32];
+	int n = 0;
+	for (int i = text_find(t, 0, prefix); i >= 0 && n < 16; i = text_find(t, (size_t)i + 1, prefix)) {
+		size_t j = (size_t)i + strlen(prefix), len = 0;
+		char name[32];
+		snprintf(name, sizeof(name), "%s", prefix);
+		len = strlen(name);
+		while (j < t->length && len + 1 < sizeof(name) && t->units[j] < 128 && (isdigit(t->units[j]) || t->units[j] == '_')) name[len++] = (char)t->units[j++];
+		name[len] = 0;
+		if (len == strlen(prefix) || j + 3 > t->length || t->units[j] != '[' || t->units[j + 1] != '0' || t->units[j + 2] != ']') continue;
+		int dup = 0;
+		for (int k = 0; k < n && !dup; k++) dup = !strcmp(seen[k], name);
+		if (dup) continue;
+		strcpy(seen[n++], name);
+		put(buf, "||");
+		put(buf, name);
+		put(buf, "[0]==-1");
+	}
+}
+
+/* the loop as its fast copy, when exit names one, in front of its general copy */
+static Text *vl_versions (int64_t exit, LoopCopy copy, int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
+	if (exit < 0) return copy(value, child, frame, stack, index);
+	Node *outer_body = vl_body, *outer_loop = vl_loop;
+	int64_t outer_exit = vl_body_exit;
+	Buf outer_loads = vl_loads;
+	vl_loop = frame;
+	vl_body = nodes_get(child, 1);
+	vl_body_exit = exit;
+	vl_loads = buf_new();
+	Text *fast = copy(value, child, frame, stack, index);
+	NodeList *entries = nodes_get(child, 1)->child.nodes;
+	size_t whole = fast_suffix(entries, nodes_get(child, 1)), p = 0;
+	while (p < whole && vl_prefix(entries->items[p])) p++;
+	if (p == whole) fast = vl_locals(fast, exit);
+	Text *loads = finish(&vl_loads);
+	Buf cold_buf = buf_new();
+	put(&cold_buf, "(0");
+	vl_cold(&cold_buf, loads, "_fh");
+	vl_cold(&cold_buf, fast, "_lk");
+	put(&cold_buf, ")");
+	Text *cold = finish(&cold_buf);
+	/* an inner loop warms its caches over its first runs, and going back would make the C of its
+	   enclosing loop a loop more, which costs more than it gains */
+	int back_to_fast = loop_nest == 1;
+	Buf buf = buf_new();
+	put(&buf, "{");
+	if (back_to_fast) {
+		put(&buf, "i64 _vr");
+		put_i64(&buf, exit);
+		put(&buf, "=0;");
+		put_vl_label(&buf, "_vt", exit);
+	}
+	put(&buf, "{");
+	put_text(&buf, loads);
+	put_text(&buf, fast);
+	put(&buf, "}goto _vd");
+	put_i64(&buf, exit);
+	put(&buf, ";");
+	vl_body = outer_body;
+	vl_loop = outer_loop;
+	vl_body_exit = outer_exit;
+	vl_loads = outer_loads;
+	put_vl_label(&buf, "_vg", exit);
+	if (back_to_fast) {
+		put(&buf, "_vr");
+		put_i64(&buf, exit);
+		put(&buf, "=");
+		put_text(&buf, cold);
+		put(&buf, "?2:0;");
+	}
+	vl_off++;
+	Text *general = copy(value, child, frame, stack, index);
+	vl_off--;
+	/* the fast copy leaves at its first iteration when a site cache is still empty, so the general copy
+	   goes back to it once, at the top of its next iteration, when one iteration has filled them */
+	const char *top = "while(1){";
+	if (back_to_fast && text_find(general, 0, top) == 0) {
+		char back[80];
+		snprintf(back, sizeof(back), "while(1){if(_vr%lld&&!--_vr%lld&&!", (long long)exit, (long long)exit);
+		put(&buf, back);
+		put_text(&buf, cold);
+		snprintf(back, sizeof(back), ")goto _vt%lld;", (long long)exit);
+		put(&buf, back);
+		Text rest = {general->units + strlen(top), general->length - strlen(top)};
+		put_text(&buf, &rest);
+	} else {
+		put_text(&buf, general);
+	}
+	put_vl_label(&buf, "_vd", exit);
+	put(&buf, "}");
+	return finish(&buf);
+}
+
+static Text *compile_while (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
+	int hoisting = hoist_begin(frame);
+	int64_t exit = vl_fits(frame, nodes_get(child, 1)) ? vl_counter++ : -1;
+	loop_nest++;
+	Text *code = compile_fast_loop(frame, vl_versions(exit, compile_while_copy, value, child, frame, stack, index));
+	loop_nest--;
+	return hoisting ? hoist_end(code) : code;
+}
+
 static Text *compile_for (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
+	int hoisting = hoist_begin(frame);
+	Node *first = nodes_get(child, 0);
+	int64_t exit = first && first->props == token_separator && vl_fits(frame, nodes_get(child, 1)) ? vl_counter++ : -1;
 	Buf buf = buf_new();
 	put(&buf, "{");
 	put_text(&buf, compile_for_prologue(value, nodes_get(child, 0), frame, stack));
 	if (frame_has(nodes_get(child, 1), token_continue)) put(&buf, "i64 lfg=0;");
-	put(&buf, "while(1){");
-	put_text(&buf, compile_for_epilogue(value, child, frame, stack, 0));
-	put_text(&buf, compile_dispatch(value, nodes_get(child, 2), frame, stack, index));
-	put(&buf, "}}");
-	return finish(&buf);
+	loop_nest++;
+	put_text(&buf, vl_versions(exit, compile_for_copy, value, child, frame, stack, index));
+	loop_nest--;
+	put(&buf, "}");
+	Text *code = compile_fast_loop(frame, finish(&buf));
+	return hoisting ? hoist_end(code) : code;
 }
 
 static Text *compile_for_prologue (int64_t value, Node *child, Node *frame, int64_t stack) {
@@ -1435,6 +4416,7 @@ static Text *compile_for_prologue (int64_t value, Node *child, Node *frame, int6
 	put(&buf, "i64 rsi=0;i64 rdi=0;p64 rbp=0;");
 	NodeList *entries = nodes_req(child);
 	for (size_t i = 0; i + 2 < entries->length; i++) {
+		discard(entries->items[i]);
 		put_text(&buf, compile_dispatch(value, entries->items[i], frame, stack, (int64_t)i));
 	}
 	return finish(&buf);
@@ -1459,7 +4441,10 @@ static Text *compile_for_epilogue (int64_t value, NodeList *child, Node *frame, 
 	}
 	put_text(&buf, compile_for_condition(value, first, frame, stack, index));
 	put(&buf, "{");
+	Node *outer_body = loop_body;
+	loop_body = nodes_get(child, 1);
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 1), frame, stack, index));
+	loop_body = outer_body;
 	put(&buf, "}");
 	if (!resumes) put_text(&buf, compile_for_iteration(value, first, frame, stack, index));
 	return finish(&buf);
@@ -1480,6 +4465,7 @@ static Text *compile_for_condition (int64_t value, Node *child, Node *frame, int
 static Text *compile_for_iteration (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	if (child->props != token_separator) return text_ascii("");
 	NodeList *entries = nodes_req(child);
+	discard(nodes_get(entries, (long)entries->length - 1));
 	return compile_dispatch(value, nodes_get(entries, (long)entries->length - 1), frame, stack, index);
 }
 
@@ -1683,7 +4669,7 @@ static void put_strings (Buf *buf, const char *linkage) {
 static void put_main (Buf *buf, Text *body) {
 	put(buf, "\n#include \"cold.h\"\nint main(int argc, char** argv){");
 	if (!state_try) put(buf, local_registers);
-	put(buf, "_argc=argc;_argv=argv;art=(p64)_re;ars=(p64)_rs;are=(p64)_re;arv=ars+");
+	put(buf, "_argc=argc;_argv=argv;art=(p64)_re;ars=(p64)_rs;ars_end=ars+sizeof(_rs)/sizeof(i64);are=(p64)_re;arv=ars+");
 	put_i64(buf, state_count);
 	put(buf, ";do{");
 	put_text(buf, body);
@@ -1757,6 +4743,12 @@ static Text *compile_assemble (Text *body) {
 		put_i64(&buf, (int64_t)i);
 		put(&buf, "(i64,p64,p64);");
 	}
+	for (int d = 0; d < direct_count; d++) {
+		put(&buf, "static i64 fun");
+		put_i64(&buf, direct_name[d]);
+		put(&buf, "_r(i64,p64,p64);");
+	}
+	put_text(&buf, finish(&fast_statics));
 	for (size_t i = 0; i < state_stack->length; i++) {
 		put_text(&buf, state_stack->items[i]);
 	}

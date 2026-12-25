@@ -236,7 +236,7 @@ double lexer_decimal (double value, double index) {
 			if (index) index++;
 		} else if (lexer_word(lexer_scan())) {
 			if (lexer_move(lexer_scan()) == 101) {
-				if (lexer_numb(lexer_char(0)) || lexer_scan() == 45) {
+				if (lexer_numb(lexer_char(0)) || lexer_scan() == 45 || lexer_scan() == 43) {
 					/* the JavaScript try/finally always returns value here */
 					double before = state_caret;
 					double offset = (index ? index - state_index + 1 : 0);
@@ -463,6 +463,8 @@ int token_rightward (int64_t value) {
 int64_t token_identity (int64_t value) {
 	switch (value) {
 		case token_decimal:
+		case token_float:
+		case token_integer:
 		case token_nil:
 		case token_string:
 		case token_object:
@@ -773,6 +775,36 @@ int32_t to_int32 (double d) {
 /* A plain decimal literal (digits, '_' separators, one '.', an e exponent) as DEC64. The digits are kept
    exactly and rounded once, half away from zero, to the 56-bit coefficient, so a long literal is not
    first rounded to a binary double. Returns 0 for anything else (hex, octal, binary, suffixes). */
+/* whether the number spelled from start to end is an integer (decimal, or 0x, 0b or 0o) that fits an i64,
+   stored to *value exactly */
+int lexer_integer_number (long start, long end, int64_t *value) {
+	if (start < 0 || start >= end || (size_t)end > state_value.length) return 0;
+	uint64_t base = 10, v = 0;
+	long i = start;
+	if (end - start > 2 && state_value.units[start] == '0') {
+		uint16_t b = state_value.units[start + 1];
+		base = b == 'x' || b == 'X' ? 16 : b == 'b' || b == 'B' ? 2 : b == 'o' || b == 'O' ? 8 : 10;
+		if (base != 10) i += 2;
+	}
+	int digits = 0;
+	for (; i < end; i++) {
+		uint16_t u = state_value.units[i];
+		uint64_t d;
+		if (u == '_') continue;
+		if (u >= '0' && u <= '9') d = u - '0';
+		else if (u >= 'a' && u <= 'f') d = u - 'a' + 10;
+		else if (u >= 'A' && u <= 'F') d = u - 'A' + 10;
+		else return 0;
+		if (d >= base) return 0;
+		if (v > (UINT64_C(9223372036854775807) - d) / base) return 0;
+		v = v * base + d;
+		digits++;
+	}
+	if (!digits) return 0;
+	*value = (int64_t)v;
+	return 1;
+}
+
 int lexer_exact_number (long start, long end, int64_t *coef, int64_t *exponent) {
 	if (start >= end || start < 0 || (size_t)end > state_value.length) return 0;
 	uint16_t first = state_value.units[start];

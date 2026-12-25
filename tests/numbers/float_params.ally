@@ -1,0 +1,14 @@
+import sys as {console}
+
+fun hyp flt a, flt b {
+	flt s = a * a + b * b
+	return s
+}
+
+fun scale flt x, dec k {
+	return x * k
+}
+
+flt p = hyp(3, 4)
+console.print(p, hyp(0.5, 0.5), scale(1.5, 4))
+console.print(typeof p, p == 25, p > 24.5)

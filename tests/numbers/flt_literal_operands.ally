@@ -1,0 +1,46 @@
+// float fields mixed with number literals take the float path, with the same results as the general path
+import sys as {console}
+
+fun make flt x, flt y { return {x: x, y: y} }
+
+fun increments {
+	var objs = [make(0.5, 1), make(2, 3.25)]
+	for int i = 0, i < 1000, i++ {
+		var o = objs[i & 1]
+		o.x = o.x + 1
+		o.y = o.y * 0.5 + 1
+	}
+	var a = objs[0]
+	var b = objs[1]
+	return a.x + a.y + b.x + b.y
+}
+
+fun compound {
+	var o = make(1, 1)
+	for int i = 0, i < 10, i++ {
+		o.x += 0.1
+		o.y *= 1.5
+	}
+	return o.x + o.y
+}
+
+fun tenths {
+	var o = make(0, 0)
+	for int i = 0, i < 3, i++ {
+		o.x = o.x + 0.1
+	}
+	return o.x
+}
+
+fun untouched {
+	var o = {x: 1, y: 2}
+	for int i = 0, i < 3, i++ {
+		o.x = o.x + 1
+	}
+	return o.x
+}
+
+console.print(flt.toFixed(increments(), 4))
+console.print(flt.toFixed(compound(), 6))
+console.print(tenths())
+console.print(untouched())

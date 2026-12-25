@@ -1,0 +1,53 @@
+import sys as {console}
+import math as math
+
+// fields built from flt values hold boxed flts until a fast block makes them raw, the same values
+fun body flt x {
+	return {x: x, v: x * 2}
+}
+var bodies = [body(1), body(2)]
+
+fun step flt dt {
+	for int i = 0, i < 2, i++ {
+		var b = bodies[i]
+		flt d = b.x * b.v
+		flt r = dt / math.sqrt(d)
+		b.x += r
+	}
+}
+
+step(1)
+console.print(flt.toFixed(bodies[0].x, 6), flt.toFixed(bodies[1].x, 6), typeof bodies[0].v)
+
+// math.sqrt replaced before the loop: the loop calls the replacement
+var root = math.sqrt
+math.sqrt = fun x { return 4 }
+step(1)
+console.print(flt.toFixed(bodies[0].x, 6), flt.toFixed(bodies[1].x, 6))
+math.sqrt = root
+
+// math.sqrt replaced inside the loop: later passes call the replacement
+fun swap flt dt {
+	for int i = 0, i < 2, i++ {
+		var b = bodies[i]
+		flt d = b.x * b.v
+		flt r = dt / math.sqrt(d)
+		b.x += r
+		if i == 0 { math.sqrt = fun x { return 8 } }
+	}
+}
+swap(1)
+console.print(flt.toFixed(bodies[0].x, 6), flt.toFixed(bodies[1].x, 6))
+math.sqrt = root
+
+// a field holding a decimal keeps it
+var exact = [{x: 1.1, v: 2}, {x: 2.2, v: 3}]
+fun bump {
+	for int i = 0, i < 2, i++ {
+		var e = exact[i]
+		flt d = e.v * 2
+		e.v = d
+	}
+}
+bump()
+console.print(exact[0].x, exact[1].x, flt.toFixed(exact[0].v, 1))

@@ -1,0 +1,18 @@
+import sys as {console}
+import math as math
+
+flt a = 1.5
+flt b = 2.25
+console.print(a + b, b - a, a * b, b / a)
+console.print(a < b, a <= 1.5, b > a, a == 1.5, a != b)
+console.print(typeof a, typeof (a + 1), typeof dec(a))
+console.print(flt.toFixed(math.sqrt(flt(2)), 9))
+
+var arr = [a, b]
+console.print(arr[0] + arr[1])
+
+flt s = 0
+for flt i = 1, i <= 10, i++ {
+	s += i
+}
+console.print(s)

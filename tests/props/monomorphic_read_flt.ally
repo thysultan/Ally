@@ -1,0 +1,24 @@
+import sys as {console}
+
+int N = 20000000
+fun make flt x, flt y, flt z {
+	return {x: x, y: y, z: z}
+}
+
+var arr = [
+	make(1, 2, 3), make(2, 3, 4), make(3, 4, 5), make(4, 5, 6),
+	make(5, 6, 7), make(6, 7, 8), make(7, 8, 9), make(8, 9, 10),
+	make(9, 10, 11), make(10, 11, 12), make(11, 12, 13), make(12, 13, 14),
+	make(13, 14, 15), make(14, 15, 16), make(15, 16, 17), make(16, 17, 18)
+]
+
+fun run {
+	flt sum = 0
+	for int r = 0, r < N, r++ {
+		var o = arr[r & 15]
+		sum += o.x + o.y + o.z
+	}
+	return sum
+}
+
+console.print(flt.toFixed(run(), 0))

@@ -1,0 +1,69 @@
+import sys as {console}
+
+fun s0 flt x, flt y { return {x: x, y: y} }
+fun s1 flt y, flt x { return {y: y, x: x} }
+fun s2 flt a, flt x, flt y { return {a: a, x: x, y: y} }
+fun s3 flt x, flt b, flt y { return {x: x, b: b, y: y} }
+fun s4 flt c, flt y, flt x { return {c: c, y: y, x: x} }
+
+var four = [s0(1, 2), s1(3, 4), s2(0, 5, 6), s3(7, 0, 8)]
+
+fun sum4 int n {
+	flt sum = 0
+	for int r = 0, r < n, r++ {
+		var o = four[r & 3]
+		sum += o.x + o.y
+	}
+	return sum
+}
+
+console.print(sum4(1000))
+
+fun scale int n {
+	for int r = 0, r < n, r++ {
+		var o = four[r & 3]
+		o.x = o.x * 2
+		o.y += 1
+	}
+}
+
+scale(8)
+console.print(four[0].x, four[0].y, four[1].x, four[1].y, four[2].x, four[2].y, four[3].x, four[3].y)
+
+four[2].z = 1
+four[1].x = "skip"
+fun mixed int n {
+	flt sum = 0
+	for int r = 0, r < n, r++ {
+		var o = four[r & 3]
+		if r & 3 != 1 {
+			sum += o.x + o.y
+		}
+	}
+	return sum
+}
+console.print(mixed(100))
+
+var five = [s0(1, 1), s1(2, 2), s2(0, 3, 3), s3(4, 0, 4), s4(0, 5, 5)]
+fun sum5 int n {
+	flt sum = 0
+	for int r = 0, r < n, r++ {
+		var o = five[r % 5]
+		sum += o.x + o.y
+	}
+	return sum
+}
+console.print(sum5(1000))
+
+fun abab int n {
+	flt sum = 0
+	var a = s0(1, 2)
+	var b = s1(10, 20)
+	for int r = 0, r < n, r++ {
+		var o = r < n / 2 ? a : b
+		if r >= n - 2 { o = a }
+		sum += o.x + o.y
+	}
+	return sum
+}
+console.print(abab(10))
