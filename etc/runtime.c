@@ -29,7 +29,7 @@ static void ally_fail (const char *msg) {
 }
 
 static p08 heap_chunk (i64 bytes) {
-	p08 start = malloc(bytes);
+	p08 start = calloc(1, bytes);
 	if (!start) ally_fail("out of memory");
 	if ((heap_count & (heap_count - 1)) == 0) {
 		heap_chunks = realloc(heap_chunks, (heap_count ? heap_count * 2 : 1) * sizeof *heap_chunks);
@@ -53,9 +53,14 @@ p08 heap_alloc_slow (i64 need) {
 
 // usable bytes of a heap block, 0 for anything else (null, static string literals, the stack)
 static i64 heap_size (const void *p) {
+	static i64 last = 0;
 	if (!p) return 0;
+	if (last < heap_count && (p08)p > heap_chunks[last].start && (p08)p < heap_chunks[last].end) return ((p64)p)[-2];
 	for (i64 i = heap_count - 1; i >= 0; i--) {
-		if ((p08)p > heap_chunks[i].start && (p08)p < heap_chunks[i].end) return ((p64)p)[-2];
+		if ((p08)p > heap_chunks[i].start && (p08)p < heap_chunks[i].end) {
+			last = i;
+			return ((p64)p)[-2];
+		}
 	}
 	return 0;
 }
@@ -143,32 +148,66 @@ static p64 mkarr_obj (i64 n) {
 #define DEC_HI ((__int128)36028797018963967LL)
 #define DEC_LO ((__int128)-36028797018963968LL)
 
+static const __int128 dec_p10_table[39] = {
+	(__int128)1ULL, (__int128)10ULL, (__int128)100ULL, (__int128)1000ULL,
+	(__int128)10000ULL, (__int128)100000ULL, (__int128)1000000ULL, (__int128)10000000ULL,
+	(__int128)100000000ULL, (__int128)1000000000ULL, (__int128)10000000000ULL, (__int128)100000000000ULL,
+	(__int128)1000000000000ULL, (__int128)10000000000000ULL, (__int128)100000000000000ULL, (__int128)1000000000000000ULL,
+	(__int128)10000000000000000ULL, (__int128)100000000000000000ULL, (__int128)1000000000000000000ULL, (__int128)10000000000000000000ULL,
+	(__int128)10000000000000000000ULL * 10ULL, (__int128)10000000000000000000ULL * 100ULL, (__int128)10000000000000000000ULL * 1000ULL, (__int128)10000000000000000000ULL * 10000ULL,
+	(__int128)10000000000000000000ULL * 100000ULL, (__int128)10000000000000000000ULL * 1000000ULL, (__int128)10000000000000000000ULL * 10000000ULL, (__int128)10000000000000000000ULL * 100000000ULL,
+	(__int128)10000000000000000000ULL * 1000000000ULL, (__int128)10000000000000000000ULL * 10000000000ULL, (__int128)10000000000000000000ULL * 100000000000ULL, (__int128)10000000000000000000ULL * 1000000000000ULL,
+	(__int128)10000000000000000000ULL * 10000000000000ULL, (__int128)10000000000000000000ULL * 100000000000000ULL, (__int128)10000000000000000000ULL * 1000000000000000ULL, (__int128)10000000000000000000ULL * 10000000000000000ULL,
+	(__int128)10000000000000000000ULL * 100000000000000000ULL, (__int128)10000000000000000000ULL * 1000000000000000000ULL, (__int128)10000000000000000000ULL * 10000000000000000000ULL};
+
 static __int128 dec_p10 (i64 d) {
+	if (d >= 0 && d <= 38) return dec_p10_table[d];
 	__int128 x = 1;
 	for (i64 i = 0; i < d; i++) x *= 10;
 	return x;
+}
+
+// how many decimal digits a positive coefficient has
+static i64 dec_digits (__int128 m) {
+	i64 d = 1;
+	while (d < 39 && m >= dec_p10_table[d]) d++;
+	return d;
 }
 
 // pack a coefficient and exponent into a number, normalizing as dec64 requires: excess digits are
 // dropped in one step with a single round half away from zero, so a result is never rounded twice
 static i64 dec_pack (__int128 c, i64 e) {
 	if (c == 0) return 0;
-	while (e < 0 && c % 10 == 0) { c /= 10; e++; } // drop trailing fraction zeros
+	// drop trailing fraction zeros, in 64 bits once the coefficient fits; a coefficient and exponent that
+	// then fit DEC64 need nothing else
+	while (e < 0 && (c > INT64_MAX || c < INT64_MIN) && c % 10 == 0) { c /= 10; e++; }
+	if (c <= INT64_MAX && c >= INT64_MIN) {
+		i64 s = (i64)c;
+		while (e < 0 && s % 10 == 0) { s /= 10; e++; }
+		if (s >= (i64)DEC_LO && s <= (i64)DEC_HI && e >= -127 && e <= 127) return cof_to_dec(s) | exp_to_dec(e);
+		c = s;
+	}
 	int neg = c < 0;
 	__int128 m = neg ? -c : c, top = neg ? -DEC_LO : DEC_HI;
 	i64 k = e < -127 ? -127 - e : 0;
 	if (k > 38) return 0; // below the smallest exponent: rounds to zero
-	while (k < 38 && m / dec_p10(k) > top) k++;
+	// at least the digits beyond the 17 the top coefficient has must go; the fewest digits whose rounded
+	// remainder fits is the answer, since a quotient that does not fit only grows when rounded
+	i64 extra = dec_digits(m) - 17;
+	if (extra > k) k = extra;
+	if (k == 0 && m > top) k = 1;
 	if (k > 0) {
 		for (;;) {
-			__int128 p = dec_p10(k), q = m / p, r = m % p;
+			__int128 p = dec_p10(k), q = m / p, r = m - q * p;
 			if (r >= p - r) q++;
 			if (q <= top || k >= 38) { m = q; break; }
 			k++;
 		}
 		e += k;
 		if (m == 0) return 0;
-		while (e < 0 && m % 10 == 0) { m /= 10; e++; }
+		i64 s = (i64)m;
+		while (e < 0 && s % 10 == 0) { s /= 10; e++; }
+		m = s;
 	}
 	// a large exponent with a short coefficient still fits once the coefficient takes the zeros
 	while (e > 127 && m * 10 <= top) { m *= 10; e--; }
@@ -236,9 +275,25 @@ static int num_align (i64 a, i64 b, __int128 *x, __int128 *y, i64 *e) {
 
 
 
+static const i64 dec_pow10[18] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000,
+	1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000,
+	1000000000000000, 10000000000000000, 100000000000000000};
+
 i64 num_add_wide (i64 a, i64 b, i64 sign) {
 	if (dec_c(a) == 0) return dec_pack(sign * dec_c(b), dec_e(b));
 	if (dec_c(b) == 0) return dec_pack(dec_c(a), dec_e(a));
+	// exponents a few places apart align exactly in 64 bits: the term with the larger exponent is scaled
+	// to the smaller one, and the sum is normalized as dec_pack would
+	{
+		i64 ea = dec_e(a), eb = dec_e(b), x = get_to_cof(a), y = sign * get_to_cof(b), e = ea < eb ? ea : eb, s, sum;
+		i64 gap = ea > eb ? ea - eb : eb - ea;
+		if (gap <= 17 && !__builtin_mul_overflow(ea > eb ? x : y, dec_pow10[gap], &s)
+			&& !__builtin_add_overflow(s, ea > eb ? y : x, &sum) && sum <= (i64)DEC_HI && sum >= (i64)DEC_LO) {
+			if (sum == 0) return 0;
+			while (e < 0 && sum % 10 == 0) { sum /= 10; e++; }
+			return cof_to_dec(sum) | exp_to_dec(e);
+		}
+	}
 	__int128 x, y;
 	i64 e;
 	if (num_align(a, b, &x, &y, &e)) return dec_pack(x + sign * y, e);
@@ -312,6 +367,7 @@ typedef struct { u128 hi, lo; } u256;
 #define WD_MAX_E ((i64)1 << 40) // an exponent this large marks overflow, which packs to nan
 
 static u128 wd_p10 (int k) {
+	if (k >= 0 && k <= 38) return (u128)dec_p10_table[k];
 	u128 x = 1;
 	for (int i = 0; i < k; i++) x *= 10;
 	return x;
@@ -775,10 +831,11 @@ static void num_standard (numout *o, i64 e) {
 }
 
 static void sb_dec (sbuf *b, i64 v, const numfmt *f) {
-	__int128 c = dec_c(v);
-	if (c == 0) { sb_push(b, '0'); return; }
+	i64 s = get_to_cof(v);
+	if (s == 0) { sb_push(b, '0'); return; }
 	numout o = {b, f, {0}, 0, 0};
-	if (c < 0) { sb_push(b, '-'); c = -c; }
+	if (s < 0) sb_push(b, '-');
+	u64 c = s < 0 ? -(u64)s : (u64)s;
 	char rev[24];
 	while (c > 0) { rev[o.nr_digits++] = (char)('0' + (int)(c % 10)); c /= 10; }
 	for (int i = 0; i < o.nr_digits; i++) o.digits[i] = rev[o.nr_digits - 1 - i];
@@ -882,7 +939,8 @@ static i64 str_cat (i64 a, i64 b) {
 		mem = (s32)new_to_get(cap, sizeof(c32));
 		if (an) memcpy(mem, am, an * sizeof(c32));
 	}
-	if (bn) memmove(mem + an, bm, bn * sizeof(c32));
+	if (bn == 1) mem[an] = *bm;
+	else if (bn) memmove(mem + an, bm, bn * sizeof(c32));
 	mem[total] = 0;
 	((p64)mem)[-1] = total * (i64)sizeof(c32);
 	p64 obj = new_to_get(4, sizeof(i64));
@@ -894,12 +952,11 @@ static i64 str_cat (i64 a, i64 b) {
 
 i64 any_to_seq (i64 a, i64 b) {
 	if (any_is_str(a) && any_is_str(b)) return str_cat(a, b);
-	sbuf s = {0};
+	static sbuf s;
+	s.len = 0;
 	sb_value(&s, a);
 	sb_value(&s, b);
-	i64 r = mkstr(s.data, s.len);
-	free(s.data);
-	return r;
+	return mkstr(s.data, s.len);
 }
 
 // the object behind a string value; a character becomes a one-character string
@@ -965,7 +1022,7 @@ i64 any_to_cast (i64 v, i64 kind) {
 	}
 }
 
-static int str_eq (i64 a, i64 b) {
+int str_eq (i64 a, i64 b) {
 	if (!any_is_chr(a) && !any_is_chr(b)) {
 		p64 x = any_to_val(a, p64), y = any_to_val(b, p64);
 		i64 n = len_to_get(x, i64);
@@ -994,14 +1051,6 @@ int str_order (i64 a, i64 b) {
 	return 0;
 }
 
-
-// equality: numbers by value, strings by content, everything else by identity
-static inline int val_eq (i64 a, i64 b) {
-	if (a == b) return 1;
-	int na = any_is_nan(a), nb = any_is_nan(b);
-	if (na || nb) return na && nb && any_is_str(a) && any_is_str(b) && str_eq(a, b);
-	return num_cmp(a, b) == 0;
-}
 
 // deep equality: arrays and objects compare their contents
 static int val_deq (i64 a, i64 b) {
@@ -1044,30 +1093,20 @@ p64 any_to_box (i64 v, i64 kind) {
 	return obj;
 }
 
-p64 any_to_obj (i64 v, i64 writable) {
-	if (any_is_nan(v)) {
-		i64 tag = any_to_tag(v, i64);
-		i64 val = any_to_val(v, i64);
-		if (tag == IS_FUN || tag == IS_MEM || tag == IS_SUB || (tag == IS_STR && val >= 0)) return (p64)val;
-		return any_to_box(v, tag);
-	}
-	return any_to_box(v, IS_NIL);
-}
-
 // operators: numbers
 
 
-i64 any_to_mul (i64 a, i64 b) {
+i64 any_to_mul_wide (i64 a, i64 b) {
 	if (any_is_nan(a) || any_is_nan(b)) return IS_NIL;
 	return num_mul(a, b);
 }
 
-i64 any_to_div (i64 a, i64 b) {
+i64 any_to_div_wide (i64 a, i64 b) {
 	if (any_is_nan(a) || any_is_nan(b)) return IS_NIL;
 	return num_div(a, b);
 }
 
-i64 any_to_mod (i64 a, i64 b) {
+i64 any_to_mod_wide (i64 a, i64 b) {
 	if (any_is_nan(a) || any_is_nan(b)) return IS_NIL;
 	return num_mod(a, b);
 }
@@ -1144,8 +1183,6 @@ i64 any_to_not (i64 a, i64 b) {
 }
 
 // comparisons return booleans
-i64 any_to_cmp (i64 a, i64 b) { return var_to_any(val_eq(a, b)); }
-i64 any_to_ump (i64 a, i64 b) { return var_to_any(!val_eq(a, b)); }
 i64 any_to_cmq (i64 a, i64 b) { return var_to_any(val_deq(a, b)); }
 i64 any_to_umq (i64 a, i64 b) { return var_to_any(!val_deq(a, b)); }
 
@@ -1322,6 +1359,10 @@ static u64 key_hash (i64 key) {
 // A literal can index before all its keys are written, so those positions are re-checked on a miss.
 #define OBJ_INDEXED 8
 #define OBJ_ZEROS 8
+// a slot holds position + 1 in its low 40 bits and the top 24 bits of the key's hash above them, so most
+// probes that cannot match are skipped without comparing keys
+#define OBJ_POS ((1LL << 40) - 1)
+#define obj_tag(h) ((i64)((h) >> 40) << 40)
 
 static p64 obj_index (p64 mem, i64 n) {
 	p64 idx = (p64)mem[-1], keys = sub_keys(mem);
@@ -1338,9 +1379,9 @@ static p64 obj_index (p64 mem, i64 n) {
 			if (idx[2] == OBJ_ZEROS) idx[2] = -1;
 			else idx[3 + idx[2]++] = pos;
 		}
-		u64 h = key_hash(key) & (u64)idx[1];
+		u64 full = key_hash(key), h = full & (u64)idx[1];
 		while (idx[3 + OBJ_ZEROS + h]) h = (h + 1) & (u64)idx[1];
-		idx[3 + OBJ_ZEROS + h] = pos + 1;
+		idx[3 + OBJ_ZEROS + h] = (pos + 1) | obj_tag(full);
 	}
 	return idx;
 }
@@ -1355,9 +1396,11 @@ static i64 obj_find (p64 obj, i64 key) {
 		return -1;
 	}
 	i64 found = -1;
-	for (u64 h = key_hash(key) & (u64)idx[1]; idx[3 + OBJ_ZEROS + h]; h = (h + 1) & (u64)idx[1]) {
-		i64 pos = idx[3 + OBJ_ZEROS + h] - 1;
-		if (val_eq(key, keys[pos])) { found = pos; break; }
+	u64 full = key_hash(key);
+	i64 tag = obj_tag(full);
+	for (u64 h = full & (u64)idx[1]; idx[3 + OBJ_ZEROS + h]; h = (h + 1) & (u64)idx[1]) {
+		i64 slot = idx[3 + OBJ_ZEROS + h], pos = (slot & OBJ_POS) - 1;
+		if ((slot & ~OBJ_POS) == tag && val_eq(key, keys[pos])) { found = pos; break; }
 	}
 	for (i64 z = 0; z < idx[2]; z++) {
 		i64 pos = idx[3 + z];
@@ -1404,7 +1447,7 @@ i64 any_to_dic (p64 obj, i64 pair) {
 // property of an object, by key; pos receives the property index or -1, and hint is the index this
 // access site found last time, checked first
 // when writable is non-zero and the key is absent, appends the key with null and points *slot at it
-i64 any_to_key (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 hint, i64 writable) {
+i64 any_to_key_wide (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 hint, i64 writable) {
 	if (!obj) obj = any_to_obj(container, 1);
 	p64 mem = mem_to_get(obj, p64);
 	i64 at = hint >= 0 && hint < len_to_get(obj, i64) && val_eq(key, sub_keys(mem)[hint]) ? hint : obj_find(obj, key);
@@ -1426,7 +1469,7 @@ i64 any_to_key (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 hint, 
 }
 
 // index into an array, string, or object
-i64 any_to_idx (i64 index, i64 container, p64 *slot, p64 writable) {
+i64 any_to_idx_wide (i64 index, i64 container, p64 *slot, p64 writable) {
 	if (any_is_str(container)) {
 		p64 obj = str_obj(container);
 		i64 n = len_to_get(obj, i64);
@@ -1905,10 +1948,14 @@ static i64 dec_sqrt (i64 v) {
 	if (c == 0) return any_to_dec(0, 0);
 	u128 n = (u128)c;
 	const u128 low = (u128)10000000000000000000ULL * 10000000000000000ULL;
+	int digits = 1;
+	for (u64 t = (u64)c; t >= 10; t /= 10) digits++;
+	if (digits < 36) { n *= wd_p10(36 - digits); e -= 36 - digits; }
 	while (n < low) { n *= 10; e--; }
 	if (e & 1) { n *= 10; e--; }
+	// the double root is good to about 16 of the 19 digits, so one Newton step leaves it within one
 	u128 r = (u128)sqrt((f64)n);
-	for (int i = 0; i < 2; i++) r = (r + n / r) / 2;
+	r = (r + n / r) / 2;
 	while (r * r > n) r--;
 	while ((r + 1) * (r + 1) <= n) r++;
 	return dec_pack((__int128)(r * 10 + (r * r != n)), e / 2 - 1);

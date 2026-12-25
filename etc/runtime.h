@@ -119,8 +119,9 @@ extern p64 arv, art, ars, are;
 #define false var_to_any(0)
 
 // heap: bump allocation from 64 MB chunks, with a dedicated chunk for any block too large to share one.
-// Nothing is freed. Each block is preceded by a 16-byte header: [0] its usable size in bytes and
-// [1] how many of those bytes a string buffer has handed out, so appends can extend it in place.
+// Nothing is freed or reused, and chunks come zeroed, so every block starts zeroed. Each block is
+// preceded by a 16-byte header: [0] its usable size in bytes and [1] how many of those bytes a string
+// buffer has handed out, so appends can extend it in place.
 #define ALLY_CHUNK_BYTES (64LL << 20)
 extern p08 heap_top, heap_end;
 p08 heap_alloc_slow (i64 need);
@@ -139,8 +140,6 @@ static inline p64 new_to_get (i64 count, i64 size) {
 	}
 	p64 block = (p64)(at + 16);
 	block[-2] = bytes;
-	block[-1] = 0;
-	memset(block, 0, bytes);
 	return block;
 }
 
@@ -155,8 +154,7 @@ int str_order (i64 a, i64 b);
 i64 any_to_seq (i64 a, i64 b);
 
 // equal exponents, the usual case for integers, add the coefficients in place: the exponent byte is
-// masked off, so the i64 sum overflows exactly when the coefficient leaves 56 bits. A fraction sum
-// ending in zero still needs normalizing, so it takes the general path
+// masked off, so the i64 sum overflows exactly when the coefficient leaves 56 bits
 hot i64 num_add (i64 a, i64 b, i64 sign) {
 	if (((a ^ b) & 0xFF) == 0) {
 		i64 r;
@@ -164,7 +162,12 @@ hot i64 num_add (i64 a, i64 b, i64 sign) {
 			: __builtin_sub_overflow(a & ~0xFFLL, b & ~0xFFLL, &r);
 		if (!over) {
 			if (r == 0) return 0;
-			if ((i08)(a & 0xFF) >= 0 || (r >> 8) % 10 != 0) return r | (a & 0xFF);
+			i64 e = (i08)(a & 0xFF);
+			if (e >= 0) return r | (a & 0xFF);
+			// a fraction sum drops its trailing zeros, as dec_pack does
+			i64 c = r >> 8;
+			while (e < 0 && c % 10 == 0) { c /= 10; e++; }
+			return cof_to_dec(c) | exp_to_dec(e);
 		}
 	}
 	return num_add_wide(a, b, sign);
@@ -213,6 +216,91 @@ hot i64 any_to_gtn (i64 a, i64 b) { return var_to_any(val_order(a, b) > 0); }
 hot i64 any_to_lte (i64 a, i64 b) { return var_to_any(val_order(a, b) <= 0); }
 hot i64 any_to_gte (i64 a, i64 b) { return var_to_any(val_order(a, b) >= 0); }
 
+int str_eq (i64 a, i64 b);
+p64 any_to_box (i64 v, i64 kind);
+i64 any_to_mul_wide (i64 a, i64 b);
+i64 any_to_div_wide (i64 a, i64 b);
+i64 any_to_mod_wide (i64 a, i64 b);
+i64 any_to_key_wide (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 hint, i64 writable);
+i64 any_to_idx_wide (i64 index, i64 container, p64 *slot, p64 writable);
+
+// equality: numbers by value, strings by content, everything else by identity
+hot int val_eq (i64 a, i64 b) {
+	if (a == b) return 1;
+	int na = any_is_nan(a), nb = any_is_nan(b);
+	if (na || nb) return na && nb && any_is_str(a) && any_is_str(b) && str_eq(a, b);
+	return num_cmp(a, b) == 0;
+}
+
+hot i64 any_to_cmp (i64 a, i64 b) { return var_to_any(val_eq(a, b)); }
+hot i64 any_to_ump (i64 a, i64 b) { return var_to_any(!val_eq(a, b)); }
+
+// integers (exponent 0) multiply, divide exactly and take remainders on the coefficients directly. With
+// b's exponent byte zero, a's coefficient times b is the product shifted into place, and it overflows
+// i64 exactly when the product leaves 56 bits
+hot i64 any_to_mul (i64 a, i64 b) {
+	i64 r;
+	if (((a | b) & 0xFF) == 0 && !__builtin_mul_overflow(a >> 8, b, &r)) return r;
+	return any_to_mul_wide(a, b);
+}
+
+hot i64 any_to_div (i64 a, i64 b) {
+	if (((a | b) & 0xFF) == 0 && b != 0) {
+		i64 x = a >> 8, y = b >> 8;
+		if (y != -1 && x % y == 0) return cof_to_dec(x / y);
+	}
+	return any_to_div_wide(a, b);
+}
+
+hot i64 any_to_mod (i64 a, i64 b) {
+	if (((a | b) & 0xFF) == 0 && b != 0) return cof_to_dec((a >> 8) % (b >> 8));
+	return any_to_mod_wide(a, b);
+}
+
+// the object behind a value: functions, arrays, objects and strings are one already, other values are boxed
+hot p64 any_to_obj (i64 v, i64 writable) {
+	(void)writable;
+	if (any_is_nan(v)) {
+		i64 tag = any_to_tag(v, i64), val = any_to_val(v, i64);
+		if (tag == IS_FUN || tag == IS_MEM || tag == IS_SUB || (tag == IS_STR && val >= 0)) return (p64)val;
+		return any_to_box(v, tag);
+	}
+	return any_to_box(v, IS_NIL);
+}
+
+// a property site passes the position its key was found at last time, read from *pos, so a hit (the same
+// key object there) leaves *pos as it is
+hot i64 any_to_key (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 hint, i64 writable) {
+	if (obj && hint >= 0 && hint < len_to_get(obj, i64)) {
+		p64 mem = mem_to_get(obj, p64);
+		if (mem[mem[-2] / 16 + hint] == key) {
+			*slot = &mem[hint];
+			return mem[hint];
+		}
+	}
+	return any_to_key_wide(key, container, slot, obj, pos, hint, writable);
+}
+
+// an array element at an integer index within its length, or a write just past it while the array's
+// block has room (an array's memory is always a heap block, or null when it never had any)
+hot i64 any_to_idx (i64 index, i64 container, p64 *slot, p64 writable) {
+	if (any_is_mem(container) && (index & 0xFF) == 0) {
+		p64 obj = any_to_val(container, p64), mem = mem_to_get(obj, p64);
+		u64 i = (u64)(index >> 8), n = (u64)len_to_get(obj, i64);
+		if (i < n) {
+			*slot = &mem[i];
+			return mem[i];
+		}
+		if (writable && i == n && mem && n < (u64)mem[-2] / sizeof(i64)) {
+			mem[n] = IS_NIL;
+			len_to_set(obj, n + 1);
+			*slot = &mem[n];
+			return IS_NIL;
+		}
+	}
+	return any_to_idx_wide(index, container, slot, writable);
+}
+
 // the runtime functions generated code calls
 p64 frame_to_heap (p64 frame);
 p64 new_to_del (i64 rax, i64 rbx, p64 pax);
@@ -224,10 +312,6 @@ i64 any_to_str (i64 v);
 i64 any_to_seq (i64 a, i64 b);
 i64 any_to_cast (i64 v, i64 kind);
 p64 any_to_box (i64 v, i64 kind);
-p64 any_to_obj (i64 v, i64 writable);
-i64 any_to_mul (i64 a, i64 b);
-i64 any_to_div (i64 a, i64 b);
-i64 any_to_mod (i64 a, i64 b);
 i64 any_to_pow (i64 a, i64 b);
 i64 any_to_nor (i64 a, i64 b);
 i64 any_to_xor (i64 a, i64 b);
@@ -237,8 +321,6 @@ i64 any_to_sar (i64 a, i64 b);
 i64 any_to_sll (i64 a, i64 b);
 i64 any_to_slr (i64 a, i64 b);
 i64 any_to_not (i64 a, i64 b);
-i64 any_to_cmp (i64 a, i64 b);
-i64 any_to_ump (i64 a, i64 b);
 i64 any_to_cmq (i64 a, i64 b);
 i64 any_to_umq (i64 a, i64 b);
 i64 any_to_len (i64 a, i64 b);
@@ -248,8 +330,6 @@ i64 any_to_has (i64 a, i64 b);
 i64 any_to_iof (i64 a, i64 b);
 void any_to_ext (p64 sub, i64 sup_val);
 i64 any_to_dic (p64 obj, i64 pair);
-i64 any_to_key (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 hint, i64 writable);
-i64 any_to_idx (i64 index, i64 container, p64 *slot, p64 writable);
 i64 any_to_pat (i64 start, i64 count, p64 args);
 i64 any_to_gen (i64 a, i64 b);
 i64 any_to_mat (i64 src, i64 unused, p64 arr_obj, p64 old_mem, i64 pos, i64 old_len);

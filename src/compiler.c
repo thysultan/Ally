@@ -79,7 +79,7 @@ static Text *compile_identifier_prologue (int64_t value, Node *child, Node *fram
 static Text *compile_identifier_epilogue (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
 static Text *compile_identifier_iterator (Node *child);
 static Text *compile_identifier_iterable (Node *child, int64_t index);
-static Text *compile_identifier_property (Node *child);
+static Text *compile_identifier_property (Node *child, Node *target);
 static Text *compile_literal (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
 static Text *compile_literal_number (int64_t value, double child);
 static Text *compile_literal_string (Text *child);
@@ -93,7 +93,7 @@ static Text *compile_children_iterator (int64_t value, Node *child, int64_t stac
 static Text *compile_children_dispatch (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
 static int frame_escapes (Node *node);
 static int frame_on_stack (int64_t kind, Node *child);
-static Text *compile_children_allocate (int64_t value, int64_t index, int on_stack);
+static Text *compile_children_allocate (int64_t value, Node *child, int64_t index, int on_stack);
 static Text *compile_children_relocate (int64_t value, int64_t stack, int64_t index);
 static Text *compile_destruct (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
 static Text *compile_destruct_iterator (int64_t value, Node *child, int64_t stack);
@@ -245,6 +245,14 @@ static Text *compile_identifier_prologue (int64_t value, Node *child, Node *fram
 			return finish(&buf);
 		}
 		Buf buf = buf_new();
+		if (target->frame_name) {
+			put(&buf, "pax=&f");
+			put_i64(&buf, target->frame_name);
+			put(&buf, "[");
+			put_i64(&buf, 6 + index);
+			put(&buf, "];");
+			return finish(&buf);
+		}
 		put_text(&buf, compile_identifier_iterator(child));
 		put(&buf, "pax=&mem_to_get(pax,p64)[");
 		put_i64(&buf, index);
@@ -274,7 +282,8 @@ static Text *compile_identifier_epilogue (int64_t value, Node *child, Node *fram
 			if (frame->props == token_iterable) {
 				return compile_identifier_iterable(child, index);
 			}
-			return compile_identifier_property(child);
+			Node *scope = child->frame ? child->frame : frame;
+			return compile_identifier_property(child, child->target ? child->target : scope);
 		}
 		return text_ascii("*pax=rax;");
 	}
@@ -286,7 +295,7 @@ static Text *compile_identifier_iterator (Node *child) {
 	if (!child->types && child->target) {
 		Node *s = child->frame;
 		while (s && s != child->target) {
-			if (s->types) hops++;
+			if (s->types && !s->frame_name) hops++;
 			s = s->frame;
 		}
 	}
@@ -302,17 +311,23 @@ static Text *compile_identifier_iterable (Node *child, int64_t index) {
 	put(&buf, "any_to_key(rax,IS_SUB,&pax,pax,&nop,0,rdi-rsi-");
 	put_i64(&buf, index);
 	put(&buf, ");");
-	put_text(&buf, compile_identifier_property(child));
+	put_text(&buf, compile_identifier_property(child, NULL));
 	return finish(&buf);
 }
 
-static Text *compile_identifier_property (Node *child) {
+static Text *compile_identifier_property (Node *child, Node *target) {
 	Text *name = child->child_kind == CHILD_STR ? child->child.str : text_ascii("");
 	Buf buf = buf_new();
 	if (text_eq(name, "super")) put(&buf, "rax=_sup;");
 	put(&buf, "*pax=rax;");
 	put_text(&buf, compile_key(name));
-	put(&buf, "pax[sub_cap(art)]=rax;");
+	if (target && target->frame_name) {
+		put(&buf, "pax[");
+		put_i64(&buf, target->frame_keys);
+		put(&buf, "]=rax;");
+	} else {
+		put(&buf, "pax[sub_cap(art)]=rax;");
+	}
 	return finish(&buf);
 }
 
@@ -430,11 +445,16 @@ static Text *compile_function (Node *child, int64_t index) {
 	return finish(&buf);
 }
 
+/* Set while compiling a try. A C function without one keeps rax, pax and eax as locals, which the C
+   compiler can hold in registers; across setjmp only memory keeps its value, so with a try they stay
+   the shared globals. */
+static int state_try;
+static const char *const local_registers = "i64 rax=0;p64 pax=0;i08 eax=0;";
+
 static Text *compile_function_iterator (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index, int64_t name) {
+	int outer_try = state_try;
+	state_try = 0;
 	Buf buf = buf_new();
-	put(&buf, "static i64 fun");
-	put_i64(&buf, name);
-	put(&buf, "(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);do{");
 	if (value == token_subroutine && child->superclass) {
 		put(&buf, "{");
 		put_text(&buf, compile_dispatch(value, child->superclass, frame, stack, index));
@@ -454,7 +474,15 @@ static Text *compile_function_iterator (int64_t value, Node *child, Node *frame,
 		}
 	}
 	put(&buf, "}while(0);return rax;}");
-	return finish(&buf);
+	Buf head = buf_new();
+	put(&head, "static i64 fun");
+	put_i64(&head, name);
+	put(&head, "(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);");
+	if (!state_try) put(&head, local_registers);
+	put(&head, "do{");
+	put_text(&head, finish(&buf));
+	state_try |= outer_try;
+	return finish(&head);
 }
 
 /* ------------------------------------------------------------------ children */
@@ -473,32 +501,48 @@ static Text *compile_children (int64_t value, Node *child, Node *frame, int64_t 
 	return finish(&buf);
 }
 
+/* whether a parameter list destructures an argument into several names */
+static int frame_destructures (Node *node) {
+	if (!node) return 0;
+	if (node->token == token_expression && (node->value == token_subroutine || node->value == token_membership)) return 1;
+	if (node->child_kind == CHILD_NODES && node->child.nodes) {
+		for (size_t i = 0; i < node->child.nodes->length; i++) {
+			if (frame_destructures(node->child.nodes->items[i])) return 1;
+		}
+	}
+	return 0;
+}
+
 static Text *compile_children_prologue (int64_t value, Node *child, int64_t stack, int64_t index) {
 	switch (value) {
 		case token_enviroment:
 			return child->types
-				? compile_children_allocate(value, index, frame_on_stack(value, child))
+				? compile_children_allocate(value, child, index, frame_on_stack(value, child))
 				: compile_children_relocate(value, child->index, index);
 		case token_subroutine:
 			if (child->types) {
 				int64_t kind = child->types == token_enviroment ? child->types : value;
-				return compile_children_allocate(kind, index, frame_on_stack(kind, child));
+				return compile_children_allocate(kind, child, index, frame_on_stack(kind, child));
 			}
 			return compile_children_relocate(value, child->index, index);
 		case token_membership:
 			return child->types
-				? compile_children_allocate(value, index, 0)
+				? compile_children_allocate(value, child, index, 0)
 				: compile_children_relocate(value, max_i64(child->index, stack), index);
-		case token_parameters: {
-			int64_t length = (int64_t)nodes_req(child)->length;
-			Buf buf = buf_new();
-			put(&buf, "i64 agn=arc>");
-			put_i64(&buf, length);
-			put(&buf, "?arc:");
-			put_i64(&buf, length);
-			put(&buf, ";i64 ags[agn+1];for(i64 i=0;i<agn;i++)ags[i]=i<arc?arv[i]:null;");
-			return finish(&buf);
-		}
+		case token_parameters:
+			/* a function without a frame keeps its variables in its argument area, where a destructured
+			   parameter's names could overwrite later arguments, so those are read from a copy */
+			if ((child->state || (child->frame && child->frame->state)) && frame_destructures(child)) {
+				int64_t length = (int64_t)nodes_req(child)->length;
+				Buf buf = buf_new();
+				put(&buf, "i64 agn=arc>");
+				put_i64(&buf, length);
+				put(&buf, "?arc:");
+				put_i64(&buf, length);
+				put(&buf, ";i64 ags[agn+1];for(i64 i=0;i<agn;i++)ags[i]=i<arc?arv[i]:null;p64 agv=ags;");
+				return finish(&buf);
+			}
+			return text_ascii("p64 agv=arv;");
 		default:
 			return text_ascii("");
 	}
@@ -508,6 +552,18 @@ static Text *compile_children_epilogue (int64_t value, Node *child) {
 	switch (value) {
 		case token_subroutine:
 			if (!child->types || child->types == token_enviroment) return text_ascii("");
+			if (child->frame_name) {
+				Buf buf = buf_new();
+				if (child->frame_keys) {
+					put(&buf, "rbp[4]=");
+					put_i64(&buf, child->frame_keys * 16);
+					put(&buf, ";mem_to_set(rbp,rbp+6);");
+				}
+				put(&buf, "len_to_set(rbp,");
+				put_i64(&buf, child->frame_keys);
+				put(&buf, ");env_to_set(rbp,art);rbp=frame_to_heap(rbp);rax=sub_to_any(rbp);");
+				return finish(&buf);
+			}
 			return frame_on_stack(token_subroutine, child) ? text_ascii("rbp=frame_to_heap(rbp);rax=sub_to_any(rbp);") : text_ascii("rax=sub_to_any(rbp);");
 		case token_membership:
 			return child->types ? text_ascii("rax=mem_to_any(rbp);") : text_ascii("");
@@ -548,13 +604,15 @@ static Text *compile_children_dispatch (int64_t value, Node *child, Node *frame,
 				put_i64(&buf, after);
 				put(&buf, ">=");
 				put_i64(&buf, rest);
-				put(&buf, "?ags[arc-");
+				put(&buf, "?agv[arc-");
 				put_i64(&buf, after);
 				put(&buf, "]:null;");
 			} else {
-				put(&buf, "rax=ags[");
+				put(&buf, "rax=");
 				put_i64(&buf, index);
-				put(&buf, "];");
+				put(&buf, "<arc?agv[");
+				put_i64(&buf, index);
+				put(&buf, "]:null;");
 			}
 			put_text(&buf, compile_dispatch(value, child, frame, stack, index));
 			return finish(&buf);
@@ -591,6 +649,10 @@ static Text *compile_children_dispatch (int64_t value, Node *child, Node *frame,
    object literals capture the frame they are created in, `self` makes a frame a value, and imports,
    yield and await run code that may do either. A frame nothing can keep lives on the C stack. */
 static int frame_escapes (Node *node);
+static int frame_direct (Node *child);
+
+/* cleared to ask whether a frame escapes other than through object literals */
+static int objects_escape = 1;
 
 static int frame_escapes_inside (Node *node) {
 	if (node->child_kind == CHILD_NODES && node->child.nodes) {
@@ -605,24 +667,57 @@ static int frame_escapes (Node *node) {
 	if (!node) return 0;
 	if (node->self) return 1;
 	if (node->token == token_literal && node->value == token_function) return 1;
-	if (node->token == token_subroutine && node->types && node->types != token_enviroment) return 1;
+	if (objects_escape && node->token == token_subroutine && node->types && node->types != token_enviroment) return 1;
 	if (node->value == token_import || node->value == token_yield || node->value == token_await) return 1;
 	if (node->token == token_import || node->token == token_yield || node->token == token_await) return 1;
 	if (node->superclass || node->module) return 1;
 	return frame_escapes_inside(node);
 }
 
-/* A block's or function's frame goes on the C stack when nothing inside can keep it. Object literals
-   are values and never do. A function frame that ends up returned as an object is copied to the heap
-   then (frame_to_heap). */
+/* A block's or function's frame goes on the C stack when nothing inside can keep it. A function frame
+   that ends up returned as an object is copied to the heap then (frame_to_heap). An object literal links
+   to the nearest frame on the frame chain, which a direct frame is not, so it only keeps a frame that
+   would not be direct. */
 static int frame_on_stack (int64_t kind, Node *child) {
-	if (child->token == token_literal && child->value == token_function) {
-		return !child->superclass && !frame_escapes_inside(child);
-	}
-	return kind == token_enviroment && child->token == token_subroutine && !frame_escapes(child);
+	int function = child->token == token_literal && child->value == token_function;
+	if (function ? child->superclass != NULL : !(kind == token_enviroment && child->token == token_subroutine)) return 0;
+	if (!(function ? frame_escapes_inside(child) : frame_escapes(child))) return 1;
+	objects_escape = 0;
+	int escapes = function ? frame_escapes_inside(child) : frame_escapes(child);
+	objects_escape = 1;
+	return !escapes && frame_direct(child);
 }
 
-static Text *compile_children_allocate (int64_t value, int64_t index, int on_stack) {
+/* A frame on the C stack is direct when nothing needs it on the frame chain: it is an array with its own
+   name, fN, which code in the same C function indexes as fN[6 + index], so the C compiler can keep its
+   variables in registers. A rest-parameter frame is looked up by key, a constructor body that adds
+   object-literal entries grows its frame, and setjmp in a try may not keep variables in registers, so
+   those frames stay on the chain. */
+static int64_t state_frames;
+
+static int frame_has (Node *node, int64_t token) {
+	if (!node) return 0;
+	if (node->token == token || node->value == token) return 1;
+	if (node->child_kind == CHILD_NODES && node->child.nodes) {
+		for (size_t i = 0; i < node->child.nodes->length; i++) {
+			if (frame_has(node->child.nodes->items[i], token)) return 1;
+		}
+	}
+	return 0;
+}
+
+static int frame_direct (Node *child) {
+	if (child->props == token_iterable || frame_has(child, token_try)) return 0;
+	if (child->types == token_subroutine && child->child_kind == CHILD_NODES && child->child.nodes) {
+		for (size_t i = 0; i < child->child.nodes->length; i++) {
+			Node *entry = child->child.nodes->items[i];
+			if (entry && entry->token == token_membership) return 0;
+		}
+	}
+	return 1;
+}
+
+static Text *compile_children_allocate (int64_t value, Node *child, int64_t index, int on_stack) {
 	switch (value) {
 		case token_enviroment:
 		case token_subroutine: {
@@ -631,13 +726,24 @@ static Text *compile_children_allocate (int64_t value, int64_t index, int on_sta
 			put_i64(&buf, index);
 			if (on_stack) {
 				int64_t slots = value == token_subroutine ? index * 2 : index;
-				put(&buf, ";i64 rbq[");
+				int64_t name = ++state_frames;
+				put(&buf, ";i64 f");
+				put_i64(&buf, name);
+				put(&buf, "[");
 				put_i64(&buf, 6 + slots);
-				put(&buf, "]={0};p64 rbp=rbq;");
+				put(&buf, "]={0};p64 rbp=f");
+				put_i64(&buf, name);
+				put(&buf, ";");
+				if (frame_direct(child)) {
+					child->frame_name = name;
+					child->frame_keys = slots / 2;
+					put(&buf, "p64 rsp=rbp+6;");
+					return finish(&buf);
+				}
 				if (index) {
-					put(&buf, "rbq[4]=");
+					put(&buf, "rbp[4]=");
 					put_i64(&buf, slots * 8);
-					put(&buf, ";p64 rsp=rbq+6;mem_to_set(rbp,rsp);");
+					put(&buf, ";p64 rsp=rbp+6;mem_to_set(rbp,rsp);");
 				}
 			} else {
 				put(&buf, ";p64 rbp=new_to_get(0,8);");
@@ -1003,8 +1109,8 @@ static Text *compile_operator_dispatch (int64_t value, Node *child, Node *frame,
 		case token_object: return text_ascii("rax=any_to_cast(rax,6);");
 		case token_variable: return text_ascii("rax=any_to_cast(rax,7);");
 		case token_expression: return text_ascii("pbx=any_to_obj(rbx,1);rax=fun_to_get(pbx,x64)(rdi,rsp,pbx);");
-		case token_membership: return text_ascii("pax=&pbx;rax=any_to_idx(rax,rbx,&pax,0);");
-		case token_assignment_membership: return text_ascii("pax=&pbx;rax=any_to_idx(rax,rbx,&pax,pbx);");
+		case token_membership: return text_ascii("{p64 slt;rax=any_to_idx(rax,rbx,&slt,0);pax=slt;}");
+		case token_assignment_membership: return text_ascii("{p64 slt;rax=any_to_idx(rax,rbx,&slt,pbx);pax=slt;}");
 		case token_direction: return text_ascii("break;");
 		case token_generate: return compile_operator_generate(frame);
 		case token_iterable: {
@@ -1049,7 +1155,7 @@ static Text *compile_operator_dispatch (int64_t value, Node *child, Node *frame,
 		case token_greater_than: return text_ascii("rax=any_to_gtn(rbx,rax);");
 		case token_equal_less_than: return text_ascii("rax=any_to_lte(rbx,rax);");
 		case token_equal_greater_than: return text_ascii("rax=any_to_gte(rbx,rax);");
-		case token_in: return text_ascii("{i64 rsi;pax=&nop;any_to_key(rbx,rax,&pax,0,&rsi,0,0);rax=var_to_any(rsi!=-1);}");
+		case token_in: return text_ascii("{i64 rsi;p64 slt;any_to_key(rbx,rax,&slt,0,&rsi,0,0);pax=slt;rax=var_to_any(rsi!=-1);}");
 		case token_of: return text_ascii("rax=any_to_has(rbx,rax);");
 		case token_instanceof: return text_ascii("rax=any_to_iof(rbx,rax);");
 		case token_addition: return text_ascii("rax=any_to_add(rbx,rax);");
@@ -1090,9 +1196,9 @@ static Text *compile_operator_dispatch (int64_t value, Node *child, Node *frame,
 		}
 		case token_assignment_properties:
 		case token_assignment_properties_optional:
-			return text_ascii("pbx=any_to_obj(rbx,1);static i64 rsi;pax=&nop;rax=any_to_key(rax,rbx,&pax,pbx,&rsi,rsi,1);");
+			return text_ascii("pbx=any_to_obj(rbx,1);static i64 rsi;p64 slt;rax=any_to_key(rax,rbx,&slt,pbx,&rsi,rsi,1);pax=slt;");
 		case token_subroutine:
-			return text_ascii("static i64 rsi;pax=&nop;rax=any_to_key(rax,rbx,&pax,pbx,&rsi,rsi,0);");
+			return text_ascii("static i64 rsi;p64 slt;rax=any_to_key(rax,rbx,&slt,pbx,&rsi,rsi,0);pax=slt;");
 		default:
 			return text_ascii("");
 	}
@@ -1106,7 +1212,7 @@ static Text *compile_operator_iterable (int64_t value, int64_t index) {
 			put_i64(&buf, index);
 			put(&buf, ",arc-");
 			put_i64(&buf, state_after);
-			put(&buf, ",ags);rax=*pax=rbx;");
+			put(&buf, ",agv);rax=*pax=rbx;");
 			return finish(&buf);
 		}
 		case token_subroutine:
@@ -1301,6 +1407,7 @@ static Text *compile_throw (int64_t value, NodeList *child, Node *frame, int64_t
 }
 
 static Text *compile_try (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
+	state_try = 1;
 	Buf buf = buf_new();
 	put(&buf, "{i64 tfg;j64 rsi;j64 *rdi=ally_jmp;ally_jmp=&rsi;");
 	put(&buf, "\n#undef return\n#define return rcx=rax;longjmp(rsi,-1);\nswitch(setjmp(rsi)){case -1:tfg=-1;break;case 0:tfg=0;break;case 1:tfg=1;}if(!tfg){");
@@ -1403,7 +1510,7 @@ static Text *compile_imports_binding (int64_t value, Node *child, Node *frame, i
 		Node *entry = node_req(entries->items[i]);
 		put(&buf, "{p64 mod=any_to_obj(*pbx,1);");
 		put_text(&buf, compile_key(entry->child_kind == CHILD_STR ? entry->child.str : text_ascii("")));
-		put(&buf, "static i64 rsi;pax=&nop;rax=any_to_key(rax,*pbx,&pax,mod,&rsi,rsi,0);");
+		put(&buf, "static i64 rsi;p64 slt;rax=any_to_key(rax,*pbx,&slt,mod,&rsi,rsi,0);pax=slt;");
 		put_text(&buf, compile_identifier(value, entry, frame, stack, entry->index));
 		put(&buf, "}");
 	}
@@ -1447,7 +1554,9 @@ static Text *compile_assemble (Text *body) {
 	for (size_t i = 0; i < state_stack->length; i++) {
 		put_text(&buf, state_stack->items[i]);
 	}
-	put(&buf, "int main(int argc, char** argv){_argc=argc;_argv=argv;art=(p64)_re;ars=(p64)_rs;are=(p64)_re;arv=ars+");
+	put(&buf, "int main(int argc, char** argv){");
+	if (!state_try) put(&buf, local_registers);
+	put(&buf, "_argc=argc;_argv=argv;art=(p64)_re;ars=(p64)_rs;are=(p64)_re;arv=ars+");
 	put_i64(&buf, state_count);
 	put(&buf, ";do{");
 	put_text(&buf, body);

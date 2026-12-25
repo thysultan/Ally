@@ -237,6 +237,8 @@ struct Node {
 	int64_t count;
 	int64_t state;
 	int64_t stack;
+	int64_t frame_name; /* n when this scope's frame is the C stack array fn with no header, else 0 */
+	int64_t frame_keys; /* for such a frame, where its keys start within its slots */
 	Node *frame;
 	Node *scope;
 	Node *superclass;
