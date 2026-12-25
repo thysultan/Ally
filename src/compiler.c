@@ -705,7 +705,7 @@ static int64_t state_frames;
 
 static int frame_has (Node *node, int64_t token) {
 	if (!node) return 0;
-	if (node->token == token || node->value == token) return 1;
+	if (node->token == token || node->value == token || node->props == token) return 1;
 	if (node->child_kind == CHILD_NODES && node->child.nodes) {
 		for (size_t i = 0; i < node->child.nodes->length; i++) {
 			if (frame_has(node->child.nodes->items[i], token)) return 1;
@@ -1307,10 +1307,20 @@ static Text *compile_range (void) {
 }
 
 /* A loop body sits in its own block, since a body frame on the chain rebinds art for the rest of its
-   block. The do-while condition and the for step run at the top of the next pass, behind lfg, so that
-   continue reaches them. */
+   block. When the body has a continue, the do-while condition and the for step run at the top of the
+   next pass, behind lfg, so that continue reaches them. */
 static Text *compile_do (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
+	if (!frame_has(nodes_get(child, 0), token_continue)) {
+		put(&buf, "while(1){{");
+		put_text(&buf, compile_dispatch(value, nodes_get(child, 0), frame, stack, index));
+		put(&buf, "}");
+		put_text(&buf, compile_dispatch(value, nodes_get(child, 1), frame, stack, index));
+		put(&buf, "i64 zfg=any_to_bit(rax,i64);if(!zfg)break;");
+		put_text(&buf, compile_dispatch(value, nodes_get(child, 2), frame, stack, index));
+		put(&buf, "}");
+		return finish(&buf);
+	}
 	put(&buf, "{i64 lfg=0;while(1){if(lfg){");
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 1), frame, stack, index));
 	put(&buf, "i64 zfg=any_to_bit(rax,i64);if(!zfg)break;");
@@ -1337,7 +1347,8 @@ static Text *compile_for (int64_t value, NodeList *child, Node *frame, int64_t s
 	Buf buf = buf_new();
 	put(&buf, "{");
 	put_text(&buf, compile_for_prologue(value, nodes_get(child, 0), frame, stack));
-	put(&buf, "i64 lfg=0;while(1){");
+	if (frame_has(nodes_get(child, 1), token_continue)) put(&buf, "i64 lfg=0;");
+	put(&buf, "while(1){");
 	put_text(&buf, compile_for_epilogue(value, child, frame, stack, 0));
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 2), frame, stack, index));
 	put(&buf, "}}");
@@ -1369,13 +1380,17 @@ static Text *compile_for_epilogue (int64_t value, NodeList *child, Node *frame, 
 		return finish(&buf);
 	}
 	Buf buf = buf_new();
-	put(&buf, "if(lfg){");
-	put_text(&buf, compile_for_iteration(value, first, frame, stack, index));
-	put(&buf, "}lfg=1;");
+	int resumes = frame_has(nodes_get(child, 1), token_continue);
+	if (resumes) {
+		put(&buf, "if(lfg){");
+		put_text(&buf, compile_for_iteration(value, first, frame, stack, index));
+		put(&buf, "}lfg=1;");
+	}
 	put_text(&buf, compile_for_condition(value, first, frame, stack, index));
 	put(&buf, "{");
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 1), frame, stack, index));
 	put(&buf, "}");
+	if (!resumes) put_text(&buf, compile_for_iteration(value, first, frame, stack, index));
 	return finish(&buf);
 }
 
