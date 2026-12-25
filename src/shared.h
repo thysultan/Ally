@@ -40,6 +40,8 @@
 
 /* Token types */
 #define token_decimal TOKEN_H3('d','e','c')
+#define token_float TOKEN_H3('f','l','t')
+#define token_integer TOKEN_H3('i','n','t')
 #define token_number token_decimal
 #define token_nil TOKEN_H3('n','i','l')
 #define token_string TOKEN_H3('s','t','r')
@@ -185,6 +187,7 @@ int text_eq (Text *s, const char *ascii);
 int text_equal (Text *a, Text *b);
 Text *num_text (double d);
 int lexer_exact_number (long start, long end, int64_t *coef, int64_t *exponent);
+int lexer_integer_number (long start, long end, int64_t *value);
 int dec_literal_pack (__int128 c, int64_t e, int64_t *coef, int64_t *exponent);
 int dec_double_pack (double d, int64_t scale, int64_t *coef, int64_t *exponent);
 int32_t to_int32 (double d);
@@ -231,6 +234,8 @@ struct Node {
 	long caret;
 	int64_t literal_exact; /* 1: a decimal literal rounded once to DEC64, literal_coef * 10^props; 2: too large (nan) */
 	int64_t literal_coef;
+	int64_t literal_integer; /* 1: a number spelled as an integer that fits an i64, literal_int */
+	int64_t literal_int;
 	int64_t types;
 	int64_t declared;
 	int64_t index;

@@ -1,0 +1,17 @@
+import sys as {console}
+
+int N = 10000000
+var keys = ['a', 'b', 'c', 'd']
+fun make flt a, flt b, flt c, flt d { return {a: a, b: b, c: c, d: d} }
+var rec = make(1, 2, 3, 4)
+
+fun run {
+	flt sum = 0
+	for int r = 0, r < N, r++ {
+		var k = keys[r & 3]
+		sum += rec[k]
+	}
+	return sum
+}
+
+console.print(flt.toFixed(run(), 0))

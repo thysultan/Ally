@@ -23,8 +23,9 @@ function run (command, args, timeout) {
 
 function find (dir) {
 	return readdirSync(dir).flatMap(entry => {
-		// tests/parity holds golden files for the C port, and tests/perf benchmarks run with npm run perf
-		if (dir === here && (entry === 'parity' || entry === 'perf')) return []
+		// tests/parity holds golden files for the C port, tests/perf benchmarks run with npm run perf, and
+		// tests/clbg benchmarks against Node run with npm run clbg
+		if (dir === here && (entry === 'parity' || entry === 'perf' || entry === 'clbg' || entry === 'props')) return []
 		const path = join(dir, entry)
 		return statSync(path).isDirectory() ? find(path) : path.endsWith('.ally') ? [path] : []
 	}).sort()

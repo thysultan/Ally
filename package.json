@@ -5,6 +5,8 @@
   "scripts": {
     "build:native": "make -C src",
     "test": "npm run build:native && node tests/run.mjs",
-    "perf": "npm run build:native && node tests/perf.mjs"
+    "perf": "npm run build:native && node tests/perf.mjs",
+    "clbg": "npm run build:native && node tests/clbg.mjs",
+    "props": "npm run build:native && node tests/props.mjs"
   }
 }

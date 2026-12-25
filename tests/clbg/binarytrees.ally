@@ -1,0 +1,26 @@
+import sys as {console}
+
+// below the standard depth of 21: Ally never frees memory, so larger trees exhaust it
+dec N = 14
+
+fun bottomUp dec depth {
+	if depth == 0 { return [null, null] }
+	return [bottomUp(depth - 1), bottomUp(depth - 1)]
+}
+
+fun check var node {
+	if node[0] == null { return 1 }
+	return 1 + check(node[0]) + check(node[1])
+}
+
+dec maxDepth = N
+dec stretch = maxDepth + 1
+console.print('stretch tree of depth ' + stretch + '\t check: ' + check(bottomUp(stretch)))
+var longLived = bottomUp(maxDepth)
+for dec depth = 4, depth <= maxDepth, depth += 2 {
+	dec iterations = 1 << (maxDepth - depth + 4)
+	dec sum = 0
+	for dec i = 0, i < iterations, i++ { sum += check(bottomUp(depth)) }
+	console.print(iterations + '\t trees of depth ' + depth + '\t check: ' + sum)
+}
+console.print('long lived tree of depth ' + maxDepth + '\t check: ' + check(longLived))

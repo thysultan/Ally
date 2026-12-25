@@ -1,0 +1,18 @@
+import sys as {console}
+
+int N = 5000000
+
+fun make flt x, flt y, flt z {
+	return {x: x, y: y, z: z}
+}
+
+fun run {
+	flt sum = 0
+	for int r = 0, r < N, r++ {
+		var o = make(r & 7, (r + 1) & 7, (r + 2) & 7)
+		sum += o.x + o.y + o.z
+	}
+	return sum
+}
+
+console.print(flt.toFixed(run(), 0))

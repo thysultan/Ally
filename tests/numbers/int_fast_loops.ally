@@ -1,0 +1,95 @@
+import sys as {console}
+
+// elements that are not ints go through the same operators as anywhere else
+var mixed = [1, 2.5, 'a', null, 7]
+var out = []
+for int i = 0, i < 5, i++ { out[i] = mixed[i] + 1 }
+console.print(out)
+
+// int variables read elements by truncating them
+var fractions = [1.9, -1.9, 'x', null, 3]
+var truncated = []
+for int i = 0, i < 5, i++ {
+	int v = fractions[i]
+	truncated[i] = v
+}
+console.print(truncated)
+
+// writes past the length grow the array, negative indexes count from the end
+var grow = [0]
+for int i = 0, i < 4, i++ { grow[i + 2] = i }
+console.print(grow)
+var back = [1, 2, 3]
+for int i = 1, i <= 3, i++ { back[-i] = back[-i] * 10 }
+console.print(back)
+
+// reading past the length gives null
+var short = [5]
+var seen = []
+for int i = 0, i < 3, i++ { seen[i] = short[i] }
+console.print(seen)
+
+// a container that is not an array takes the general loop
+var text = 'abc'
+var letters = []
+for int i = 0, i < 3, i++ { letters[i] = text[i] }
+console.print(letters)
+var object = {}
+for int i = 0, i < 3, i++ { object[i] = i * i }
+console.print(object[2])
+
+// nested loops, ifs and a plain variable, with the int variables visible afterwards
+var grid = []
+int total = 0
+int row = 0
+var done = false
+while !done {
+	for int col = 0, col < 3, col++ {
+		grid[row * 3 + col] = row * col
+		if col == 1 { total += row } else { total -= 1 }
+	}
+	row++
+	if row == 3 { done = true }
+}
+console.print(grid, total, row, done)
+
+// int arithmetic wraps as anywhere else
+var big = [0, 0]
+int w = 9223372036854775807
+for int i = 0, i < 2, i++ {
+	w += 1
+	big[i] = w == -9223372036854775807 - 1
+}
+console.print(big)
+
+// two names for one array see each other's writes
+var a = [1, 2, 3]
+var b = a
+for int i = 0, i < 3, i++ { b[i] = a[i] + a[(i + 2) % 3] }
+console.print(a)
+
+// arrays a loop builds hold raw integers until something else is written to them
+var built = []
+for int i = 0, i < 4, i++ { built[i] = i * 2 }
+console.print(built, sizeof built, built[1])
+var next = []
+for int i = 0, i < 6, i++ {
+	if i == 2 { built[i] = 0.5 } else { built[i] = built[i] + 1 }
+	next[i] = built[i]
+}
+console.print(built, next)
+var holes = []
+for int i = 0, i < 3, i++ { holes[i * 2] = i }
+console.print(holes)
+var ends = []
+for int i = 0, i < 3, i++ { ends[i] = i }
+for int i = 1, i <= 3, i++ { ends[-i] = ends[-i] * 10 }
+console.print(ends)
+var wide = []
+int huge = 9223372036854775807
+for int i = 0, i < 2, i++ { wide[i] = huge - i }
+console.print(wide)
+var copy = []
+for int i = 0, i < 3, i++ { copy[i] = ends[i] }
+var [first, second] = copy
+console.print(first, second, copy == [0, 10, 20], 20 in copy)

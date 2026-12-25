@@ -1,0 +1,37 @@
+// loop bodies of flt field updates run a direct copy only while every object keeps its shape and every
+// guarded call is the original; each case below must take the general copy at least once
+import sys as {console}
+import math as math
+
+fun half flt x { return x / 2 }
+
+flt h = 0.5
+var objs = [{p: 1, q: 2}, {p: 3, q: 4}, {q: 5, p: 6}, {p: 7, q: 'eight'}]
+fun step {
+	for dec i = 0, i < 4, i++ {
+		var o = objs[i]
+		o.p += h
+		o.q = o.p * 2 + half(o.p) + math.sqrt(4)
+	}
+}
+step()
+step()
+console.print(objs)
+
+// the same object twice, so a store through one name is seen through the other
+var a = {v: 1}
+var pairs = [[a, a]]
+for dec i = 0, i < 3, i++ {
+	var x = pairs[0][0]
+	var y = pairs[0][1]
+	x.v += h
+	y.v *= 2
+}
+console.print(a)
+
+// replacing math.sqrt or the typed function after the first runs
+math.sqrt = fun n { return 100 }
+step()
+half = fun x { return 1000 }
+step()
+console.print(objs)

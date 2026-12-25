@@ -1,0 +1,130 @@
+import sys as {console}
+
+// a loop whose body starts with x = a[i], or is one block of flt field work, has a fast copy that
+// restarts an iteration in the general copy when an element or a shape does not fit
+
+var points = [{x: 1.5, y: 2}, {y: 3, x: 4}, {x: 0.25, y: 0.5, z: 9}, {x: 1, y: 1}]
+
+// past the end the element is null; a string is not an array; raw ints are not values
+fun elements {
+	var values = [1, 2, 3]
+	var total = ''
+	for int i = 0, i < 5, i++ {
+		var v = values[i]
+		total = total + ' ' + v
+	}
+	console.print(total)
+	var text = 'abc'
+	var letters = ''
+	for int i = 0, i < 3, i++ {
+		var c = text[i]
+		letters = letters + c + '.'
+	}
+	console.print(letters)
+	var ints = [5, 6, 7]
+	var sum = 0
+	for int i = 0, i < 3, i++ {
+		var n = ints[i]
+		sum = sum + n
+	}
+	console.print(sum)
+}
+
+// objects of different shapes
+fun sums {
+	flt sx = 0
+	flt sy = 0
+	for int i = 0, i < 4, i++ {
+		var p = points[i]
+		sx += p.x
+		sy += p.y
+	}
+	console.print(flt.toFixed(sx, 3) + ' ' + flt.toFixed(sy, 3))
+}
+
+// the block writes fields, and the loop runs again with what it learned
+fun step flt dt {
+	for int i = 0, i < 4, i++ {
+		var p = points[i]
+		p.x += dt * p.y
+	}
+}
+
+// the array grows while the loop runs
+fun grows {
+	var grow = [1, 2]
+	var seen = ''
+	for int i = 0, i < 4, i++ {
+		var g = grow[i]
+		seen = seen + g
+		if i < 2 { grow[i + 2] = i + 10 }
+	}
+	console.print(seen)
+}
+
+// nested loops, the inner one starting at the outer counter
+fun nested {
+	var pairs = [{m: 2.0}, {m: 3.0}, {m: 5.0}]
+	flt e = 0
+	for int i = 0, i < 3, i++ {
+		var a = pairs[i]
+		for int j = i + 1, j < 3, j++ {
+			var b = pairs[j]
+			e += a.m * b.m
+		}
+	}
+	console.print(e)
+}
+
+// a while loop, and continue, which keeps the single copy
+fun others {
+	int k = 0
+	var words = ['x', 'y', 'z']
+	var joined = ''
+	while k < 3 {
+		var w = words[k]
+		joined = joined + w
+		k++
+	}
+	console.print(joined)
+	var odd = ''
+	for int i = 0, i < 3, i++ {
+		var c = words[i]
+		if i == 1 { continue }
+		odd = odd + c
+	}
+	console.print(odd)
+}
+
+// objects built key by key, in another order than the literals give their keys
+fun swapped {
+	var made = []
+	for int i = 0, i < 3, i++ {
+		var o = {}
+		o.v = 0.5 * i
+		o.u = 2.0 + i
+		made[i] = o
+	}
+	flt t = 0
+	for int i = 0, i < 3, i++ {
+		var p = made[i]
+		t += p.u * 10 + p.v
+	}
+	console.print(t)
+}
+var sample = {u: 1.0, v: 2.0}
+
+elements()
+swapped()
+swapped()
+sums()
+sums()
+step(0.5)
+step(0.25)
+sums()
+points[1] = 'not an object'
+sums()
+grows()
+nested()
+nested()
+others()

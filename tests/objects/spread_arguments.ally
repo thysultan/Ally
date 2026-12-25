@@ -1,0 +1,7 @@
+// a literal made only of spreads, passed straight to a call
+import sys as {console}
+var o = {x: 1}
+var a = [1, 2]
+console.print({...o})
+console.print([...a])
+console.print({...o}, [...a], 3)

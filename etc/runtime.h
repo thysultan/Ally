@@ -51,7 +51,7 @@ extern char **_argv;
 
 // frame and stack
 extern i64 arc;
-extern p64 arv, art, ars, are;
+extern p64 arv, art, ars, are, ars_end;
 
 // value layer
 // A value is one 64-bit word. Its low byte is the dec64 exponent. Exponent -128 is
@@ -64,6 +64,7 @@ extern p64 arv, art, ars, are;
 #define IS_STR 0x0000000000000380LL // string, or a character when the payload is negative
 #define IS_MEM 0x0000000000000480LL // array
 #define IS_SUB 0x0000000000000580LL // object
+#define IS_FLT 0x0000000000000680LL // 64-bit IEEE-754 float (boxed double)
 
 // create
 #define any_to_nan(a,b) ((((i64)(b))<<12)|((i64)(a)))
@@ -97,10 +98,11 @@ extern p64 arv, art, ars, are;
 #define any_is_str(a) (any_is_nan(a)&&any_to_tag(a,i64)==IS_STR)
 #define any_is_mem(a) (any_is_nan(a)&&any_to_tag(a,i64)==IS_MEM)
 #define any_is_sub(a) (any_is_nan(a)&&any_to_tag(a,i64)==IS_SUB)
-#define any_is_obj(a) (any_is_nan(a)&&any_to_tag(a,i64)>IS_STR)
+#define any_is_flt(a) (any_is_nan(a)&&any_to_tag(a,i64)==IS_FLT)
+#define any_is_obj(a) (any_is_nan(a)&&(any_to_tag(a,i64)==IS_MEM||any_to_tag(a,i64)==IS_SUB))
 #define any_is_chr(a) (any_is_str(a)&&any_to_val(a,i64)<0)
 #define any_is_int(a) (any_to_exo(a)>=0)
-#define any_is_flt(a) (any_to_exo(a)<0)
+#define flt_to_val(a) (*(f64*)any_to_val(a,p64))
 
 // object: [0] env, [1] mem, [2] len, [3] fun
 #define env_to_set(a,b) (((p64)(a))[0]=((i64)(b)))
@@ -118,12 +120,15 @@ extern p64 arv, art, ars, are;
 #define true var_to_any(1)
 #define false var_to_any(0)
 
-// heap: bump allocation from 64 MB chunks, with a dedicated chunk for any block too large to share one.
-// Nothing is freed or reused, and chunks come zeroed, so every block starts zeroed. Each block is
-// preceded by a 16-byte header: [0] its usable size in bytes and [1] how many of those bytes a string
-// buffer has handed out, so appends can extend it in place.
+// heap: bump allocation from 64 MB chunks, with a dedicated chunk for any block too large to share one,
+// and a conservative mark-sweep collector that turns unreachable blocks back into room to bump through
+// (runtime.c). Every block starts zeroed, header included: one taken below heap_dirty, where freed blocks
+// were, is zeroed as it is made. Each block is preceded by a 16-byte header: [0] its usable size in bytes
+// and [1] how many of those bytes a string buffer has handed out, so appends can extend it in place. Each
+// block also sets its bit in the chunk's bitmap of block starts (heap_bits, from heap_base)
 #define ALLY_CHUNK_BYTES (64LL << 20)
-extern p08 heap_top, heap_end;
+extern p08 heap_top, heap_end, heap_base, heap_dirty;
+extern u64 *heap_bits;
 p08 heap_alloc_slow (i64 need);
 
 static inline p64 new_to_get (i64 count, i64 size) {
@@ -135,23 +140,146 @@ static inline p64 new_to_get (i64 count, i64 size) {
 	if (__builtin_expect(heap_end - heap_top >= need && need <= ALLY_CHUNK_BYTES / 4, 1)) {
 		at = heap_top;
 		heap_top += need;
+		u64 i = (u64)(at + 16 - heap_base) >> 4;
+		heap_bits[i >> 6] |= 1ULL << (i & 63);
 	} else {
 		at = heap_alloc_slow(need);
 	}
+	if (__builtin_expect(at < heap_dirty, 0)) memset(at, 0, (size_t)need);
 	p64 block = (p64)(at + 16);
 	block[-2] = bytes;
 	return block;
+}
+
+// an object of n entries with its memory, taken with one bump as two blocks; its entries are all
+// written as it is built, so only the words they leave are zeroed
+static inline p64 sub_lit_new (i64 n, p64 *mem) {
+	i64 bytes = n < 2 ? 32 : n * 16;
+	i64 need = 48 + 16 + bytes;
+	p64 obj, m;
+	if (__builtin_expect(heap_end - heap_top >= need && need <= ALLY_CHUNK_BYTES / 4, 1)) {
+		p08 at = heap_top;
+		heap_top += need;
+		u64 i = (u64)(at + 16 - heap_base) >> 4;
+		heap_bits[i >> 6] |= 1ULL << (i & 63);
+		i += 3;
+		heap_bits[i >> 6] |= 1ULL << (i & 63);
+		obj = (p64)(at + 16);
+		m = (p64)(at + 64);
+		obj[-2] = 32;
+		obj[-1] = 0;
+		fun_to_set(obj, 0);
+		m[-2] = bytes;
+		m[-1] = 0;
+		if (n < 2) m[0] = m[1] = m[2] = m[3] = 0;
+	} else {
+		obj = new_to_get(0, 8);
+		m = new_to_get(n * 2, 8);
+	}
+	mem_to_set(obj, m);
+	len_to_set(obj, n);
+	*mem = m;
+	return obj;
 }
 
 // An object's memory block of S bytes holds its values in [0, S/16) and its keys from S/16, so entry i
 // is value mem[i] with key sub_keys(mem)[i], and a key is appended without moving the others
 #define sub_cap(o) (mem_to_get(o, p64) ? mem_to_get(o, p64)[-2] / 16 : 0)
 
+// An object field can hold a raw f64 in place of a value, so writing a flt to it allocates nothing. Its
+// key is then kept with the tag IS_FKY (a string key's IS_STR with bit 10 flipped): a site comparing
+// keys misses and takes the wide path, which boxes the value. Bit 0 of mem[-1] marks an object whose
+// fields are also addressed by position (a frame, or a literal with inner functions); it never holds one
+#define IS_FKY 0x0000000000000780LL
+#define key_is_flt(k) (((k)&0xFFF)==IS_FKY)
+#define key_to_flt(k) ((k)^0x400)
+#define key_raw(k) (key_is_flt(k)?key_to_flt(k):(k))
+#define sub_closed(mem) ((mem)[-1]&1)
+#define sub_close(o) do { p64 m_ = mem_to_get(o, p64); if (m_) m_[-1] |= 1; } while (0)
+
+// An array can hold every element raw, as an f64 or as the coefficient of an integer with exponent 0, so
+// flt reads and writes and a fast loop's int elements are plain loads and stores. It then shows length 0
+// to everything else, so the generic element paths miss and take the wide path, and keeps its real
+// length in header word 0 (unused by arrays) as len << 2 | 1 for f64s and len << 2 | 3 for integers. A
+// flt write to an empty array or a fast loop over one makes it raw; any other use turns it back into an
+// array of values first (arr_plain)
+#define arr_is_raw(obj) (((p64)(obj))[0] & 1)
+#define arr_is_f64(obj) ((((p64)(obj))[0] & 3) == 1)
+#define arr_is_int(obj) ((((p64)(obj))[0] & 3) == 3)
+#define arr_raw_len(obj) (((p64)(obj))[0] >> 2)
+void arr_plain (p64 obj);
+p64 any_to_plain (i64 v);
+
 // fast paths the generated code contains inline; their slow paths live in runtime.c
 i64 num_add_wide (i64 a, i64 b, i64 sign);
 i64 num_cmp_wide (i64 a, i64 b);
 int str_order (i64 a, i64 b);
 i64 any_to_seq (i64 a, i64 b);
+f64 dec_to_f64 (i64 v);
+i64 f64_to_dec (f64 v);
+int flt_order (i64 a, i64 b);
+
+// bitcast between f64 and i64 for unboxed flt slots in frame arrays
+hot i64 f64_to_bits (f64 v) { i64 u; memcpy(&u, &v, 8); return u; }
+hot f64 bits_to_f64 (i64 u) { f64 v; memcpy(&v, &u, 8); return v; }
+
+// box/unbox 64-bit IEEE-754 floats
+hot i64 flt_to_any (f64 v) {
+	p64 p = new_to_get(1, sizeof(f64));
+	*(f64*)p = v;
+	return any_to_nan(IS_FLT, p);
+}
+
+// An int is a 64-bit integer, held raw in typed slots. It boxes to an exact dec64 integer while it fits
+// the 56-bit coefficient, otherwise to the nearest dec64. Anything else converts to it by truncation
+// toward zero, saturating at the i64 range; values that are not numbers convert to 0
+i64 int_to_any_wide (i64 v);
+i64 any_to_int_wide (i64 v);
+i64 int_div_zero (void);
+hot i64 int_to_any (i64 v) {
+	if (__builtin_expect(v == (i64)((u64)v << 8) >> 8, 1)) return cof_to_dec(v);
+	return int_to_any_wide(v);
+}
+hot i64 any_to_int (i64 v) {
+	if (__builtin_expect(any_to_exo(v) == 0, 1)) return get_to_cof(v);
+	return any_to_int_wide(v);
+}
+hot i64 f64_to_int (f64 x) {
+	if (__builtin_expect(x >= -9223372036854775808.0 && x < 9223372036854775808.0, 1)) return (i64)x;
+	return isnan(x) ? 0 : x > 0 ? INT64_MAX : INT64_MIN;
+}
+// C division and remainder, where INT64_MIN / -1 wraps and a zero divisor throws
+hot i64 int_div (i64 a, i64 b) {
+	if (__builtin_expect(b == 0 || b == -1, 0)) return b ? (i64)(0 - (u64)a) : int_div_zero();
+	return a / b;
+}
+hot i64 int_mod (i64 a, i64 b) {
+	if (__builtin_expect(b == 0 || b == -1, 0)) return b ? 0 : int_div_zero();
+	return a % b;
+}
+
+// whether m is the math module with its built-in sqrt still in place, so math.sqrt(x) on a flt may
+// compile to the hardware square root
+extern i64 math_module, math_sqrt_fun, math_sqrt_key, math_sqrt_at;
+
+hot int math_sqrt_native (i64 m) {
+	if (m != math_module || !m) return 0;
+	p64 obj = any_to_val(m, p64), mem = mem_to_get(obj, p64);
+	return math_sqrt_at < len_to_get(obj, i64) && mem[math_sqrt_at] == math_sqrt_fun
+		&& mem[mem[-2] / 16 + math_sqrt_at] == math_sqrt_key;
+}
+
+hot f64 any_to_f64 (i64 v) {
+	if (any_is_flt(v)) return flt_to_val(v);
+	if (any_to_exo(v) == 0) return (f64)get_to_cof(v);
+	if (!any_is_nan(v)) return dec_to_f64(v);
+	return NAN;
+}
+// any_to_f64(int_to_any(v)) without the box
+hot f64 int_to_f64 (i64 v) {
+	if (__builtin_expect(v == (i64)((u64)v << 8) >> 8, 1)) return (f64)v;
+	return any_to_f64(int_to_any_wide(v));
+}
 
 // equal exponents, the usual case for integers, add the coefficients in place: the exponent byte is
 // masked off, so the i64 sum overflows exactly when the coefficient leaves 56 bits
@@ -181,6 +309,7 @@ hot i64 num_cmp (i64 a, i64 b) {
 
 hot int val_order (i64 a, i64 b) {
 	if (!any_is_nan(a) && !any_is_nan(b)) return (int)num_cmp(a, b);
+	if (any_is_flt(a) || any_is_flt(b)) return flt_order(a, b);
 	return str_order(a, b);
 }
 
@@ -190,6 +319,7 @@ hot i64 any_truthy (i64 v) {
 		switch (any_to_tag(v, i64)) {
 			case IS_NIL: return 0;
 			case IS_VAR: return any_to_val(v, i64) != 0;
+			case IS_FLT: { f64 x = flt_to_val(v); return x != 0.0 && !isnan(x); }
 			default: return 1;
 		}
 	}
@@ -200,13 +330,19 @@ hot i64 any_truthy (i64 v) {
 hot i64 any_to_add (i64 a, i64 b) {
 	if (__builtin_expect(any_is_nan(a) || any_is_nan(b), 0)) {
 		if (any_is_str(a) || any_is_str(b)) return any_to_seq(a, b);
+		if ((any_is_flt(a) || !any_is_nan(a)) && (any_is_flt(b) || !any_is_nan(b)))
+			return flt_to_any(any_to_f64(a) + any_to_f64(b));
 		return IS_NIL;
 	}
 	return num_add(a, b, 1);
 }
 
 hot i64 any_to_sub (i64 a, i64 b) {
-	if (any_is_nan(a) || any_is_nan(b)) return IS_NIL;
+	if (__builtin_expect(any_is_nan(a) || any_is_nan(b), 0)) {
+		if ((any_is_flt(a) || !any_is_nan(a)) && (any_is_flt(b) || !any_is_nan(b)))
+			return flt_to_any(any_to_f64(a) - any_to_f64(b));
+		return IS_NIL;
+	}
 	return num_add(a, b, -1);
 }
 
@@ -228,7 +364,10 @@ i64 any_to_idx_wide (i64 index, i64 container, p64 *slot, p64 writable);
 hot int val_eq (i64 a, i64 b) {
 	if (a == b) return 1;
 	int na = any_is_nan(a), nb = any_is_nan(b);
-	if (na || nb) return na && nb && any_is_str(a) && any_is_str(b) && str_eq(a, b);
+	if (na || nb) {
+		if ((any_is_flt(a) || !na) && (any_is_flt(b) || !nb)) return any_to_f64(a) == any_to_f64(b);
+		return na && nb && any_is_str(a) && any_is_str(b) && str_eq(a, b);
+	}
 	return num_cmp(a, b) == 0;
 }
 
@@ -262,6 +401,7 @@ hot p64 any_to_obj (i64 v, i64 writable) {
 	(void)writable;
 	if (any_is_nan(v)) {
 		i64 tag = any_to_tag(v, i64), val = any_to_val(v, i64);
+		if (tag == IS_MEM && arr_is_raw((p64)val)) arr_plain((p64)val);
 		if (tag == IS_FUN || tag == IS_MEM || tag == IS_SUB || (tag == IS_STR && val >= 0)) return (p64)val;
 		return any_to_box(v, tag);
 	}
@@ -279,6 +419,80 @@ hot i64 any_to_key (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 hi
 		}
 	}
 	return any_to_key_wide(key, container, slot, obj, pos, hint, writable);
+}
+
+// A constructed object without inner functions keeps its shape in header word 0: an interned list of its
+// keys, raw flags included, tagged with bit 0 (a frame keeps its environment there, which is never
+// tagged), or 0 until a wide access computes it. Any change to its keys or their flags clears it, so
+// objects with the same shape have each key at the same position, held the same way.
+// A flt site caches the shape it saw last, with that key's position and whether it is raw: a hit is one
+// compare and one load. A site starts with shape -1, which no object has
+typedef struct { i64 shape, pos, raw; } fsite;
+#define sub_reshape(obj) do { if (((p64)(obj))[0] & 1) ((p64)(obj))[0] = 0; } while (0)
+
+// The shared property cache, for sites that see more shapes than they keep and for keys known only when
+// the program runs: the position of a key in a shape as pos << 1 | raw, or -1 when the shape lacks it.
+// Shapes never change, so an entry stays right until another (shape, key) takes its slot
+typedef struct { i64 shape, key, at; } pcache_e;
+#define PCACHE_BITS 12
+#define pc_slot(shape, key) (((u64)(shape) * 0x9E3779B97F4A7C15ULL ^ (u64)(key) * 0xC2B2AE3D27D4EB4FULL) >> (64 - PCACHE_BITS))
+extern pcache_e pcache[1 << PCACHE_BITS];
+i64 pc_fill (i64 shape, i64 key);
+hot i64 pc_find (i64 shape, i64 key) {
+	pcache_e *e = &pcache[pc_slot(shape, key)];
+	if (e->shape == shape && e->key == key) return e->at;
+	return pc_fill(shape, key);
+}
+// the position of key in shape while it holds a raw f64, else -1
+hot i64 pc_flt (i64 shape, i64 key) {
+	i64 at = pc_find(shape, key);
+	return at >= 0 && (at & 1) ? at >> 1 : -1;
+}
+// for a fast block, a link of a chain like o.a.b: the field key of v when v is an object holding a value
+// there, else null; it never throws, so a chain that breaks only fails the block's guard
+i64 fast_link_wide (i64 v, i64 key);
+hot i64 fast_link (i64 v, i64 key) {
+	if (any_is_sub(v)) {
+		p64 obj = any_to_val(v, p64);
+		if (obj[0] & 1) {
+			i64 at = pc_find(obj[0], key);
+			return at >= 0 && !(at & 1) ? mem_to_get(obj, p64)[at >> 1] : IS_NIL;
+		}
+	}
+	return fast_link_wide(v, key);
+}
+// the same for one link of one chain, caching the last shape it saw with the key's position in site
+i64 fast_link_fill (i64 v, i64 key, p64 site);
+hot i64 fast_link_at (i64 v, i64 key, p64 site) {
+	if (any_is_sub(v)) {
+		p64 obj = any_to_val(v, p64);
+		if (obj[0] == site[0]) return mem_to_get(obj, p64)[site[1]];
+	}
+	return fast_link_fill(v, key, site);
+}
+f64 key_get_f64_wide (i64 key, i64 container, fsite *site);
+i64 fast_learn (i64 v, i64 key, i64 *pos);
+i64 sub_shape_new (p64 obj);
+void key_set_f64_wide (i64 key, i64 container, fsite *site, f64 v);
+hot f64 key_get_f64 (i64 key, i64 container, fsite *site) {
+	if (any_is_sub(container)) {
+		p64 obj = any_to_val(container, p64);
+		if (obj[0] == site->shape) {
+			i64 v = mem_to_get(obj, p64)[site->pos];
+			return site->raw ? bits_to_f64(v) : any_to_f64(v);
+		}
+	}
+	return key_get_f64_wide(key, container, site);
+}
+hot void key_set_f64 (i64 key, i64 container, fsite *site, f64 v) {
+	if (any_is_sub(container)) {
+		p64 obj = any_to_val(container, p64);
+		if (obj[0] == site->shape && site->raw) {
+			mem_to_get(obj, p64)[site->pos] = f64_to_bits(v);
+			return;
+		}
+	}
+	key_set_f64_wide(key, container, site, v);
 }
 
 // an array element at an integer index within its length, or a write just past it while the array's
@@ -299,6 +513,66 @@ hot i64 any_to_idx (i64 index, i64 container, p64 *slot, p64 writable) {
 		}
 	}
 	return any_to_idx_wide(index, container, slot, writable);
+}
+
+// the same with an int index, which needs no conversion
+hot i64 any_to_idx_i (i64 i, i64 container, p64 *slot, p64 writable) {
+	if (any_is_mem(container)) {
+		p64 obj = any_to_val(container, p64), mem = mem_to_get(obj, p64);
+		u64 n = (u64)len_to_get(obj, i64);
+		if ((u64)i < n) {
+			*slot = &mem[i];
+			return mem[i];
+		}
+		if (writable && (u64)i == n && mem && n < (u64)mem[-2] / sizeof(i64)) {
+			mem[n] = IS_NIL;
+			len_to_set(obj, n + 1);
+			*slot = &mem[n];
+			return IS_NIL;
+		}
+	}
+	return any_to_idx_wide(int_to_any(i), container, slot, writable);
+}
+
+// the general element paths for a fast loop, past the length it has cached
+hot i64 idx_get_i (i64 container, i64 i) {
+	p64 slt;
+	return any_to_idx_i(i, container, &slt, 0);
+}
+void idx_put_i (i64 container, i64 i, i64 v);
+int arr_int_ready (i64 v);
+int idx_put_raw_i (i64 container, i64 i, i64 v);
+
+// a flt site reads and writes an array element as f64, raw when the array holds them so
+f64 idx_get_f64_wide (i64 index, i64 container);
+void idx_set_f64_wide (i64 index, i64 container, f64 v);
+hot f64 idx_get_f64 (i64 index, i64 container) {
+	if (any_is_mem(container) && (index & 0xFF) == 0) {
+		p64 obj = any_to_val(container, p64), mem = mem_to_get(obj, p64);
+		u64 i = (u64)(index >> 8);
+		if (arr_is_f64(obj) && i < (u64)arr_raw_len(obj)) return bits_to_f64(mem[i]);
+		if (i < (u64)len_to_get(obj, i64)) return any_to_f64(mem[i]);
+	}
+	return idx_get_f64_wide(index, container);
+}
+hot void idx_set_f64 (i64 index, i64 container, f64 v) {
+	if (any_is_mem(container) && (index & 0xFF) == 0) {
+		p64 obj = any_to_val(container, p64), mem = mem_to_get(obj, p64);
+		i64 h = obj[0];
+		u64 i = (u64)(index >> 8), n = (u64)(h >> 2);
+		if ((h & 3) == 1) {
+			if (i < n) {
+				mem[i] = f64_to_bits(v);
+				return;
+			}
+			if (i == n && mem && n < (u64)mem[-2] / sizeof(i64)) {
+				mem[n] = f64_to_bits(v);
+				obj[0] = h + 4;
+				return;
+			}
+		}
+	}
+	idx_set_f64_wide(index, container, v);
 }
 
 // the runtime functions generated code calls

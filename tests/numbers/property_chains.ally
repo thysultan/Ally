@@ -1,0 +1,55 @@
+import sys as {console}
+
+fun leaf flt x, flt y { return {x: x, y: y} }
+fun wrap flt x, flt y { return {a: {b: leaf(x, y)}} }
+fun wrap2 flt x, flt y { return {z: 0, a: {c: 1, b: leaf(x, y)}} }
+
+var arr = [wrap(1, 2), wrap(2, 3), wrap(3, 4), wrap(4, 5), wrap2(5, 6), wrap(6, 7), wrap2(7, 8), wrap(8, 9)]
+
+fun sum int n {
+	flt s = 0
+	for int r = 0, r < n, r++ {
+		var o = arr[r & 7]
+		s += o.a.b.x + o.a.b.y
+	}
+	return s
+}
+console.print(sum(800))
+
+fun bump int n {
+	for int r = 0, r < n, r++ {
+		var o = arr[r & 7]
+		o.a.b.x += 1
+		o.a.b.y = o.a.b.y * 2
+	}
+}
+bump(8)
+console.print(sum(8))
+
+arr[3].a.b = leaf(100, 200)
+arr[5].a = {b: {y: 1, x: 2}}
+console.print(sum(8))
+
+arr[2].a = null
+arr[6].a.b.x = "s"
+fun safe int n {
+	flt s = 0
+	for int r = 0, r < n, r++ {
+		var o = arr[r & 7]
+		if r & 7 != 2 and r & 7 != 6 {
+			s += o.a.b.x + o.a.b.y
+		}
+	}
+	return s
+}
+console.print(safe(16))
+
+var one = wrap(1.5, 2.5)
+fun deep int n {
+	flt s = 0
+	for int r = 0, r < n, r++ {
+		s += one.a.b.x * 2 + one.a.b.y
+	}
+	return s
+}
+console.print(deep(10))
