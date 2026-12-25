@@ -449,11 +449,18 @@ static Text *compile_function (Node *child, int64_t index) {
    compiler can hold in registers; across setjmp only memory keeps its value, so with a try they stay
    the shared globals. */
 static int state_try;
+
+/* Depth of the try bodies being compiled within one C function. Each level names its jump buffer tjN,
+   since blocks inside the body declare their own rsi, and a return in a try body longjmps to it so the
+   finally still runs. */
+static int64_t state_try_depth;
 static const char *const local_registers = "i64 rax=0;p64 pax=0;i08 eax=0;";
 
 static Text *compile_function_iterator (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index, int64_t name) {
 	int outer_try = state_try;
+	int64_t outer_depth = state_try_depth;
 	state_try = 0;
+	state_try_depth = 0;
 	Buf buf = buf_new();
 	if (value == token_subroutine && child->superclass) {
 		put(&buf, "{");
@@ -482,6 +489,7 @@ static Text *compile_function_iterator (int64_t value, Node *child, Node *frame,
 	put(&head, "do{");
 	put_text(&head, finish(&buf));
 	state_try |= outer_try;
+	state_try_depth = outer_depth;
 	return finish(&head);
 }
 
@@ -1298,14 +1306,18 @@ static Text *compile_range (void) {
 	return text_ascii("if(!cfg){i64 rbp=any_to_obj(rax,1);p64 rsp=mem_to_get(rbp,p64);i64 rdi=len_to_get(rbp,i64);i64 rbx=sfg;for(i64 rsi=0;rsi<rdi;rsi++){if(cfg)break;rax=rsp[rsi];rax=any_to_cmp(rbx,rax);if(rax==true)zfg=cfg=1;}}");
 }
 
+/* A loop body sits in its own block, since a body frame on the chain rebinds art for the rest of its
+   block. The do-while condition and the for step run at the top of the next pass, behind lfg, so that
+   continue reaches them. */
 static Text *compile_do (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
-	put(&buf, "while(1){");
-	put_text(&buf, compile_dispatch(value, nodes_get(child, 0), frame, stack, index));
+	put(&buf, "{i64 lfg=0;while(1){if(lfg){");
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 1), frame, stack, index));
 	put(&buf, "i64 zfg=any_to_bit(rax,i64);if(!zfg)break;");
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 2), frame, stack, index));
-	put(&buf, "}");
+	put(&buf, "}lfg=1;{");
+	put_text(&buf, compile_dispatch(value, nodes_get(child, 0), frame, stack, index));
+	put(&buf, "}}}");
 	return finish(&buf);
 }
 
@@ -1313,8 +1325,9 @@ static Text *compile_while (int64_t value, NodeList *child, Node *frame, int64_t
 	Buf buf = buf_new();
 	put(&buf, "while(1){");
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 0), frame, stack, index));
-	put(&buf, "i64 zfg=any_to_bit(rax,i64);if(!zfg)break;");
+	put(&buf, "i64 zfg=any_to_bit(rax,i64);if(!zfg)break;{");
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 1), frame, stack, index));
+	put(&buf, "}");
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 2), frame, stack, index));
 	put(&buf, "}");
 	return finish(&buf);
@@ -1324,7 +1337,7 @@ static Text *compile_for (int64_t value, NodeList *child, Node *frame, int64_t s
 	Buf buf = buf_new();
 	put(&buf, "{");
 	put_text(&buf, compile_for_prologue(value, nodes_get(child, 0), frame, stack));
-	put(&buf, "while(1){");
+	put(&buf, "i64 lfg=0;while(1){");
 	put_text(&buf, compile_for_epilogue(value, child, frame, stack, 0));
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 2), frame, stack, index));
 	put(&buf, "}}");
@@ -1350,13 +1363,19 @@ static Text *compile_for_epilogue (int64_t value, NodeList *child, Node *frame, 
 	if (first->props == token_for_in || first->props == token_for_of) {
 		Buf buf = buf_new();
 		put_text(&buf, compile_dispatch(value, first, frame, stack, index));
+		put(&buf, "{");
 		put_text(&buf, compile_dispatch(value, nodes_get(child, 1), frame, stack, index));
+		put(&buf, "}");
 		return finish(&buf);
 	}
 	Buf buf = buf_new();
-	put_text(&buf, compile_for_condition(value, first, frame, stack, index));
-	put_text(&buf, compile_dispatch(value, nodes_get(child, 1), frame, stack, index));
+	put(&buf, "if(lfg){");
 	put_text(&buf, compile_for_iteration(value, first, frame, stack, index));
+	put(&buf, "}lfg=1;");
+	put_text(&buf, compile_for_condition(value, first, frame, stack, index));
+	put(&buf, "{");
+	put_text(&buf, compile_dispatch(value, nodes_get(child, 1), frame, stack, index));
+	put(&buf, "}");
 	return finish(&buf);
 }
 
@@ -1406,16 +1425,43 @@ static Text *compile_throw (int64_t value, NodeList *child, Node *frame, int64_t
 	return finish(&buf);
 }
 
+static void put_try_return (Buf *buf, int64_t depth) {
+	put(buf, "\n#undef return\n");
+	if (depth) {
+		put(buf, "#define return rcx=rax;longjmp(tj");
+		put_i64(buf, depth);
+		put(buf, ",-1);\n");
+	}
+}
+
 static Text *compile_try (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	state_try = 1;
+	int64_t depth = ++state_try_depth;
 	Buf buf = buf_new();
-	put(&buf, "{i64 tfg;j64 rsi;j64 *rdi=ally_jmp;ally_jmp=&rsi;");
-	put(&buf, "\n#undef return\n#define return rcx=rax;longjmp(rsi,-1);\nswitch(setjmp(rsi)){case -1:tfg=-1;break;case 0:tfg=0;break;case 1:tfg=1;}if(!tfg){");
+	Node *handler = nodes_get(child, 1);
+	int catches = handler && handler->props == token_catch;
+	put(&buf, "{i64 tfg;volatile i64 tst=0;j64 tj");
+	put_i64(&buf, depth);
+	put(&buf, ";j64 *tjp=ally_jmp;ally_jmp=&tj");
+	put_i64(&buf, depth);
+	put(&buf, ";");
+	put_try_return(&buf, depth);
+	put(&buf, "switch(setjmp(tj");
+	put_i64(&buf, depth);
+	put(&buf, ")){case -1:tfg=-1;break;case 0:tfg=0;break;case 1:tfg=1;}if(!tst){tst=1;if(!tfg){");
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 0), frame, stack, index));
-	put(&buf, "}\n#undef return\nally_jmp=rdi;");
-	put_text(&buf, compile_dispatch(value, nodes_get(child, 1), frame, stack, index));
+	put(&buf, "}}");
+	if (catches) {
+		put(&buf, "if(tst==1){tst=2;");
+		put_text(&buf, compile_dispatch(value, handler, frame, stack, index));
+		put(&buf, "}");
+	}
+	state_try_depth--;
+	put_try_return(&buf, depth - 1);
+	put(&buf, "ally_jmp=tjp;");
+	if (!catches) put_text(&buf, compile_dispatch(value, handler, frame, stack, index));
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 2), frame, stack, index));
-	put(&buf, "if(tfg>0)ally_throw(ally_err);}");
+	put(&buf, "if(tfg>0)ally_throw(ally_err);if(tfg<0){rax=rcx;return rax;}}");
 	return finish(&buf);
 }
 
@@ -1470,7 +1516,6 @@ static Text *compile_finally (int64_t value, NodeList *child, Node *frame, int64
 	Buf buf = buf_new();
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 0), frame, stack, index));
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 1), frame, stack, index));
-	put(&buf, "if(tfg<0)return rcx;");
 	return finish(&buf);
 }
 

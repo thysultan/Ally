@@ -1,0 +1,43 @@
+import sys as {console}
+var fns = []
+for dec i = 0, i < 3, i++ {
+	dec j = i * 10
+	fns[i] = () { return j }
+}
+console.print(fns[0](), fns[1](), fns[2]())
+var out = []
+for dec i = 0, i < 6, i++ {
+	if i % 2 == 0 { continue }
+	out[sizeof out] = i
+}
+console.print(out)
+dec k = 0
+var seen = []
+do {
+	k++
+	if k == 2 { continue }
+	seen[sizeof seen] = k
+} while k < 4
+console.print(seen)
+var fs = []
+dec w = 0
+while w < 3 {
+	dec c = w + 100
+	fs[w] = () { return c }
+	w++
+}
+console.print(fs[0](), fs[1](), fs[2]())
+var gs = []
+for var v of [7, 8, 9] {
+	dec d = v * 2
+	gs[sizeof gs] = () { return d }
+}
+console.print(gs[0](), gs[2]())
+var pairs = 0
+for dec a = 0, a < 3, a++ {
+	for dec b = 0, b < 3, b++ {
+		if b > a { break }
+		pairs++
+	}
+}
+console.print(pairs)

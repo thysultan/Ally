@@ -891,9 +891,17 @@ static void parse_parameters (int64_t value, Node *child, Node *right, int64_t p
 
 /* ------------------------------------------------------------------ verify */
 
+/* The declaration whose initializer is being verified. Lookups skip it, so `{sq: sq}` and `dec x = x`
+   read the enclosing binding instead of the slot not yet assigned; function bodies are verified after
+   their frame, so a function can still name the binding it initializes. */
+static Node *parse_declaring;
+
 static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count, int64_t state, Node *scope, NodeList *queue) {
 	NodeList *items = nodes_req(child);
+	Node *outer_declaring = parse_declaring;
+	Node *declared_here = NULL;
 	for (size_t i = 0; i < items->length; i++) {
+		if (declared_here) parse_declaring = declared_here;
 		Node *entry = node_req(items->items[i]);
 		entry->frame = frame;
 		entry->scope = scope;
@@ -979,6 +987,9 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 					entry->declared = entry->types;
 					entry->types = TYPE_DECLARED;
 					nodes_set(stack, (long)count++, entry);
+					if (!index && (child->props == token_initialize || child->props == token_assignment)) {
+						declared_here = entry;
+					}
 				}
 				break;
 			}
@@ -1025,13 +1036,16 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 		}
 		index++;
 	}
+	parse_declaring = outer_declaring;
 
 	if (child == frame) {
+		parse_declaring = NULL;
 		for (size_t i = 0; i < queue->length; i++) {
 			Node *fn = queue->items[i];
 			fn->stack = count;
 			parse_verify(value, fn, fn, stack, 0, count, state + 1, fn, list0());
 		}
+		parse_declaring = outer_declaring;
 		child->count = count - child->stack;
 	} else {
 		child->count = count;
@@ -1042,7 +1056,7 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 static Node *parse_lookup (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count) {
 	while (count > index) {
 		Node *entry = nodes_get(stack, (long)--count);
-		if (entry && child->props == entry->props) {
+		if (entry && entry != parse_declaring && child->props == entry->props) {
 			child->types = 0;
 			child->index = entry->index;
 			child->state = frame->state - entry->state;
