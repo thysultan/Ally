@@ -16,7 +16,7 @@ case "$(uname -s)-$(uname -m)" in
 	Linux-x86_64) BRANCH=thirdparty-linux-amd64 ;;
 	Linux-aarch64 | Linux-arm64) BRANCH=thirdparty-linux-arm64 ;;
 	*)
-		echo "fetch-tcc: no prebuilt tcc for $(uname -s)-$(uname -m); ally --tcc will use cc" >&2
+		echo "tcc.sh: no prebuilt tcc for $(uname -s)-$(uname -m); ally --tcc will use cc" >&2
 		exit 0
 		;;
 esac
@@ -24,7 +24,7 @@ esac
 mkdir -p "$ROOT/thirdparty"
 rm -rf "$DEST.partial"
 if ! git clone --quiet --depth 1 --branch "$BRANCH" https://github.com/vlang/tccbin "$DEST.partial"; then
-	echo "fetch-tcc: download failed; ally --tcc will use cc" >&2
+	echo "tcc.sh: download failed; ally --tcc will use cc" >&2
 	rm -rf "$DEST.partial"
 	exit 0
 fi

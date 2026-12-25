@@ -21,9 +21,9 @@ $(BUILD)/obj/%.o: %.c $(wildcard *.h)
 	@mkdir -p $(BUILD)/obj
 	$(CC) $(CFLAGS) -c $< -o $@
 
-# the prebuilt tcc that ally --tcc builds with, see fetch-tcc.sh
+# the prebuilt tcc that ally --tcc builds with, see ../thirdparty/tcc.sh
 tcc:
-	@sh fetch-tcc.sh
+	@sh ../thirdparty/tcc.sh
 
 clean:
 	rm -rf $(BUILD)/obj $(BUILD)/ally
