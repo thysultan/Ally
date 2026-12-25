@@ -1,6 +1,6 @@
 /* ally: the native driver. It compiles one Ally program to C in <root>/builds/<name>.c, then builds
- * that C with cc into <root>/builds/<name>, and prints the executable path. <root> is the parent of
- * the directory holding ally.
+ * that C with cc into <root>/builds/<name>, linked with the runtime in <root>/builds/obj/runtime.o, and
+ * prints the executable path. <root> is the parent of the directory holding ally.
  *
  *   ally [--emit] [--name <name>] <file.ally>
  *
@@ -242,7 +242,35 @@ static int run_cc (char *const argv[], char **errors) {
 	return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 1;
 }
 
-/* Writes <build>/<stem>.c, then cc it into <build>/<stem>. */
+static time_t modified (const char *path) {
+	struct stat info;
+	return stat(path, &info) == 0 ? info.st_mtime : 0;
+}
+
+/* <root>/builds/obj/runtime.o, compiled from <root>/etc/runtime.c when missing or older than its sources.
+ * Builds run in parallel, so it is compiled under a private name and renamed into place. */
+static char *runtime_object (const char *root, const char *build) {
+	char *etc = cat(root, "/etc");
+	char *source = cat(etc, "/runtime.c");
+	char *object = cat(build, "/obj/runtime.o");
+	time_t built = modified(object);
+	if (built > modified(source) && built > modified(cat(etc, "/runtime.h"))) return object;
+
+	mkdir(cat(build, "/obj"), 0777);
+	char pid[32];
+	snprintf(pid, sizeof pid, ".%ld", (long)getpid());
+	char *temporary = cat(object, pid);
+	char *argv[] = {"cc", cat("-I", etc), "-O2", "-c", source, "-o", temporary, NULL};
+	char *errors = NULL;
+	if (run_cc(argv, &errors) != 0 || rename(temporary, object) != 0) {
+		fprintf(stderr, "ally: C compilation failed for %s\n%s\n", source, errors);
+		unlink(temporary);
+		return NULL;
+	}
+	return object;
+}
+
+/* Writes <build>/<stem>.c, then cc it with the runtime into <build>/<stem>. */
 static int build_program (const char *file, const char *name, const char *argv0, Text *code) {
 	char *root = dirname_of(dirname_of(executable_path(argv0)));
 	char *build = cat(root, "/builds");
@@ -252,6 +280,8 @@ static int build_program (const char *file, const char *name, const char *argv0,
 	char *runtime = cat("-I", cat(root, "/etc"));
 
 	mkdir(build, 0777);
+	char *object = runtime_object(root, build);
+	if (!object) return 1;
 	unsigned char *out = NULL;
 	size_t out_count = text_to_utf8(ally_arena, *code, &out);
 	FILE *written = fopen(source, "wb");
@@ -259,7 +289,7 @@ static int build_program (const char *file, const char *name, const char *argv0,
 	fwrite(out, 1, out_count, written);
 	fclose(written);
 
-	char *argv[] = {"cc", runtime, "-O2", source, "-lm", "-o", executable, NULL};
+	char *argv[] = {"cc", runtime, "-O2", source, object, "-lm", "-o", executable, NULL};
 	char *errors = NULL;
 	if (run_cc(argv, &errors) != 0) {
 		fprintf(stderr, "ally: C compilation failed for %s\n%s\n", file, errors);

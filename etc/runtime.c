@@ -1,47 +1,6 @@
-// Ally runtime. Every generated program includes this file (#include "runtime.c").
-// Numbers are dec64 (https://www.crockford.com/dec64.html). Other values are
-// nan-boxed inside the dec64 nan, see the value layer below.
-#ifndef ally
-#define ally
-
-#include <math.h>     // pow, isnan, isinf
-#include <stdio.h>    // snprintf, fprintf
-#include <stdlib.h>   // malloc, realloc, free, exit, strtoll
-#include <string.h>   // memset, memcpy, memcmp
-#include <setjmp.h>   // jmp_buf
-#include <stdint.h>
-#include <time.h>     // time, seeds math.random
-#include <errno.h>    // EEXIST
-#include <sys/stat.h> // mkdir
-#include <unistd.h>   // access
-
-// typings
-// a fast path the generated code should contain inline rather than call
-#define hot static inline __attribute__((always_inline))
-// char32_t for U"..." strings. macOS does not ship <uchar.h>, so the type is declared here.
-typedef uint_least32_t char32_t;
-typedef char32_t c32;
-typedef char32_t* s32;
-typedef char* p08;
-typedef signed char i08;
-typedef unsigned char u08;
-typedef short i16;
-typedef unsigned short u16;
-typedef int i32;
-typedef unsigned int u32;
-typedef signed long long i64;
-typedef unsigned long long u64;
-typedef double f64;
-typedef i64* p64;
-typedef void* v64;
-typedef jmp_buf j64;
-typedef i64 (*x64)(i64, p64, p64);
-
-// prototypes for functions the generated code calls
-i64 fun_of_num(i64, p64, p64);
-i64 fun_of_str(i64, p64, p64);
-i64 fun_of_mem(i64, p64, p64);
-i64 fun_of_sub(i64, p64, p64);
+// Ally runtime, compiled once into runtime.o and linked into every generated program. Its interface,
+// including the fast paths generated code contains inline, is runtime.h.
+#include "runtime.h"
 
 // registers shared with generated code
 i64 rax, rbx, rcx, rdx, rsi, rdi;
@@ -50,87 +9,16 @@ p64 rsp, rdp;
 i08 eax, ebx, ecx, edx;
 i64 nop;
 i64 rip;
-static j64 *ally_jmp = 0;
-static i64 ally_err = 0;
+j64 *ally_jmp = 0;
+i64 ally_err = 0;
 
 // frame and stack
-static i64 arc;
-static p64 arv;
-static p64 art;
-static p64 ars;
-static p64 are;
+i64 arc;
+p64 arv, art, ars, are;
 
-// value layer
-// A value is one 64-bit word. Its low byte is the dec64 exponent. Exponent -128 is
-// the dec64 reserved value (nan), so every tagged value is a dec64 nan. Bits 8..11
-// hold the tag, bits 12..63 hold the payload (an object pointer or a char code).
-// A plain number has a different exponent and its coefficient in bits 8..63.
-#define IS_NIL 0x0000000000000080LL // null, also the dec64 nan
-#define IS_VAR 0x0000000000000180LL // true/false
-#define IS_FUN 0x0000000000000280LL // function
-#define IS_STR 0x0000000000000380LL // string, or a character when the payload is negative
-#define IS_MEM 0x0000000000000480LL // array
-#define IS_SUB 0x0000000000000580LL // object
-
-// create
-#define any_to_nan(a,b) ((((i64)(b))<<12)|((i64)(a)))
-#define nil_to_any(a) (any_to_nan(IS_NIL,a))
-#define var_to_any(a) (any_to_nan(IS_VAR,a))
-#define fun_to_any(a) (any_to_nan(IS_FUN,a))
-#define str_to_any(a) (any_to_nan(IS_STR,a))
-#define mem_to_any(a) (any_to_nan(IS_MEM,a))
-#define sub_to_any(a) (any_to_nan(IS_SUB,a))
-#define chr_to_any(a) (str_to_any(-((i64)(a))))
-#define cof_to_dec(a) ((i64)((u64)(i64)(a)<<8))
-#define exp_to_dec(a) (((i64)(a))&0xFF)
-#define any_to_dec(a,b) (cof_to_dec(a)|exp_to_dec(b))
-
-// decode
-#define get_to_cof(a) (((i64)(a))>>8)
-#define any_to_exo(a) ((i08)(a))
-#define any_to_tag(a,b) ((i64)((a)&0xFFF))
-#define any_to_val(a,b) ((b)(((i64)(a))>>12))
-#define any_to_i64(a) ((i64)(a))
-#define any_to_p64(a) ((p64)(a))
-#define any_to_v64(a) ((v64)(a))
-#define any_to_j64(a) ((j64)(a))
-#define any_to_x64(a) ((x64)(a))
-
-// typeof
-#define any_is_nan(a) (any_to_exo(a)==-128)
-#define any_is_nil(a) (any_is_nan(a)&&any_to_tag(a,i64)==IS_NIL)
-#define any_is_var(a) (any_is_nan(a)&&any_to_tag(a,i64)==IS_VAR)
-#define any_is_fun(a) (any_is_nan(a)&&any_to_tag(a,i64)==IS_FUN)
-#define any_is_str(a) (any_is_nan(a)&&any_to_tag(a,i64)==IS_STR)
-#define any_is_mem(a) (any_is_nan(a)&&any_to_tag(a,i64)==IS_MEM)
-#define any_is_sub(a) (any_is_nan(a)&&any_to_tag(a,i64)==IS_SUB)
-#define any_is_obj(a) (any_is_nan(a)&&any_to_tag(a,i64)>IS_STR)
-#define any_is_chr(a) (any_is_str(a)&&any_to_val(a,i64)<0)
-#define any_is_int(a) (any_to_exo(a)>=0)
-#define any_is_flt(a) (any_to_exo(a)<0)
-
-// object: [0] env, [1] mem, [2] len, [3] fun
-#define env_to_set(a,b) (((p64)(a))[0]=((i64)(b)))
-#define mem_to_set(a,b) (((p64)(a))[1]=((i64)(b)))
-#define len_to_set(a,b) (((p64)(a))[2]=((i64)(b)))
-#define fun_to_set(a,b) (((p64)(a))[3]=((i64)(b)))
-#define env_to_get(a,b) ((b)(((p64)(a))[0]))
-#define mem_to_get(a,b) ((b)(((p64)(a))[1]))
-#define len_to_get(a,b) ((b)(((p64)(a))[2]))
-#define fun_to_get(a,b) ((b)(((p64)(a))[3]))
-
-// truthiness and booleans
-#define any_to_bit(a,b) ((b)any_truthy(a))
-#define null nil_to_any(0)
-#define true var_to_any(1)
-#define false var_to_any(0)
-
-// heap: bump allocation from 64 MB chunks, with a dedicated chunk for any block too large to share one.
-// Nothing is freed. Each block is preceded by a 16-byte header: [0] its usable size in bytes and
-// [1] how many of those bytes a string buffer has handed out, so appends can extend it in place.
-#define ALLY_CHUNK_BYTES (64LL << 20)
-static p08 heap_top = 0;
-static p08 heap_end = 0;
+// heap, see runtime.h
+p08 heap_top = 0;
+p08 heap_end = 0;
 static struct { p08 start, end; } *heap_chunks = 0;
 static i64 heap_count = 0;
 static i64 dummy_slot;
@@ -153,7 +41,7 @@ static p08 heap_chunk (i64 bytes) {
 	return start;
 }
 
-static p08 heap_alloc_slow (i64 need) {
+p08 heap_alloc_slow (i64 need) {
 	if (need > ALLY_CHUNK_BYTES / 4) return heap_chunk(need);
 	heap_top = heap_chunk(ALLY_CHUNK_BYTES);
 	heap_end = heap_top + ALLY_CHUNK_BYTES;
@@ -162,24 +50,6 @@ static p08 heap_alloc_slow (i64 need) {
 	return at;
 }
 
-static inline p64 new_to_get (i64 count, i64 size) {
-	i64 bytes = count * size;
-	if (bytes < 32) bytes = 32;
-	bytes = (bytes + 15) & ~15LL;
-	i64 need = bytes + 16;
-	p08 at;
-	if (__builtin_expect(heap_end - heap_top >= need && need <= ALLY_CHUNK_BYTES / 4, 1)) {
-		at = heap_top;
-		heap_top += need;
-	} else {
-		at = heap_alloc_slow(need);
-	}
-	p64 block = (p64)(at + 16);
-	block[-2] = bytes;
-	block[-1] = 0;
-	memset(block, 0, bytes);
-	return block;
-}
 
 // usable bytes of a heap block, 0 for anything else (null, static string literals, the stack)
 static i64 heap_size (const void *p) {
@@ -190,9 +60,6 @@ static i64 heap_size (const void *p) {
 	return 0;
 }
 
-// An object's memory block of S bytes holds its values in [0, S/16) and its keys from S/16, so entry i
-// is value mem[i] with key sub_keys(mem)[i], and a key is appended without moving the others
-#define sub_cap(o) (mem_to_get(o, p64) ? mem_to_get(o, p64)[-2] / 16 : 0)
 static p64 sub_keys (p64 mem) { return mem ? mem + mem[-2] / 16 : mem; }
 
 // a function frame on the C stack that is about to become a value (a constructor's result) moves to
@@ -367,25 +234,9 @@ static int num_align (i64 a, i64 b, __int128 *x, __int128 *y, i64 *e) {
 	return 1;
 }
 
-static i64 num_add_wide (i64 a, i64 b, i64 sign);
 
-// equal exponents, the usual case for integers, add the coefficients in place: the exponent byte is
-// masked off, so the i64 sum overflows exactly when the coefficient leaves 56 bits. A fraction sum
-// ending in zero still needs normalizing, so it takes the general path
-hot i64 num_add (i64 a, i64 b, i64 sign) {
-	if (((a ^ b) & 0xFF) == 0) {
-		i64 r;
-		int over = sign > 0 ? __builtin_add_overflow(a & ~0xFFLL, b & ~0xFFLL, &r)
-			: __builtin_sub_overflow(a & ~0xFFLL, b & ~0xFFLL, &r);
-		if (!over) {
-			if (r == 0) return 0;
-			if ((i08)(a & 0xFF) >= 0 || (r >> 8) % 10 != 0) return r | (a & 0xFF);
-		}
-	}
-	return num_add_wide(a, b, sign);
-}
 
-static i64 num_add_wide (i64 a, i64 b, i64 sign) {
+i64 num_add_wide (i64 a, i64 b, i64 sign) {
 	if (dec_c(a) == 0) return dec_pack(sign * dec_c(b), dec_e(b));
 	if (dec_c(b) == 0) return dec_pack(dec_c(a), dec_e(a));
 	__int128 x, y;
@@ -430,15 +281,9 @@ static i64 num_mod (i64 a, i64 b) {
 	return dec_pack(ca < 0 ? -r : r, dec_e(b));
 }
 
-static i64 num_cmp_wide (i64 a, i64 b);
 
-// equal exponents compare as plain integers, since the exponent byte is the same
-hot i64 num_cmp (i64 a, i64 b) {
-	if (((a ^ b) & 0xFF) == 0) return a < b ? -1 : a > b;
-	return num_cmp_wide(a, b);
-}
 
-static i64 num_cmp_wide (i64 a, i64 b) {
+i64 num_cmp_wide (i64 a, i64 b) {
 	__int128 x, y;
 	i64 e;
 	if (!num_align(a, b, &x, &y, &e)) {
@@ -1136,7 +981,7 @@ static int str_eq (i64 a, i64 b) {
 	return n == 0 || memcmp(mem_to_get(x, s32), mem_to_get(y, s32), n * sizeof(c32)) == 0;
 }
 
-static int str_order (i64 a, i64 b) {
+int str_order (i64 a, i64 b) {
 	if (any_is_str(a) && any_is_str(b)) {
 		p64 x = str_obj(a), y = str_obj(b);
 		i64 nx = len_to_get(x, i64), ny = len_to_get(y, i64);
@@ -1149,10 +994,6 @@ static int str_order (i64 a, i64 b) {
 	return 0;
 }
 
-hot int val_order (i64 a, i64 b) {
-	if (!any_is_nan(a) && !any_is_nan(b)) return (int)num_cmp(a, b);
-	return str_order(a, b);
-}
 
 // equality: numbers by value, strings by content, everything else by identity
 static inline int val_eq (i64 a, i64 b) {
@@ -1191,17 +1032,6 @@ static int val_deq (i64 a, i64 b) {
 	return 0;
 }
 
-// truthiness: null and false are falsy, zero is falsy, everything else is truthy
-hot i64 any_truthy (i64 v) {
-	if (any_is_nan(v)) {
-		switch (any_to_tag(v, i64)) {
-			case IS_NIL: return 0;
-			case IS_VAR: return any_to_val(v, i64) != 0;
-			default: return 1;
-		}
-	}
-	return dec_c(v) != 0;
-}
 
 // object for a value; primitives are boxed in a one-slot object
 p64 any_to_box (i64 v, i64 kind) {
@@ -1225,18 +1055,7 @@ p64 any_to_obj (i64 v, i64 writable) {
 }
 
 // operators: numbers
-hot i64 any_to_add (i64 a, i64 b) {
-	if (__builtin_expect(any_is_nan(a) || any_is_nan(b), 0)) {
-		if (any_is_str(a) || any_is_str(b)) return any_to_seq(a, b);
-		return IS_NIL;
-	}
-	return num_add(a, b, 1);
-}
 
-hot i64 any_to_sub (i64 a, i64 b) {
-	if (any_is_nan(a) || any_is_nan(b)) return IS_NIL;
-	return num_add(a, b, -1);
-}
 
 i64 any_to_mul (i64 a, i64 b) {
 	if (any_is_nan(a) || any_is_nan(b)) return IS_NIL;
@@ -1329,10 +1148,6 @@ i64 any_to_cmp (i64 a, i64 b) { return var_to_any(val_eq(a, b)); }
 i64 any_to_ump (i64 a, i64 b) { return var_to_any(!val_eq(a, b)); }
 i64 any_to_cmq (i64 a, i64 b) { return var_to_any(val_deq(a, b)); }
 i64 any_to_umq (i64 a, i64 b) { return var_to_any(!val_deq(a, b)); }
-hot i64 any_to_ltn (i64 a, i64 b) { return var_to_any(val_order(a, b) < 0); }
-hot i64 any_to_gtn (i64 a, i64 b) { return var_to_any(val_order(a, b) > 0); }
-hot i64 any_to_lte (i64 a, i64 b) { return var_to_any(val_order(a, b) <= 0); }
-hot i64 any_to_gte (i64 a, i64 b) { return var_to_any(val_order(a, b) >= 0); }
 
 // sizeof, keyof, typeof
 // size of an array, object, string or the parameter count of a function, nan for anything else
@@ -1877,8 +1692,8 @@ i64 sys_console (void) {
 	return console;
 }
 
-static int _argc = 0;
-static char **_argv = NULL;
+int _argc = 0;
+char **_argv = NULL;
 
 static i64 mkutf8 (const unsigned char *bytes, size_t count) {
 	sbuf b = {0};
@@ -3550,5 +3365,3 @@ i64 typ_num_toLocaleString (i64 arc, p64 arv) {
 	free(raw.data);
 	return typ_done(&b);
 }
-
-#endif

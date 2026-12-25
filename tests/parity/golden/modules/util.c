@@ -1,4 +1,4 @@
-#include "runtime.c"
+#include "runtime.h"
 static i64 _re[1];
 static i64 _rs[8388608];
 static c32 _c0[]=U"add";static i64 _s0[4]={0,(i64)_c0,(i64)(sizeof(_c0)/sizeof(c32)-1),(i64)&fun_of_str};

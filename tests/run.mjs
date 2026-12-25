@@ -1,6 +1,6 @@
 // Runs every tests/**/*.ally program and compares its stdout with the sibling .out file.
 // A program passes when it compiles, exits with status 0 and prints exactly the expected text.
-// Programs build and run in parallel, one per CPU, since compiling the runtime dominates the time.
+// Programs build and run in parallel, one per CPU.
 import {readFileSync, readdirSync, existsSync, statSync} from 'node:fs'
 import {join, relative, dirname} from 'node:path'
 import {spawn} from 'node:child_process'

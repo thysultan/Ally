@@ -1,4 +1,4 @@
-#include "runtime.c"
+#include "runtime.h"
 static i64 _re[1];
 static i64 _rs[8388608];
 int main(int argc, char** argv){_argc=argc;_argv=argv;art=(p64)_re;ars=(p64)_rs;are=(p64)_re;arv=ars+1025;do{{{{{pax=&ars[0];*pax=rax;i64 rbx=rax;p64 pbx=pax;{{rax=any_to_dec(4,0);i64 rbx=rax;p64 pbx=pax;{rax=any_to_dec(8,0);rax=any_to_add(rbx,rax);}}*pbx=rax;}}}}}}while(0);return 0;}
