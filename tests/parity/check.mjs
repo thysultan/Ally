@@ -10,6 +10,7 @@ import {readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync, statSyn
 import {join, relative, dirname, sep} from 'node:path'
 import {spawnSync} from 'node:child_process'
 import {fileURLToPath} from 'node:url'
+import {startUrlServers} from '../url_harness.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = join(here, '..', '..')
@@ -26,7 +27,7 @@ function corpus () {
 		for (const entry of readdirSync(dir)) {
 			const path = join(dir, entry)
 			if (statSync(path).isDirectory()) {
-				if (path !== here) walk(path)
+				if (path !== here && !path.endsWith(`${sep}url-fixtures`) && path !== join(testsDir, 'url-fixtures')) walk(path)
 			} else if (path.endsWith('.ally')) {
 				programs.push(path)
 			}
@@ -37,14 +38,16 @@ function corpus () {
 	return programs.sort()
 }
 
+let compileEnv = process.env
+
 function generated (path) {
-	const result = spawnSync(ally, ['--emit', path], {encoding: 'utf8'})
+	const result = spawnSync(ally, ['--emit', path], {encoding: 'utf8', env: compileEnv})
 	return result.status === 0 ? result.stdout : `exit ${result.status}\n${result.stderr}`
 }
 
 // Error fixtures are compiled through the CLI, so the golden is the message and exit status a user sees.
 function errors (path) {
-	const result = spawnSync(ally, [relative(root, path)], {cwd: root, encoding: 'utf8'})
+	const result = spawnSync(ally, [relative(root, path)], {cwd: root, encoding: 'utf8', env: compileEnv})
 	return `exit ${result.status}\n${result.stderr}${result.stdout}`
 }
 
@@ -70,27 +73,47 @@ const generate = flags.includes('--generate')
 const selected = Object.keys(modes).filter(name => flags.includes(`--${name === 'generated' ? 'golden' : name}`))
 const runModes = generate || !selected.length ? Object.keys(modes) : selected
 
+const servers = await startUrlServers()
+compileEnv = servers.env
 let differences = 0
 let checked = 0
-for (const name of runModes) {
-	const mode = modes[name]
-	for (const path of mode.programs()) {
-		const actual = mode.make(path)
-		if (generate) {
-			mkdirSync(dirname(goldenPath(path, mode.extension)), {recursive: true})
-			writeFileSync(goldenPath(path, mode.extension), actual)
-			continue
-		}
-		const expected = existsSync(goldenPath(path, mode.extension)) ? readFileSync(goldenPath(path, mode.extension), 'utf8') : null
-		checked++
-		if (expected === null) {
-			differences++
-			console.log(`MISSING ${name} ${relative(root, path)}`)
-		} else if (expected !== actual) {
-			differences++
-			console.log(`DIFFERS ${name} ${relative(root, path)}`)
+try {
+	const trusted = spawnSync(ally, ['--emit', join(testsDir, 'modules', 'url_import.ally')], {encoding: 'utf8', env: servers.env})
+	if (trusted.status !== 0) {
+		console.log('HTTPS compile with the test CA failed')
+		differences++
+	}
+	const untrusted = spawnSync(ally, ['--emit', join(testsDir, 'modules', 'url_import.ally')], {
+		encoding: 'utf8',
+		env: {...servers.env, CURL_CA_BUNDLE: join(servers.ca, '..', 'missing-ca.crt')}
+	})
+	if (untrusted.status === 0) {
+		console.log('untrusted HTTPS certificate compiled')
+		differences++
+	}
+
+	for (const name of runModes) {
+		const mode = modes[name]
+		for (const path of mode.programs()) {
+			const actual = mode.make(path)
+			if (generate) {
+				mkdirSync(dirname(goldenPath(path, mode.extension)), {recursive: true})
+				writeFileSync(goldenPath(path, mode.extension), actual)
+				continue
+			}
+			const expected = existsSync(goldenPath(path, mode.extension)) ? readFileSync(goldenPath(path, mode.extension), 'utf8') : null
+			checked++
+			if (expected === null) {
+				differences++
+				console.log(`MISSING ${name} ${relative(root, path)}`)
+			} else if (expected !== actual) {
+				differences++
+				console.log(`DIFFERS ${name} ${relative(root, path)}`)
+			}
 		}
 	}
+} finally {
+	await servers.stop()
 }
 
 if (generate) {

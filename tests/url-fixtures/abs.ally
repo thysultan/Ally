@@ -1,0 +1,3 @@
+import '/lib.ally' as {lib}
+fun value { return lib() }
+export {value}

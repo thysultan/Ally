@@ -1,0 +1,2 @@
+fun dep { return 9 }
+export {dep}

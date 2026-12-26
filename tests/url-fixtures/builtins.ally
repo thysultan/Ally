@@ -1,0 +1,4 @@
+import sys as {console}
+import net as {stringify}
+fun show { return stringify({ok: true}) }
+export {show, console}

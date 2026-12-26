@@ -535,10 +535,31 @@ sizeof arr == 6
 ### Network
 
 ```
-import net as {stringify}
+import net as {stringify, parse}
 
 stringify(obj target) str
+parse(str text) obj
 ```
+
+`parse` reads one RFC 8259 JSON value and returns the matching Ally object, array, string, number, boolean, or `null`. Surrounding JSON whitespace is allowed. Invalid JSON, leftover text, a non-string argument, and `null` from a failed `sys.read` throw a value that `try`/`catch` can catch. A JSON number that DEC64 cannot represent becomes `null`. `stringify` is unchanged.
+
+```
+import sys as {read}
+import net as {parse}
+
+try {
+  parse(read("data.json"))
+} catch var e {
+  // missing file or invalid JSON
+}
+```
+
+A quoted import specifier that starts with `http://` or `https://` loads Ally source from that URL at compile time with `/usr/bin/curl`. Named and namespace imports work the same way as local files. A local file may import a URL. A URL module may import a builtin, another `http` or `https` URL, or a relative URL resolved against the importing module URL per RFC 3986. If that relative URL does not end in `.ally` and the first GET fails, the compiler retries with `.ally` appended. From a URL module, `./`, `../`, a bare name, and a leading `/` stay on the URL graph; `file:` and other schemes fail. The same final URL after redirects is compiled once. A later `ally` or `--emit` fetches again. After a successful build, running the program does not fetch those modules. Compiling a URL import trusts that origin as native code with host I/O.
+
+```
+import 'https://127.0.0.1:18781/add.ally' as {add}
+```
+
 
 ### System
 

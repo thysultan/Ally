@@ -1,0 +1,2 @@
+fun add var a, var b { return a + b }
+export {add}
