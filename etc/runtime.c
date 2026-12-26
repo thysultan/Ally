@@ -3433,8 +3433,10 @@ static i64 json_number (jparse *p) {
 		if (p->i >= p->n || p->s[p->i] < '0' || p->s[p->i] > '9') json_fail();
 		while (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') {
 			any = 1;
-			if (c < ((__int128)1 << 100)) c = c * 10 + (p->s[p->i] - '0');
-			e--;
+			if (c < ((__int128)1 << 100)) {
+				c = c * 10 + (p->s[p->i] - '0');
+				e--;
+			}
 			p->i++;
 		}
 	}

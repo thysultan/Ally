@@ -244,6 +244,7 @@ static Loaded load_file_module (const char *name, Text *from) {
 
 typedef struct {
 	char *url;
+	char *final;
 	unsigned char *body;
 	size_t length;
 } FetchMemo;
@@ -323,24 +324,26 @@ static char *url_canonical (const char *input, int *https_out) {
 	return out;
 }
 
-static int fetch_memo_get (const char *url, unsigned char **body, size_t *length) {
+static int fetch_memo_get (const char *url, unsigned char **body, size_t *length, char **final) {
 	for (size_t i = 0; i < fetch_memo_count; i++) {
 		if (strcmp(fetch_memo[i].url, url) == 0) {
 			*body = fetch_memo[i].body;
 			*length = fetch_memo[i].length;
+			if (final) *final = fetch_memo[i].final;
 			return 1;
 		}
 	}
 	return 0;
 }
 
-static void fetch_memo_put (const char *url, unsigned char *body, size_t length) {
+static void fetch_memo_put (const char *url, const char *final, unsigned char *body, size_t length) {
 	if (fetch_memo_count == fetch_memo_cap) {
 		fetch_memo_cap = fetch_memo_cap ? fetch_memo_cap * 2 : 8;
 		fetch_memo = realloc(fetch_memo, fetch_memo_cap * sizeof *fetch_memo);
 		if (!fetch_memo) ally_fail();
 	}
 	fetch_memo[fetch_memo_count].url = cat("", url);
+	fetch_memo[fetch_memo_count].final = cat("", final);
 	fetch_memo[fetch_memo_count].body = body;
 	fetch_memo[fetch_memo_count].length = length;
 	fetch_memo_count++;
@@ -351,8 +354,7 @@ static int fetch_url (const char *input, unsigned char **body, size_t *length, c
 	int https = 0;
 	char *url = url_canonical(input, &https);
 	if (!url) return 0;
-	if (fetch_memo_get(url, body, length)) {
-		*final_url = url;
+	if (fetch_memo_get(url, body, length, final_url)) {
 		return 1;
 	}
 
@@ -415,8 +417,8 @@ static int fetch_url (const char *input, unsigned char **body, size_t *length, c
 			if (canon && code >= 200 && code <= 299) {
 				if (!(https && !final_https) && read_file(tmp, body, length) && *length <= URL_BODY_CAP) {
 					*final_url = canon;
-					fetch_memo_put(canon, *body, *length);
-					if (strcmp(canon, url) != 0) fetch_memo_put(url, *body, *length);
+					fetch_memo_put(canon, canon, *body, *length);
+					if (strcmp(canon, url) != 0) fetch_memo_put(url, canon, *body, *length);
 					ok = 1;
 				}
 			}
@@ -526,7 +528,11 @@ static char *url_base_path (const char *base) {
 
 /* Resolve ref against an http(s) base per RFC 3986. */
 static char *url_resolve (const char *base, const char *ref) {
-	if (strstr(ref, "://")) return cat("", ref);
+	if (isalpha((unsigned char)ref[0])) {
+		const char *p = ref + 1;
+		while (*p && (isalnum((unsigned char)*p) || *p == '+' || *p == '-' || *p == '.')) p++;
+		if (*p == ':') return cat("", ref);
+	}
 	char *canon_base = url_canonical(base, NULL);
 	if (!canon_base) return NULL;
 	if (ref[0] == '/' && ref[1] == '/') {
@@ -568,8 +574,7 @@ static char *url_resolve (const char *base, const char *ref) {
 static int fetch_url_budgeted (const char *url, unsigned char **body, size_t *length, char **final_url) {
 	if (url_seconds > URL_TIME_CAP) ally_error("ally: URL import graph timed out");
 	char *canon = url_canonical(url, NULL);
-	if (canon && fetch_memo_get(canon, body, length)) {
-		*final_url = canon;
+	if (canon && fetch_memo_get(canon, body, length, final_url)) {
 		return 1;
 	}
 	double start = now_seconds();
@@ -608,9 +613,17 @@ static Loaded load_url_module (const char *name, Text *from) {
 	unsigned char *body = NULL;
 	size_t length = 0;
 	char *final_url = NULL;
+	const char *query = strchr(target, '?');
+	char *path = cat("", target);
+	char *q = NULL;
+	if (query) {
+		path[(size_t)(query - target)] = 0;
+		q = cat("", query);
+	}
 	int ok = fetch_url_budgeted(target, &body, &length, &final_url);
-	if (!ok && !path_ends_ally(target)) {
-		ok = fetch_url_budgeted(cat(target, ".ally"), &body, &length, &final_url);
+	if (!ok && !path_ends_ally(path)) {
+		char *retry = cat(path, ".ally");
+		ok = fetch_url_budgeted(q ? cat(retry, q) : retry, &body, &length, &final_url);
 	}
 	if (!ok) ally_error(cat("ally: missing module ", name));
 

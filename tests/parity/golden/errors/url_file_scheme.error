@@ -1,0 +1,2 @@
+exit 1
+ally: URL module cannot import file:/tmp/local.ally

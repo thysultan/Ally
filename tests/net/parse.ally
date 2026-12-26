@@ -102,6 +102,17 @@ var dup = parse('{"a":1,"a":2}')
 console.print(dup.a)
 
 console.print(parse('1e200'))
+console.print(parse('1.2222222222222222222222222222222222222222'))
+var deep = '0'
+for int i = 0, i < 513, i++ {
+	deep = '[' + deep + ']'
+}
+try {
+	parse(deep)
+	console.print('miss')
+} catch var e {
+	console.print('caught')
+}
 
 var named = parse('{"a":3}')
 console.print(named.a, named['a'])

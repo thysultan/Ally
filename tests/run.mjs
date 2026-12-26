@@ -33,7 +33,7 @@ function find (dir) {
 }
 
 // the failure message for one program, or null when it passes
-async function check (program, env) {
+async function compile (program, env) {
 	const name = relative(here, program).replace(/\.ally$/, '').replace(/[\\/]/g, '__')
 	const expectedPath = program.replace(/\.ally$/, '.out')
 	if (!existsSync(expectedPath)) return {short: 'missing .out', long: `missing ${relative(here, expectedPath)}`}
@@ -44,29 +44,42 @@ async function check (program, env) {
 	const build = await run(ally, ['--name', name, '--tcc', '-O0', program], undefined, env)
 	if (build.error) return {short: 'did not compile', long: `cannot run ${ally} (run make -C src): ${build.error.message}`}
 	if (build.status !== 0) return {short: 'did not compile', long: build.stderr.replace(/\n$/, '')}
+	return {binary: build.stdout.replace(/\n$/, ''), expected}
+}
 
+async function execute (built) {
+	if (built.short) return built
 	// generous, since the OS checks each freshly built binary on first launch and parallel launches queue
-	const result = await run(build.stdout.replace(/\n$/, ''), [], 30000)
+	const result = await run(built.binary, [], 30000)
 	if (result.error || result.signal) return {short: 'killed', long: `killed (${result.signal || result.error.code})`}
 	if (result.status !== 0) return {short: `exit ${result.status}`, long: `exit status ${result.status}\n${result.stderr}`}
-	if (result.stdout !== expected) return {short: 'output', long: `output differs\n--- expected\n${expected}--- actual\n${result.stdout}`}
+	if (result.stdout !== built.expected) return {short: 'output', long: `output differs\n--- expected\n${built.expected}--- actual\n${result.stdout}`}
 	return null
 }
 
 const servers = await startUrlServers()
 const programs = find(here)
+const builds = new Array(programs.length)
 const outcomes = new Array(programs.length)
 let next = 0
 try {
 	await Promise.all(Array.from({length: availableParallelism()}, async () => {
 		while (next < programs.length) {
 			const i = next++
-			outcomes[i] = await check(programs[i], servers.env)
+			builds[i] = await compile(programs[i], servers.env)
 		}
 	}))
 } finally {
 	await servers.stop()
 }
+
+next = 0
+await Promise.all(Array.from({length: availableParallelism()}, async () => {
+	while (next < programs.length) {
+		const i = next++
+		outcomes[i] = await execute(builds[i])
+	}
+}))
 
 const failures = []
 programs.forEach((program, i) => {

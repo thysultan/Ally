@@ -1,0 +1,3 @@
+import 'file:/tmp/local.ally' as {x}
+fun value { return 1 }
+export {value}
