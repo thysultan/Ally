@@ -30,6 +30,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
@@ -201,9 +202,24 @@ static Text read_source (const char *path) {
 	return text_trim(raw);
 }
 
-/* the loader for imports: resolves a spec against the importing file, adding .ally when needed */
+static int name_is_url (const char *name) {
+	return strncmp(name, "http://", 7) == 0 || strncmp(name, "https://", 8) == 0;
+}
+
+static Loaded load_file_module (const char *name, Text *from);
+static Loaded load_url_module (const char *name, Text *from);
+
+/* the loader for imports: URL specifiers fetch, local files keep the filesystem rules */
 static Loaded load_module (Text *spec, Text *from) {
 	char *name = utf8_of(spec);
+	char *from_name = from ? utf8_of(from) : NULL;
+	int from_url = from_name && name_is_url(from_name);
+	if (name_is_url(name) || from_url) return load_url_module(name, from);
+	return load_file_module(name, from);
+}
+
+/* local filesystem import: resolves a spec against the importing file, adding .ally when needed */
+static Loaded load_file_module (const char *name, Text *from) {
 	char *base = from ? dirname_of(utf8_of(from)) : cwd_path();
 	char *target = resolve_path(base, name);
 	size_t length = strlen(target);
@@ -407,6 +423,204 @@ static int fetch_url (const char *input, unsigned char **body, size_t *length, c
 	}
 	unlink(tmp);
 	return ok;
+}
+
+#define URL_MOD_CAP 32
+#define URL_DEPTH_CAP 16
+#define URL_BYTES_CAP (8 * 1024 * 1024)
+#define URL_TIME_CAP 120.0
+
+static char **url_seen = NULL;
+static size_t url_seen_count = 0;
+static size_t url_seen_cap = 0;
+static size_t url_bytes = 0;
+static double url_seconds = 0;
+
+static double now_seconds (void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static int url_seen_has (const char *url) {
+	for (size_t i = 0; i < url_seen_count; i++) {
+		if (strcmp(url_seen[i], url) == 0) return 1;
+	}
+	return 0;
+}
+
+static void url_budget_module (const char *url) {
+	if (url_seen_has(url)) return;
+	if (url_seen_count >= URL_MOD_CAP) ally_error("ally: URL import graph is too large");
+	if (url_seen_count == url_seen_cap) {
+		url_seen_cap = url_seen_cap ? url_seen_cap * 2 : 8;
+		url_seen = realloc(url_seen, url_seen_cap * sizeof *url_seen);
+		if (!url_seen) ally_fail();
+	}
+	url_seen[url_seen_count++] = cat("", url);
+}
+
+/* RFC 3986 remove_dot_segments for an absolute path. */
+static char *url_remove_dots (const char *path) {
+	size_t n = strlen(path);
+	char *in = arena_alloc(ally_arena, n + 1);
+	memcpy(in, path, n + 1);
+	char *out = arena_alloc(ally_arena, n + 2);
+	size_t used = 0;
+	out[used++] = '/';
+	char *save = NULL;
+	for (char *seg = strtok_r(in[0] == '/' ? in + 1 : in, "/", &save); seg; seg = strtok_r(NULL, "/", &save)) {
+		if (strcmp(seg, ".") == 0) continue;
+		if (strcmp(seg, "..") == 0) {
+			if (used > 1) {
+				used--;
+				while (used > 1 && out[used - 1] != '/') used--;
+			}
+			continue;
+		}
+		size_t len = strlen(seg);
+		memcpy(out + used, seg, len);
+		used += len;
+		out[used++] = '/';
+	}
+	if (used > 1 && path[n - 1] != '/' && out[used - 1] == '/') used--;
+	out[used] = 0;
+	if (used == 0) {
+		out[0] = '/';
+		out[1] = 0;
+	}
+	return out;
+}
+
+static char *url_origin (const char *base) {
+	const char *sep = strstr(base, "://");
+	if (!sep) return NULL;
+	const char *rest = sep + 3;
+	const char *slash = strchr(rest, '/');
+	const char *query = strchr(rest, '?');
+	const char *end = rest + strlen(rest);
+	if (slash && slash < end) end = slash;
+	if (query && query < end) end = query;
+	size_t n = (size_t)(end - base);
+	char *out = arena_alloc(ally_arena, n + 1);
+	memcpy(out, base, n);
+	out[n] = 0;
+	return out;
+}
+
+static char *url_base_path (const char *base) {
+	const char *sep = strstr(base, "://");
+	const char *rest = sep ? sep + 3 : base;
+	const char *slash = strchr(rest, '/');
+	if (!slash) return cat("/", "");
+	const char *query = strchr(slash, '?');
+	size_t n = query ? (size_t)(query - slash) : strlen(slash);
+	char *path = arena_alloc(ally_arena, n + 1);
+	memcpy(path, slash, n);
+	path[n] = 0;
+	char *cut = strrchr(path, '/');
+	if (cut) cut[1] = 0;
+	return path;
+}
+
+/* Resolve ref against an http(s) base per RFC 3986. */
+static char *url_resolve (const char *base, const char *ref) {
+	if (strstr(ref, "://")) return cat("", ref);
+	char *canon_base = url_canonical(base, NULL);
+	if (!canon_base) return NULL;
+	if (ref[0] == '/' && ref[1] == '/') {
+		const char *sep = strstr(canon_base, "://");
+		size_t scheme = (size_t)(sep - canon_base);
+		char *out = arena_alloc(ally_arena, scheme + 1 + strlen(ref) + 1);
+		memcpy(out, canon_base, scheme + 1);
+		strcpy(out + scheme + 1, ref);
+		return out;
+	}
+	char *origin = url_origin(canon_base);
+	if (ref[0] == '/') {
+		const char *query = strchr(ref, '?');
+		char *path = query ? NULL : url_remove_dots(ref);
+		if (query) {
+			size_t n = (size_t)(query - ref);
+			char *raw = arena_alloc(ally_arena, n + 1);
+			memcpy(raw, ref, n);
+			raw[n] = 0;
+			path = url_remove_dots(raw);
+			return cat(cat(origin, path), query);
+		}
+		return cat(origin, path);
+	}
+	if (ref[0] == '?') return cat(cat(origin, url_base_path(canon_base)), ref);
+	const char *query = strchr(ref, '?');
+	char *rel = cat("", ref);
+	char *q = NULL;
+	if (query) {
+		rel[(size_t)(query - ref)] = 0;
+		q = cat("", query);
+	}
+	char *merged = cat(url_base_path(canon_base), rel);
+	char *path = url_remove_dots(merged);
+	char *out = cat(origin, path);
+	return q ? cat(out, q) : out;
+}
+
+static int fetch_url_budgeted (const char *url, unsigned char **body, size_t *length, char **final_url) {
+	if (url_seconds > URL_TIME_CAP) ally_error("ally: URL import graph timed out");
+	char *canon = url_canonical(url, NULL);
+	if (canon && fetch_memo_get(canon, body, length)) {
+		*final_url = canon;
+		return 1;
+	}
+	double start = now_seconds();
+	int ok = fetch_url(url, body, length, final_url);
+	url_seconds += now_seconds() - start;
+	if (url_seconds > URL_TIME_CAP) ally_error("ally: URL import graph timed out");
+	if (ok) {
+		url_bytes += *length;
+		if (url_bytes > URL_BYTES_CAP) ally_error("ally: URL import graph is too large");
+	}
+	return ok;
+}
+
+static Loaded load_url_module (const char *name, Text *from) {
+	char *from_name = from ? utf8_of(from) : NULL;
+	int from_url = from_name && name_is_url(from_name);
+	if (state_url_depth + 1 > URL_DEPTH_CAP) ally_error("ally: URL import graph is too deep");
+
+	char *target = NULL;
+	if (name_is_url(name)) {
+		target = url_canonical(name, NULL);
+		if (!target) ally_error(cat("ally: missing module ", name));
+	} else if (from_url) {
+		target = url_resolve(from_name, name);
+		if (!target) ally_error(cat("ally: missing module ", name));
+		if (!name_is_url(target) && !(strncmp(target, "http://", 7) == 0 || strncmp(target, "https://", 8) == 0)) {
+			ally_error(cat("ally: URL module cannot import ", name));
+		}
+		char *canon = url_canonical(target, NULL);
+		if (!canon) ally_error(cat("ally: URL module cannot import ", name));
+		target = canon;
+	} else {
+		ally_error(cat("ally: missing module ", name));
+	}
+
+	unsigned char *body = NULL;
+	size_t length = 0;
+	char *final_url = NULL;
+	int ok = fetch_url_budgeted(target, &body, &length, &final_url);
+	size_t tlen = strlen(target);
+	if (!ok && !(tlen >= 5 && strcmp(target + tlen - 5, ".ally") == 0)) {
+		ok = fetch_url_budgeted(cat(target, ".ally"), &body, &length, &final_url);
+	}
+	if (!ok) ally_error(cat("ally: missing module ", name));
+
+	url_budget_module(final_url);
+	Text raw = text_from_utf8(ally_arena, body, length);
+	Text trimmed = text_trim(raw);
+	Loaded loaded;
+	loaded.path = text_ascii(final_url);
+	loaded.source = text_make(trimmed.units, trimmed.length);
+	return loaded;
 }
 
 /* ------------------------------------------------------------------ build */
@@ -816,7 +1030,6 @@ int main (int argc, char **argv) {
 	state_count = 1024;
 	state_path = text_ascii(absolute);
 	state_loader = load_module;
-	(void)fetch_url;
 	lexer_open(&source);
 	Node *program = parse_program(0, NULL);
 	Text *code = compile_program(0, program, NULL, 0, 0);

@@ -1135,9 +1135,6 @@ static void parse_import (Node *child, Node *frame) {
 	}
 
 	Text *path = texts_join(strs_req(spec));
-	if (starts_with(path, "http://") || starts_with(path, "https://")) {
-		report("URL imports are not supported");
-	}
 	if (!state_loader) {
 		report("file imports require a loader");
 	}
@@ -1159,9 +1156,12 @@ static void parse_import (Node *child, Node *frame) {
 		Text *saved_path = state_path;
 
 		state_path = loaded.path;
+		int url_module = starts_with(loaded.path, "http://") || starts_with(loaded.path, "https://");
+		if (url_module) state_url_depth++;
 		lexer_open(loaded.source);
 		Node *module = parse_program(state_count, NULL);
 		state_count += module->count;
+		if (url_module) state_url_depth--;
 
 		state_value = saved_value;
 		state_child = saved_child;

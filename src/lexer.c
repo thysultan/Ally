@@ -18,6 +18,7 @@ double state_caret = 0;
 int64_t state_count = 0;
 Text *state_path = NULL;
 TextList *state_files = NULL;
+int state_url_depth = 0;
 Loaded (*state_loader) (Text *spec, Text *from) = NULL;
 
 /* charCodeAt(i): NaN past either end, like JavaScript. */

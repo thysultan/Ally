@@ -292,6 +292,7 @@ extern double state_caret;
 extern int64_t state_count;
 extern Text *state_path;
 extern TextList *state_files;
+extern int state_url_depth;
 
 /* Loader for imports: maps (spec, fromPath) to the resolved path and source.
  * URL modules intern the canonical final URL as path, never a temp fetch file. */
