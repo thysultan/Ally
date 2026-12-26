@@ -206,6 +206,11 @@ static int name_is_url (const char *name) {
 	return strncmp(name, "http://", 7) == 0 || strncmp(name, "https://", 8) == 0;
 }
 
+static int path_ends_ally (const char *path) {
+	size_t length = strlen(path);
+	return length >= 5 && strcmp(path + length - 5, ".ally") == 0;
+}
+
 static Loaded load_file_module (const char *name, Text *from);
 static Loaded load_url_module (const char *name, Text *from);
 
@@ -222,8 +227,7 @@ static Loaded load_module (Text *spec, Text *from) {
 static Loaded load_file_module (const char *name, Text *from) {
 	char *base = from ? dirname_of(utf8_of(from)) : cwd_path();
 	char *target = resolve_path(base, name);
-	size_t length = strlen(target);
-	if (!exists(target) && !(length >= 5 && strcmp(target + length - 5, ".ally") == 0)) {
+	if (!exists(target) && !path_ends_ally(target)) {
 		target = cat(target, ".ally");
 	}
 	if (!exists(target)) ally_error(cat("ally: missing module ", name));
@@ -249,9 +253,7 @@ static size_t fetch_memo_count = 0;
 static size_t fetch_memo_cap = 0;
 
 static void ascii_lower (char *text) {
-	for (; *text; text++) {
-		if (*text >= 'A' && *text <= 'Z') *text = (char)(*text - 'A' + 'a');
-	}
+	for (; *text; text++) *text = (char)tolower((unsigned char)*text);
 }
 
 /* Canonical http(s) URL: strip fragment, lowercase scheme and host, drop default ports. Rejects userinfo. */
@@ -410,8 +412,7 @@ static int fetch_url (const char *input, unsigned char **body, size_t *length, c
 			int code = atoi(space + 1);
 			int final_https = 0;
 			char *canon = url_canonical(record, &final_https);
-			struct stat info;
-			if (canon && code >= 200 && code <= 299 && stat(tmp, &info) == 0 && info.st_size >= 0 && info.st_size <= URL_BODY_CAP) {
+			if (canon && code >= 200 && code <= 299) {
 				if (!(https && !final_https) && read_file(tmp, body, length) && *length <= URL_BODY_CAP) {
 					*final_url = canon;
 					fetch_memo_put(canon, *body, *length);
@@ -594,7 +595,7 @@ static Loaded load_url_module (const char *name, Text *from) {
 	} else if (from_url) {
 		target = url_resolve(from_name, name);
 		if (!target) ally_error(cat("ally: missing module ", name));
-		if (!name_is_url(target) && !(strncmp(target, "http://", 7) == 0 || strncmp(target, "https://", 8) == 0)) {
+		if (!name_is_url(target)) {
 			ally_error(cat("ally: URL module cannot import ", name));
 		}
 		char *canon = url_canonical(target, NULL);
@@ -608,8 +609,7 @@ static Loaded load_url_module (const char *name, Text *from) {
 	size_t length = 0;
 	char *final_url = NULL;
 	int ok = fetch_url_budgeted(target, &body, &length, &final_url);
-	size_t tlen = strlen(target);
-	if (!ok && !(tlen >= 5 && strcmp(target + tlen - 5, ".ally") == 0)) {
+	if (!ok && !path_ends_ally(target)) {
 		ok = fetch_url_budgeted(cat(target, ".ally"), &body, &length, &final_url);
 	}
 	if (!ok) ally_error(cat("ally: missing module ", name));

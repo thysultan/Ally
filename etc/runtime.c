@@ -3410,23 +3410,23 @@ static i64 json_string (jparse *p) {
 }
 
 static i64 json_number (jparse *p) {
-	i64 start = p->i;
 	int neg = 0;
 	if (json_peek(p) == '-') { neg = 1; p->i++; }
 	if (p->i >= p->n || p->s[p->i] < '0' || p->s[p->i] > '9') json_fail();
-	if (p->s[p->i] == '0') {
-		p->i++;
-		if (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') json_fail();
-	} else {
-		while (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') p->i++;
-	}
 	__int128 c = 0;
 	i64 e = 0;
 	int any = 0;
-	for (i64 i = start + neg; i < p->i; i++) {
+	if (p->s[p->i] == '0') {
 		any = 1;
-		if (c < ((__int128)1 << 100)) c = c * 10 + (p->s[i] - '0');
-		else e++;
+		p->i++;
+		if (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') json_fail();
+	} else {
+		while (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') {
+			any = 1;
+			if (c < ((__int128)1 << 100)) c = c * 10 + (p->s[p->i] - '0');
+			else e++;
+			p->i++;
+		}
 	}
 	if (json_peek(p) == '.') {
 		p->i++;

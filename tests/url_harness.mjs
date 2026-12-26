@@ -59,8 +59,7 @@ export async function startUrlServers () {
 	const http = launch([serverPy, String(HTTP_PORT)])
 	const https = launch([serverPy, String(HTTPS_PORT), certs.crt, certs.key])
 	try {
-		await waitPort(HTTP_PORT)
-		await waitPort(HTTPS_PORT, certs.caCrt)
+		await Promise.all([waitPort(HTTP_PORT), waitPort(HTTPS_PORT, certs.caCrt)])
 	} catch (error) {
 		http.kill()
 		https.kill()

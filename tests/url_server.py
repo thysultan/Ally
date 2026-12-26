@@ -43,25 +43,24 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/leaf") and path.endswith(".ally"):
             self.send_bytes(200, b"fun n { return 1 }\nexport {n}\n")
             return
-        if path.startswith("/wide/"):
-            n = path[len("/wide/") :].removesuffix(".ally")
-            if n.isdigit() and 0 <= int(n) <= 40:
-                n = int(n)
-                body = "fun n { return 40 }\nexport {n}\n" if n == 40 else f"import './{n + 1}.ally' as {{n}}\nexport {{n}}\n"
-                self.send_bytes(200, body.encode())
-                return
-        if path.startswith("/deep/"):
-            n = path[len("/deep/") :].removesuffix(".ally")
-            if n.isdigit() and 0 <= int(n) <= 20:
-                n = int(n)
-                body = "fun n { return 20 }\nexport {n}\n" if n == 20 else f"import './{n + 1}.ally' as {{n}}\nexport {{n}}\n"
-                self.send_bytes(200, body.encode())
-                return
+        if self.serve_chain(path, "/wide/", 40) or self.serve_chain(path, "/deep/", 20):
+            return
         body = fixture(path[1:]) if path != "/" else None
         if body is None:
             self.send_bytes(404, b"no")
             return
         self.send_bytes(200, body)
+
+    def serve_chain(self, path, prefix, last):
+        if not path.startswith(prefix):
+            return False
+        n = path[len(prefix) :].removesuffix(".ally")
+        if not (n.isdigit() and 0 <= int(n) <= last):
+            return False
+        n = int(n)
+        body = f"fun n {{ return {last} }}\nexport {{n}}\n" if n == last else f"import './{n + 1}.ally' as {{n}}\nexport {{n}}\n"
+        self.send_bytes(200, body.encode())
+        return True
 
     def send_bytes(self, status, body):
         self.send_response(status)

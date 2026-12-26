@@ -27,7 +27,7 @@ function corpus () {
 		for (const entry of readdirSync(dir)) {
 			const path = join(dir, entry)
 			if (statSync(path).isDirectory()) {
-				if (path !== here && !path.endsWith(`${sep}url-fixtures`) && path !== join(testsDir, 'url-fixtures')) walk(path)
+				if (path !== here && entry !== 'url-fixtures') walk(path)
 			} else if (path.endsWith('.ally')) {
 				programs.push(path)
 			}
