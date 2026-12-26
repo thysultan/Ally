@@ -47,26 +47,79 @@ async function compile (program, env) {
 	return {binary: build.stdout.replace(/\n$/, ''), expected}
 }
 
-async function execute (built) {
+async function execute (built, env) {
 	if (built.short) return built
 	// generous, since the OS checks each freshly built binary on first launch and parallel launches queue
-	const result = await run(built.binary, [], 30000)
+	const result = await run(built.binary, [], 30000, env)
 	if (result.error || result.signal) return {short: 'killed', long: `killed (${result.signal || result.error.code})`}
 	if (result.status !== 0) return {short: `exit ${result.status}`, long: `exit status ${result.status}\n${result.stderr}`}
 	if (result.stdout !== built.expected) return {short: 'output', long: `output differs\n--- expected\n${built.expected}--- actual\n${result.stdout}`}
 	return null
 }
 
+function curl (args) {
+	return run('/usr/bin/curl', ['-sS', '--max-time', '2', ...args], 5000)
+}
+
+async function executeServe (built) {
+	if (built.short) return built
+	const child = spawn(built.binary, [], {stdio: ['ignore', 'ignore', 'pipe']})
+	let stderr = ''
+	child.stderr.on('data', chunk => stderr += chunk)
+	const stop = () => { if (child.exitCode === null) child.kill() }
+	try {
+		const started = Date.now()
+		for (;;) {
+			const probe = await curl(['-o', '/dev/null', '-w', '%{http_code}', 'http://127.0.0.1:18782/'])
+			if (probe.status === 0) break
+			if (child.exitCode !== null) return {short: 'killed', long: `server exited\n${stderr}`}
+			if (Date.now() - started > 30000) return {short: 'killed', long: `server never listened\n${stderr}`}
+			await new Promise(resolve => setTimeout(resolve, 50))
+		}
+		const checks = [
+			['-w', '\n%{http_code} ', 'http://127.0.0.1:18782/'],
+			['-w', '\n%{http_code} ', '-X', 'POST', '--data-binary', 'hi', 'http://127.0.0.1:18782/echo'],
+			['-w', '\n%{http_code} ', 'http://127.0.0.1:18782/json'],
+			['-w', '\n%{http_code} ', 'http://127.0.0.1:18782/missing'],
+			['-w', '\n%{http_code} ', 'http://127.0.0.1:18782/throw'],
+			['-w', '\n%{http_code} ', 'http://127.0.0.1:18782/await']
+		]
+		let stdout = ''
+		for (const args of checks) {
+			const result = await curl(args)
+			if (result.status !== 0) return {short: 'killed', long: `curl failed\n${result.stderr}`}
+			const split = result.stdout.lastIndexOf('\n')
+			const body = split >= 0 ? result.stdout.slice(0, split) : result.stdout
+			const code = split >= 0 ? result.stdout.slice(split + 1).trim() : ''
+			stdout += `${code} ${body}\n`
+		}
+		if (stdout !== built.expected) return {short: 'output', long: `output differs\n--- expected\n${built.expected}--- actual\n${stdout}`}
+		return null
+	} finally {
+		stop()
+		await new Promise(resolve => child.once('exit', resolve))
+	}
+}
+
 const servers = await startUrlServers()
 const programs = find(here)
 const builds = new Array(programs.length)
 const outcomes = new Array(programs.length)
+const runtimeFetch = program => relative(here, program).startsWith(`net${process.platform === 'win32' ? '\\' : '/'}fetch`)
+const runtimeServe = program => relative(here, program).startsWith(`net${process.platform === 'win32' ? '\\' : '/'}serve`)
 let next = 0
 try {
 	await Promise.all(Array.from({length: availableParallelism()}, async () => {
 		while (next < programs.length) {
 			const i = next++
 			builds[i] = await compile(programs[i], servers.env)
+		}
+	}))
+	next = 0
+	await Promise.all(Array.from({length: availableParallelism()}, async () => {
+		while (next < programs.length) {
+			const i = next++
+			if (runtimeFetch(programs[i])) outcomes[i] = await execute(builds[i], servers.env)
 		}
 	}))
 } finally {
@@ -77,7 +130,8 @@ next = 0
 await Promise.all(Array.from({length: availableParallelism()}, async () => {
 	while (next < programs.length) {
 		const i = next++
-		outcomes[i] = await execute(builds[i])
+		if (runtimeServe(programs[i])) outcomes[i] = await executeServe(builds[i])
+		else if (!runtimeFetch(programs[i])) outcomes[i] = await execute(builds[i])
 	}
 }))
 

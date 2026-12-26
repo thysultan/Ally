@@ -1,9 +1,25 @@
 // Ally runtime, compiled once into runtime.o and linked into every generated program. Its interface,
 // including the fast paths generated code contains inline, is runtime.h.
+#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #include "runtime.h"
+#include <ctype.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <strings.h>
+#include <spawn.h>
+#include <sys/event.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
 #include <pthread.h>          // pthread_get_stackaddr_np, the stack a collection scans
 #include <mach-o/dyld.h>      // _dyld_get_image_header
 #include <mach-o/getsect.h>   // getsegmentdata, the static data a collection scans
+// fibers switch with a register save. swapcontext also restores the signal mask, which dominates the cost on macOS.
 
 // registers shared with generated code
 i64 rax, rbx, rcx, rdx, rsi, rdi;
@@ -51,6 +67,8 @@ static i64 span_count = 0, span_next = 0, span_cap = 0;
 static i64 gc_granted = 0, gc_threshold = GC_FLOOR;
 static int gc_stress = -1;
 static void gc_collect (void);
+static void promise_scan (void);
+static void fiber_scan (void);
 static i64 dummy_slot;
 // the slot a read of a raw f64 field points at: it holds the box the read returned
 static i64 flt_scratch;
@@ -1240,6 +1258,7 @@ static void sb_value (sbuf *b, i64 v) {
 			return;
 		}
 		case IS_SUB: {
+			if (any_is_gen(v)) { sb_ascii(b, "generator"); return; }
 			p64 obj = any_to_val(v, p64);
 			i64 len = len_to_get(obj, i64);
 			p64 mem = mem_to_get(obj, p64), keys = sub_keys(mem);
@@ -2120,12 +2139,15 @@ static void gc_scan (const void *lo, const void *hi) {
 }
 
 // the _rs register stack, which starts zeroed and keeps what frames leave in it: its use ends before the
-// first long run of zero words
+// first long run of zero words. C callbacks from promises and serve use the reserved tail at ars_end.
 #define GC_RS_GAP 65536
+#define ALLY_CALL_STACK 65536
 static void gc_scan_rs (void) {
 	i64 zeros = 0;
-	for (p64 p = ars; p < ars_end && zeros < GC_RS_GAP; p++) {
-		if (!((u64)p & 63) && p + 8 <= ars_end && !(p[0] | p[1] | p[2] | p[3] | p[4] | p[5] | p[6] | p[7])) {
+	p64 limit = ars_end;
+	if (ars_end - ars > ALLY_CALL_STACK) limit = ars_end - ALLY_CALL_STACK;
+	for (p64 p = ars; p < limit && zeros < GC_RS_GAP; p++) {
+		if (!((u64)p & 63) && p + 8 <= limit && !(p[0] | p[1] | p[2] | p[3] | p[4] | p[5] | p[6] | p[7])) {
 			zeros += 8;
 			p += 7;
 			continue;
@@ -2137,11 +2159,13 @@ static void gc_scan_rs (void) {
 			zeros++;
 		}
 	}
+	if (limit < ars_end) gc_scan(limit, ars_end);
 }
 
+static void fiber_scan_stacks (void);
+
 static __attribute__((noinline)) void gc_scan_stack (void) {
-	volatile i64 here = 0;
-	gc_scan((const void *)&here, pthread_get_stackaddr_np(pthread_self()));
+	fiber_scan_stacks();
 }
 
 // the program's static data: the runtime's globals and the generated code's statics, past the unused
@@ -2261,6 +2285,8 @@ static void gc_collect (void) {
 	if (ars_end) gc_scan_rs();
 	if (shapes) gc_scan(shapes, shapes + shape_mask + 1);
 	if (class_edges) gc_scan(class_edges, class_edges + class_edges_len);
+	promise_scan();
+	fiber_scan();
 	if (debug) t2 = gc_now();
 	gc_drain();
 	if (debug) t3 = gc_now();
@@ -2600,9 +2626,17 @@ i64 any_to_rst (i64 src, p64 keys, i64 n) {
 	return sub_to_any(out);
 }
 
+i64 any_to_yield (i64 value);
+
 i64 any_to_jmp (i64 a, i64 b) {
-	ally_fail("yield and await are not supported yet");
-	return a;
+	(void)b;
+	return any_to_yield(a);
+}
+
+#define GEN_MARK 0x00676e656c6c7941LL
+
+int any_is_gen (i64 v) {
+	return any_is_sub(v) && fun_to_get(any_to_val(v, p64), i64) == GEN_MARK;
 }
 
 // no reclamation, so separating a shared object is the identity for now
@@ -2666,7 +2700,7 @@ static void out_value (i64 v) {
 void ally_throw (i64 val) {
 	if (ally_jmp) {
 		ally_err = val;
-		longjmp(*ally_jmp, 1);
+		ally_longjmp(*ally_jmp, 1);
 	}
 	sbuf b = {0};
 	sb_value(&b, val);
@@ -3288,6 +3322,7 @@ static void sb_json (sbuf *b, i64 v, int depth) {
 			return;
 		}
 		case IS_SUB: {
+			if (any_is_gen(v)) { sb_ascii(b, "null"); return; }
 			p64 obj = any_to_val(v, p64);
 			i64 len = len_to_get(obj, i64);
 			p64 mem = mem_to_get(obj, p64);
@@ -3541,12 +3576,1602 @@ static i64 net_parse (i64 arc, p64 arv, p64 art) {
 	return value;
 }
 
+extern char **environ;
+
+static void promise_scan (void);
+
+enum { PROMISE_PENDING, PROMISE_FULFILLED, PROMISE_REJECTED };
+
+typedef struct promise_reaction {
+	i64 on_ok, on_err, next;
+	struct promise_reaction *link;
+} promise_reaction;
+
+typedef struct fiber fiber;
+
+typedef struct promise_state {
+	i64 promise, value;
+	int status, handled;
+	promise_reaction *reactions;
+	fiber *awaiters;
+	struct promise_state *link;
+} promise_state;
+
+typedef struct promise_task {
+	promise_reaction *reaction;
+	i64 promise;
+	struct promise_task *link;
+} promise_task;
+
+typedef struct fetch_job {
+	pid_t pid;
+	int pipe_fd, exited, status;
+	char record[8192];
+	size_t used;
+	char body_tmp[40], out_tmp[40], hdr_tmp[40];
+	char **header_args;
+	int header_count;
+	i64 promise;
+	struct fetch_job *link;
+} fetch_job;
+
+static promise_state *promises = NULL;
+static promise_task *tasks = NULL, *tasks_tail = NULL;
+static fetch_job *jobs = NULL;
+static int loop_kq = -1;
+static int loop_listen_fd = -1;
+static int unhandled_rejection = 0;
+static i64 unhandled_reason = 0;
+
+static void promise_scan (void) {
+	for (promise_state *p = promises; p; p = p->link) {
+		gc_mark(p->promise);
+		gc_mark(p->value);
+		for (promise_reaction *r = p->reactions; r; r = r->link) {
+			gc_mark(r->on_ok);
+			gc_mark(r->on_err);
+			gc_mark(r->next);
+		}
+	}
+	for (promise_task *t = tasks; t; t = t->link) {
+		gc_mark(t->promise);
+		if (t->reaction) {
+			gc_mark(t->reaction->on_ok);
+			gc_mark(t->reaction->on_err);
+			gc_mark(t->reaction->next);
+		}
+	}
+	for (fetch_job *j = jobs; j; j = j->link) gc_mark(j->promise);
+	if (unhandled_rejection) gc_mark(unhandled_reason);
+}
+
+static promise_state *promise_find (i64 promise) {
+	if (!any_is_sub(promise)) return NULL;
+	p64 obj = any_to_obj(promise, 0);
+	for (promise_state *p = promises; p; p = p->link) {
+		if (any_to_obj(p->promise, 0) == obj) return p;
+	}
+	return NULL;
+}
+
+static void loop_step (int timeout_ms);
+static int loop_ensure (void) {
+	if (loop_kq < 0) loop_kq = kqueue();
+	return loop_kq >= 0;
+}
+
+static p64 ally_call_slot (i64 argc, p64 argv) {
+	if (!ars_end || argc < 0 || ars_end - ars <= ALLY_CALL_STACK) return argv;
+	p64 slot = ars_end - ALLY_CALL_STACK;
+	for (i64 i = 0; i < argc; i++) slot[i] = argv[i];
+	return slot;
+}
+
+static void promise_link (promise_state *state, promise_reaction *reaction) {
+	reaction->link = NULL;
+	if (!state->reactions) {
+		state->reactions = reaction;
+		return;
+	}
+	promise_reaction *tail = state->reactions;
+	while (tail->link) tail = tail->link;
+	tail->link = reaction;
+}
+
+static i64 promise_invoke (i64 fun, i64 arg, int *threw) {
+	*threw = 0;
+	if (!any_is_fun(fun)) return arg;
+	p64 obj = any_to_obj(fun, 0);
+	x64 native = fun_to_get(obj, x64);
+	i64 raw[1] = {arg};
+	p64 argv = ally_call_slot(1, raw);
+	j64 jmp, *prev = ally_jmp;
+	ally_jmp = &jmp;
+	i64 result = IS_NIL;
+	if (ally_setjmp(jmp) == 0) result = native(1, argv, obj);
+	else {
+		*threw = 1;
+		result = ally_err;
+	}
+	ally_jmp = prev;
+	return result;
+}
+
+static void promise_enqueue (i64 promise, promise_reaction *reaction) {
+	promise_task *task = calloc(1, sizeof *task);
+	if (!task) ally_fail("out of memory");
+	task->promise = promise;
+	task->reaction = reaction;
+	if (tasks_tail) tasks_tail->link = task;
+	else tasks = task;
+	tasks_tail = task;
+}
+
+static i64 promise_make (void);
+static void promise_settle (i64 promise, int status, i64 value);
+
+static void promise_resolve (i64 promise, i64 value) {
+	if (value == promise) {
+		promise_settle(promise, PROMISE_REJECTED, mkcstr("promise cycle"));
+		return;
+	}
+	promise_state *inner = promise_find(value);
+	if (inner) {
+		inner->handled = 1;
+		promise_reaction *reaction = calloc(1, sizeof *reaction);
+		if (!reaction) ally_fail("out of memory");
+		reaction->next = promise;
+		if (inner->status == PROMISE_PENDING) promise_link(inner, reaction);
+		else promise_enqueue(value, reaction);
+		return;
+	}
+	promise_settle(promise, PROMISE_FULFILLED, value);
+}
+
+static void fiber_wake (fiber *fiber);
+static fiber *fiber_await_next (fiber *fiber);
+
+static void promise_settle (i64 promise, int status, i64 value) {
+	promise_state *state = promise_find(promise);
+	if (!state || state->status != PROMISE_PENDING) return;
+	state->status = status;
+	state->value = value;
+	for (promise_reaction *r = state->reactions; r; r = r->link) promise_enqueue(promise, r);
+	state->reactions = NULL;
+	fiber *awaiter = state->awaiters;
+	state->awaiters = NULL;
+	while (awaiter) {
+		fiber *next = fiber_await_next(awaiter);
+		fiber_wake(awaiter);
+		awaiter = next;
+	}
+}
+
+static i64 promise_bound (i64 promise, x64 native) {
+	p64 f = new_to_get(4, sizeof(i64));
+	env_to_set(f, promise);
+	fun_to_set(f, native);
+	return fun_to_any(f);
+}
+
+static i64 promise_then (i64 arc, p64 arv, p64 art);
+static i64 promise_catch (i64 arc, p64 arv, p64 art);
+
+static i64 promise_make (void) {
+	p64 obj = json_object();
+	i64 promise = sub_to_any(obj);
+	promise_state *state = calloc(1, sizeof *state);
+	if (!state) ally_fail("out of memory");
+	state->promise = promise;
+	state->value = IS_NIL;
+	state->awaiters = NULL;
+	state->link = promises;
+	promises = state;
+	obj_put(obj, mkcstr("then"), promise_bound(promise, promise_then));
+	obj_put(obj, mkcstr("catch"), promise_bound(promise, promise_catch));
+	return promise;
+}
+
+static i64 promise_reject_now (i64 reason) {
+	i64 promise = promise_make();
+	promise_settle(promise, PROMISE_REJECTED, reason);
+	return promise;
+}
+
+static void promise_attach (i64 promise, i64 on_ok, i64 on_err, i64 next) {
+	promise_state *state = promise_find(promise);
+	if (!state) return;
+	state->handled = 1;
+	promise_reaction *reaction = calloc(1, sizeof *reaction);
+	if (!reaction) ally_fail("out of memory");
+	reaction->on_ok = on_ok;
+	reaction->on_err = on_err;
+	reaction->next = next;
+	if (state->status == PROMISE_PENDING) promise_link(state, reaction);
+	else promise_enqueue(promise, reaction);
+}
+
+static i64 promise_then (i64 arc, p64 arv, p64 art) {
+	i64 promise = env_to_get(art, i64);
+	i64 next = promise_make();
+	i64 on_ok = arc > 0 ? arv[0] : IS_NIL;
+	i64 on_err = arc > 1 ? arv[1] : IS_NIL;
+	promise_attach(promise, on_ok, on_err, next);
+	return next;
+}
+
+static i64 promise_catch (i64 arc, p64 arv, p64 art) {
+	i64 argv[2] = {IS_NIL, arc > 0 ? arv[0] : IS_NIL};
+	return promise_then(2, argv, art);
+}
+
+static void promise_run_task (promise_task *task) {
+	promise_state *state = promise_find(task->promise);
+	if (!state || state->status == PROMISE_PENDING) return;
+	promise_reaction *reaction = task->reaction;
+	if (!reaction) return;
+	i64 next = reaction->next;
+	i64 callback = state->status == PROMISE_FULFILLED ? reaction->on_ok : reaction->on_err;
+	if (!any_is_fun(callback)) {
+		promise_settle(next, state->status, state->value);
+	} else {
+		int threw = 0;
+		i64 result = promise_invoke(callback, state->value, &threw);
+		if (threw) promise_settle(next, PROMISE_REJECTED, result);
+		else promise_resolve(next, result);
+	}
+	free(reaction);
+}
+
+static int fiber_flush (void);
+
+static void promise_flush (void) {
+	for (;;) {
+		while (tasks) {
+			promise_task *task = tasks;
+			tasks = task->link;
+			if (!tasks) tasks_tail = NULL;
+			promise_run_task(task);
+			free(task);
+		}
+		if (!fiber_flush()) break;
+	}
+}
+
+#define FIBER_STACK (1 << 20)
+#define FIBER_RS (1 << 20)
+#define FIBER_ARG 900000
+
+typedef struct {
+	i64 rax, rbx, rcx, rdx, rsi, rdi, nop, rip, arc, ally_err;
+	p64 pax, pbx, pcx, pdx, rsp, rdp, arv, art, ars, are, ars_end;
+	i08 eax, ebx, ecx, edx;
+	j64 *ally_jmp;
+} fiber_regs;
+
+#if defined(__aarch64__)
+typedef struct {
+	u64 x19, x20, x21, x22, x23, x24, x25, x26, x27, x28;
+	u64 fp, lr, sp;
+	u64 d8, d9, d10, d11, d12, d13, d14, d15;
+} fiber_ctx;
+__asm__(
+	".text\n"
+	".p2align 2\n"
+	".globl _ally_ctx_switch\n"
+	"_ally_ctx_switch:\n"
+	"	stp x19, x20, [x0, #0]\n"
+	"	stp x21, x22, [x0, #16]\n"
+	"	stp x23, x24, [x0, #32]\n"
+	"	stp x25, x26, [x0, #48]\n"
+	"	stp x27, x28, [x0, #64]\n"
+	"	stp x29, x30, [x0, #80]\n"
+	"	mov x9, sp\n"
+	"	str x9, [x0, #96]\n"
+	"	stp d8, d9, [x0, #104]\n"
+	"	stp d10, d11, [x0, #120]\n"
+	"	stp d12, d13, [x0, #136]\n"
+	"	stp d14, d15, [x0, #152]\n"
+	"	ldp x19, x20, [x1, #0]\n"
+	"	ldp x21, x22, [x1, #16]\n"
+	"	ldp x23, x24, [x1, #32]\n"
+	"	ldp x25, x26, [x1, #48]\n"
+	"	ldp x27, x28, [x1, #64]\n"
+	"	ldp x29, x30, [x1, #80]\n"
+	"	ldr x9, [x1, #96]\n"
+	"	mov sp, x9\n"
+	"	ldp d8, d9, [x1, #104]\n"
+	"	ldp d10, d11, [x1, #120]\n"
+	"	ldp d12, d13, [x1, #136]\n"
+	"	ldp d14, d15, [x1, #152]\n"
+	"	ret\n"
+);
+#elif defined(__x86_64__)
+typedef struct {
+	u64 rbx, rbp, r12, r13, r14, r15, rip, rsp;
+} fiber_ctx;
+__asm__(
+	".text\n"
+	".globl _ally_ctx_switch\n"
+	"_ally_ctx_switch:\n"
+	"	movq %rbx, 0(%rdi)\n"
+	"	movq %rbp, 8(%rdi)\n"
+	"	movq %r12, 16(%rdi)\n"
+	"	movq %r13, 24(%rdi)\n"
+	"	movq %r14, 32(%rdi)\n"
+	"	movq %r15, 40(%rdi)\n"
+	"	movq (%rsp), %rax\n"
+	"	movq %rax, 48(%rdi)\n"
+	"	leaq 8(%rsp), %rax\n"
+	"	movq %rax, 56(%rdi)\n"
+	"	movq 0(%rsi), %rbx\n"
+	"	movq 8(%rsi), %rbp\n"
+	"	movq 16(%rsi), %r12\n"
+	"	movq 24(%rsi), %r13\n"
+	"	movq 32(%rsi), %r14\n"
+	"	movq 40(%rsi), %r15\n"
+	"	movq 56(%rsi), %rsp\n"
+	"	jmp *48(%rsi)\n"
+);
+#else
+#error fibers need arm64 or x86_64
+#endif
+
+void ally_ctx_switch (fiber_ctx *from, fiber_ctx *to);
+
+struct fiber {
+	fiber_ctx ctx, ret;
+	char *stack;
+	p64 rs, frame;
+	x64 body;
+	i64 arc, promise, result;
+	int threw, done, gen, started, yielded;
+	fiber_regs regs;
+	fiber *await_link, *resume_link, *link;
+};
+
+static fiber *fibers = NULL, *fiber_now = NULL, *resume_head = NULL, *resume_tail = NULL;
+static fiber_regs main_regs;
+static void *main_sp = NULL;
+static int main_saved = 0;
+static i64 main_promise = 0;
+
+static fiber *fiber_await_next (fiber *item) {
+	return item ? item->await_link : NULL;
+}
+
+static void fiber_save (fiber_regs *regs) {
+	regs->rax = rax; regs->rbx = rbx; regs->rcx = rcx; regs->rdx = rdx;
+	regs->rsi = rsi; regs->rdi = rdi; regs->nop = nop; regs->rip = rip;
+	regs->arc = arc; regs->ally_err = ally_err;
+	regs->pax = pax; regs->pbx = pbx; regs->pcx = pcx; regs->pdx = pdx;
+	regs->rsp = rsp; regs->rdp = rdp; regs->arv = arv; regs->art = art;
+	regs->ars = ars; regs->are = are; regs->ars_end = ars_end;
+	regs->eax = eax; regs->ebx = ebx; regs->ecx = ecx; regs->edx = edx;
+	regs->ally_jmp = ally_jmp;
+}
+
+static void fiber_load (fiber_regs *regs) {
+	rax = regs->rax; rbx = regs->rbx; rcx = regs->rcx; rdx = regs->rdx;
+	rsi = regs->rsi; rdi = regs->rdi; nop = regs->nop; rip = regs->rip;
+	arc = regs->arc; ally_err = regs->ally_err;
+	pax = regs->pax; pbx = regs->pbx; pcx = regs->pcx; pdx = regs->pdx;
+	rsp = regs->rsp; rdp = regs->rdp; arv = regs->arv; art = regs->art;
+	ars = regs->ars; are = regs->are; ars_end = regs->ars_end;
+	eax = regs->eax; ebx = regs->ebx; ecx = regs->ecx; edx = regs->edx;
+	ally_jmp = regs->ally_jmp;
+}
+
+static void fiber_scan_stacks (void) {
+	volatile i64 here = 0;
+	if (fiber_now) {
+		gc_scan(fiber_now->stack, fiber_now->stack + FIBER_STACK);
+		if (main_saved) gc_scan(main_sp, pthread_get_stackaddr_np(pthread_self()));
+	} else {
+		gc_scan((const void *)&here, pthread_get_stackaddr_np(pthread_self()));
+	}
+	for (fiber *item = fibers; item; item = item->link) {
+		if (item == fiber_now || item->done) continue;
+		gc_scan(item->stack, item->stack + FIBER_STACK);
+	}
+}
+
+static void fiber_scan (void) {
+	for (fiber *item = fibers; item; item = item->link) {
+		gc_mark(item->promise);
+		gc_mark(item->result);
+		if (item->frame && item->frame != are) gc_mark(sub_to_any(item->frame));
+		if (item->rs) gc_scan(item->rs, item->rs + FIBER_RS);
+	}
+	if (main_promise) gc_mark(main_promise);
+}
+
+static void fiber_wake (fiber *item) {
+	item->await_link = NULL;
+	item->resume_link = NULL;
+	if (resume_tail) resume_tail->resume_link = item;
+	else resume_head = item;
+	resume_tail = item;
+}
+
+static void fiber_enter (fiber *item, int fresh) {
+	fiber_save(&main_regs);
+	main_sp = __builtin_frame_address(0);
+	main_saved = 1;
+	fiber_now = item;
+	if (fresh) {
+		ars = item->rs;
+		ars_end = item->rs + FIBER_RS;
+		arv = item->rs + FIBER_ARG;
+		art = item->frame;
+		arc = item->arc;
+		ally_jmp = 0;
+	} else {
+		fiber_load(&item->regs);
+		ars = item->rs;
+		ars_end = item->rs + FIBER_RS;
+	}
+}
+
+static void fiber_leave (void) {
+	fiber_now = NULL;
+	fiber_load(&main_regs);
+}
+
+static void fiber_finish (fiber *item) {
+	item->done = 1;
+	if (item->gen || !item->promise) return;
+	if (item->threw) promise_settle(item->promise, PROMISE_REJECTED, item->result);
+	else promise_resolve(item->promise, item->result);
+}
+
+static void fiber_run (void);
+
+static void fiber_abort (void) __attribute__((unused));
+static void fiber_abort (void) {
+	ally_fail("fiber returned");
+}
+
+static void fiber_boot (fiber *item) {
+	memset(&item->ctx, 0, sizeof item->ctx);
+#if defined(__aarch64__)
+	item->ctx.sp = ((u64)(item->stack + FIBER_STACK)) & ~15ULL;
+	item->ctx.lr = (u64)fiber_run;
+#else
+	u64 top = ((u64)(item->stack + FIBER_STACK)) & ~15ULL;
+	top -= 8;
+	*(void **)top = (void *)fiber_abort;
+	item->ctx.rsp = top;
+	item->ctx.rip = (u64)fiber_run;
+#endif
+}
+
+static void fiber_run (void) {
+	fiber *item = fiber_now;
+	j64 jmp, *prev = ally_jmp;
+	ally_jmp = &jmp;
+	if (ally_setjmp(jmp) == 0) item->result = item->body(item->arc, item->rs + FIBER_ARG, item->frame);
+	else {
+		item->threw = 1;
+		item->result = ally_err;
+	}
+	ally_jmp = prev;
+	item->done = 1;
+	ally_ctx_switch(&item->ctx, &item->ret);
+	ally_fail("fiber returned");
+}
+
+static void fiber_resume (fiber *item) {
+	if (!item || item->done) return;
+	fiber_enter(item, 0);
+	ally_ctx_switch(&item->ret, &item->ctx);
+	int done = item->done;
+	fiber_leave();
+	if (done) fiber_finish(item);
+}
+
+static int fiber_flush (void) {
+	int ran = 0;
+	while (resume_head) {
+		fiber *item = resume_head;
+		resume_head = item->resume_link;
+		if (!resume_head) resume_tail = NULL;
+		item->resume_link = NULL;
+		fiber_resume(item);
+		ran = 1;
+	}
+	return ran;
+}
+
+static int fibers_pending (void) {
+	for (fiber *item = fibers; item; item = item->link) if (!item->done) return 1;
+	return 0;
+}
+
+i64 ally_async (x64 body, i64 arc_in, p64 arv_in, p64 art_in) {
+	fiber *item = calloc(1, sizeof *item);
+	if (!item) ally_fail("out of memory");
+	item->stack = malloc(FIBER_STACK);
+	item->rs = calloc(FIBER_RS, sizeof(i64));
+	if (!item->stack || !item->rs) ally_fail("out of memory");
+	item->body = body;
+	item->arc = arc_in;
+	item->frame = art_in;
+	item->promise = promise_make();
+	if (ars) memcpy(item->rs, ars, (size_t)FIBER_ARG * sizeof(i64));
+	if (arv_in && arc_in > 0) {
+		if (arc_in > 4096) ally_fail("too many arguments");
+		for (i64 i = 0; i < arc_in; i++) item->rs[FIBER_ARG + i] = arv_in[i];
+	}
+	item->link = fibers;
+	fibers = item;
+
+	fiber_boot(item);
+
+	fiber *prev = fiber_now;
+	fiber_regs saved;
+	void *saved_sp = main_sp;
+	int saved_main = main_saved;
+	if (prev) fiber_save(&saved);
+	else {
+		fiber_save(&main_regs);
+		main_sp = __builtin_frame_address(0);
+		main_saved = 1;
+	}
+	fiber_now = item;
+	ars = item->rs;
+	ars_end = item->rs + FIBER_RS;
+	arv = item->rs + FIBER_ARG;
+	art = item->frame;
+	arc = item->arc;
+	ally_jmp = 0;
+	ally_ctx_switch(&item->ret, &item->ctx);
+	int done = item->done;
+	if (!done) fiber_save(&item->regs);
+	fiber_now = prev;
+	if (prev) {
+		fiber_load(&saved);
+		ars = prev->rs;
+		ars_end = prev->rs + FIBER_RS;
+	} else {
+		fiber_load(&main_regs);
+		main_sp = saved_sp;
+		main_saved = saved_main;
+	}
+	if (done) fiber_finish(item);
+	return item->promise;
+}
+
+static void fiber_suspend (void) {
+	fiber *item = fiber_now;
+	if (!item) ally_fail("await outside async function");
+	fiber_save(&item->regs);
+	ally_ctx_switch(&item->ctx, &item->ret);
+	fiber_now = item;
+	fiber_load(&item->regs);
+	ars = item->rs;
+	ars_end = item->rs + FIBER_RS;
+}
+
+i64 any_to_await (i64 value) {
+	promise_state *state = promise_find(value);
+	if (!state) return value;
+	if (state->status == PROMISE_PENDING) {
+		if (!fiber_now) ally_fail("await outside async function");
+		state->handled = 1;
+		fiber_now->await_link = state->awaiters;
+		state->awaiters = fiber_now;
+		fiber_suspend();
+		state = promise_find(value);
+	}
+	if (!state) return value;
+	state->handled = 1;
+	if (state->status == PROMISE_REJECTED) ally_throw(state->value);
+	return state->value;
+}
+
+static fiber *fiber_make (x64 body, i64 arc_in, p64 arv_in, p64 art_in) {
+	fiber *item = calloc(1, sizeof *item);
+	if (!item) ally_fail("out of memory");
+	item->stack = malloc(FIBER_STACK);
+	item->rs = calloc(FIBER_RS, sizeof(i64));
+	if (!item->stack || !item->rs) ally_fail("out of memory");
+	item->body = body;
+	item->arc = arc_in;
+	item->frame = art_in;
+	if (ars) memcpy(item->rs, ars, (size_t)FIBER_ARG * sizeof(i64));
+	if (arv_in && arc_in > 0) {
+		if (arc_in > 4096) ally_fail("too many arguments");
+		for (i64 i = 0; i < arc_in; i++) item->rs[FIBER_ARG + i] = arv_in[i];
+	}
+	item->link = fibers;
+	fibers = item;
+	fiber_boot(item);
+	return item;
+}
+
+static void fiber_jump (fiber *item, int fresh) {
+	fiber *prev = fiber_now;
+	fiber_regs saved;
+	void *saved_sp = main_sp;
+	int saved_main = main_saved;
+	if (prev) fiber_save(&saved);
+	else {
+		fiber_save(&main_regs);
+		main_sp = __builtin_frame_address(0);
+		main_saved = 1;
+	}
+	fiber_now = item;
+	if (fresh) {
+		ars = item->rs;
+		ars_end = item->rs + FIBER_RS;
+		arv = item->rs + FIBER_ARG;
+		art = item->frame;
+		arc = item->arc;
+		ally_jmp = 0;
+	} else {
+		fiber_load(&item->regs);
+		ars = item->rs;
+		ars_end = item->rs + FIBER_RS;
+	}
+	ally_ctx_switch(&item->ret, &item->ctx);
+	int done = item->done;
+	if (!done) fiber_save(&item->regs);
+	fiber_now = prev;
+	if (prev) {
+		fiber_load(&saved);
+		ars = prev->rs;
+		ars_end = prev->rs + FIBER_RS;
+	} else {
+		fiber_load(&main_regs);
+		main_sp = saved_sp;
+		main_saved = saved_main;
+	}
+	if (done) fiber_finish(item);
+}
+
+i64 ally_gen (x64 body, i64 arc_in, p64 arv_in, p64 art_in) {
+	fiber *item = fiber_make(body, arc_in, arv_in, art_in);
+	item->gen = 1;
+	p64 obj = new_to_get(4, sizeof(i64));
+	env_to_set(obj, (i64)item);
+	fun_to_set(obj, GEN_MARK);
+	return sub_to_any(obj);
+}
+
+i64 any_to_yield (i64 value) {
+	if (!fiber_now || !fiber_now->gen) ally_fail("yield outside generator");
+	fiber_now->yielded = 1;
+	fiber_now->result = value;
+	fiber_suspend();
+	fiber_now->yielded = 0;
+	return null;
+}
+
+i64 gen_to_step (i64 gen, i64 *out) {
+	if (!any_is_gen(gen)) ally_fail("not a generator");
+	fiber *item = (fiber *)env_to_get(any_to_val(gen, p64), i64);
+	if (!item || item->done) return 0;
+	item->yielded = 0;
+	fiber_jump(item, !item->started);
+	item->started = 1;
+	while (!item->done && !item->yielded) {
+		promise_flush();
+		if (item->done || item->yielded) break;
+		loop_step(jobs ? -1 : 0);
+		promise_flush();
+		if (!jobs && !tasks && !resume_head && !item->done && !item->yielded) break;
+	}
+	if (item->threw) ally_throw(item->result);
+	if (item->yielded) {
+		if (out) *out = item->result;
+		return 1;
+	}
+	return 0;
+}
+
+void ally_main (x64 body) {
+	main_promise = ally_async(body, 0, NULL, art);
+}
+
+static i64 obj_field (i64 container, const char *name) {
+	if (!any_is_sub(container)) return IS_NIL;
+	p64 slot = NULL;
+	i64 pos = -1;
+	p64 obj = any_to_obj(container, 0);
+	return any_to_key_wide(mkcstr(name), container, &slot, obj, &pos, 0, 0);
+}
+
+static int fetch_http_url (const char *url) {
+	return strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0;
+}
+
+static unsigned char *fetch_read (const char *path, size_t *length) {
+	FILE *f = fopen(path, "rb");
+	if (!f) return NULL;
+	if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+	long size = ftell(f);
+	if (size < 0) { fclose(f); return NULL; }
+	rewind(f);
+	unsigned char *buf = malloc((size_t)size + 1);
+	if (!buf) { fclose(f); return NULL; }
+	size_t got = size > 0 ? fread(buf, 1, (size_t)size, f) : 0;
+	fclose(f);
+	buf[got] = 0;
+	*length = got;
+	return buf;
+}
+
+static void fetch_header_name (char *name) {
+	for (char *p = name; *p; p++) *p = (char)tolower((unsigned char)*p);
+}
+
+static const char *fetch_line_end (const char *line, const char *end, const char **next) {
+	const char *nl = memchr(line, '\n', (size_t)(end - line));
+	const char *stop = nl ? nl : end;
+	if (stop > line && stop[-1] == '\r') stop--;
+	*next = nl ? nl + 1 : end;
+	return stop;
+}
+
+static i64 fetch_headers (const unsigned char *raw, size_t length) {
+	p64 obj = json_object();
+	const char *text = (const char *)raw;
+	const char *end = text + length;
+	const char *block = text, *block_end = text, *cur = text;
+	while (cur < end) {
+		const char *start = cur, *next = cur;
+		const char *stop = fetch_line_end(cur, end, &next);
+		if (stop == cur) {
+			cur = next;
+			continue;
+		}
+		while (cur < end) {
+			stop = fetch_line_end(cur, end, &next);
+			if (stop == cur) break;
+			cur = next;
+		}
+		block = start;
+		block_end = cur;
+		if (cur < end) {
+			fetch_line_end(cur, end, &next);
+			cur = next;
+		}
+	}
+	const char *line = block;
+	while (line < block_end) {
+		const char *next = line;
+		const char *stop = fetch_line_end(line, block_end, &next);
+		if (stop == line) break;
+		if (!(line[0] == 'H' && line[1] == 'T' && line[2] == 'T' && line[3] == 'P' && line[4] == '/')) {
+			const char *colon = memchr(line, ':', (size_t)(stop - line));
+			if (colon && colon > line) {
+				size_t nlen = (size_t)(colon - line);
+				char *name = malloc(nlen + 1);
+				memcpy(name, line, nlen);
+				name[nlen] = 0;
+				fetch_header_name(name);
+				const char *val = colon + 1;
+				while (val < stop && (*val == ' ' || *val == '\t')) val++;
+				i64 key = mkcstr(name);
+				i64 prev = obj_field(sub_to_any(obj), name);
+				i64 value = mkutf8((const unsigned char *)val, (size_t)(stop - val));
+				if (any_is_str(prev)) {
+					char *left = str_to_utf8(prev, NULL);
+					char *right = str_to_utf8(value, NULL);
+					size_t joined_len = strlen(left) + 2 + strlen(right);
+					char *joined = malloc(joined_len + 1);
+					snprintf(joined, joined_len + 1, "%s, %s", left, right);
+					value = mkutf8((const unsigned char *)joined, joined_len);
+					free(left);
+					free(right);
+					free(joined);
+				}
+				obj_put(obj, key, value);
+				free(name);
+			}
+		}
+		line = next;
+	}
+	return sub_to_any(obj);
+}
+
+static fetch_job *fetch_job_by_pipe (int fd) {
+	for (fetch_job *job = jobs; job; job = job->link) if (job->pipe_fd == fd) return job;
+	return NULL;
+}
+
+static fetch_job *fetch_job_by_pid (pid_t pid) {
+	for (fetch_job *job = jobs; job; job = job->link) if (job->pid == pid) return job;
+	return NULL;
+}
+
+static void fetch_job_drop (fetch_job *job) {
+	fetch_job **link = &jobs;
+	while (*link && *link != job) link = &(*link)->link;
+	if (*link) *link = job->link;
+	if (job->pipe_fd >= 0) close(job->pipe_fd);
+	for (int i = 0; i < job->header_count; i++) free(job->header_args[i]);
+	free(job->header_args);
+	unlink(job->body_tmp); unlink(job->out_tmp); unlink(job->hdr_tmp);
+	free(job);
+}
+
+static void fetch_job_read (fetch_job *job) {
+	for (;;) {
+		if (job->used + 1 >= sizeof job->record) break;
+		ssize_t got = read(job->pipe_fd, job->record + job->used, sizeof job->record - 1 - job->used);
+		if (got > 0) { job->used += (size_t)got; continue; }
+		break;
+	}
+	job->record[job->used] = 0;
+}
+
+static void fetch_job_finish (fetch_job *job) {
+	fetch_job_read(job);
+	if (!job->exited) {
+		int wait_status = 0;
+		pid_t got = waitpid(job->pid, &wait_status, WNOHANG);
+		if (got == 0) return;
+		job->exited = 1;
+		job->status = WIFEXITED(wait_status) ? WEXITSTATUS(wait_status) : 1;
+	}
+	size_t hdr_len = 0, out_len = 0;
+	unsigned char *hdr = NULL, *out = NULL;
+	char *final_url = NULL;
+	int code = 0;
+	if (job->status == 0) {
+		char *space = strrchr(job->record, ' ');
+		if (space && space[1]) {
+			*space = 0;
+			code = atoi(space + 1);
+			final_url = job->record;
+			hdr = fetch_read(job->hdr_tmp, &hdr_len);
+			out = fetch_read(job->out_tmp, &out_len);
+		}
+	}
+	if (!final_url || !fetch_http_url(final_url) || !hdr || !out || code < 100) {
+		free(hdr); free(out);
+		promise_settle(job->promise, PROMISE_REJECTED, mkcstr("fetch failed"));
+		fetch_job_drop(job);
+		return;
+	}
+	p64 res = json_object();
+	obj_put(res, mkcstr("ok"), var_to_any(code >= 200 && code <= 299));
+	obj_put(res, mkcstr("status"), any_to_dec(code, 0));
+	obj_put(res, mkcstr("url"), mkutf8((const unsigned char *)final_url, strlen(final_url)));
+	obj_put(res, mkcstr("body"), mkutf8(out, out_len));
+	obj_put(res, mkcstr("headers"), fetch_headers(hdr, hdr_len));
+	free(hdr); free(out);
+	promise_settle(job->promise, PROMISE_FULFILLED, sub_to_any(res));
+	fetch_job_drop(job);
+}
+
+static i64 net_fetch (i64 arc, p64 arv, p64 art) {
+	(void)art;
+	i64 reason = mkcstr("fetch failed");
+	if (arc < 1 || !any_is_str(arv[0])) return promise_reject_now(reason);
+	char *url = str_to_utf8(arv[0], NULL);
+	if (!url || !fetch_http_url(url)) { free(url); return promise_reject_now(reason); }
+
+	char *method = NULL;
+	char *body = NULL;
+	size_t body_len = 0;
+	i64 headers = IS_NIL;
+	if (arc > 1 && arv[1] != IS_NIL) {
+		if (!any_is_sub(arv[1])) { free(url); return promise_reject_now(reason); }
+		i64 method_v = obj_field(arv[1], "method");
+		if (method_v != IS_NIL) {
+			method = str_to_utf8(method_v, NULL);
+			if (!method || !method[0]) { free(url); free(method); return promise_reject_now(reason); }
+		}
+		i64 body_v = obj_field(arv[1], "body");
+		if (body_v != IS_NIL) {
+			body = str_to_utf8(body_v, &body_len);
+			if (!body) { free(url); free(method); return promise_reject_now(reason); }
+		}
+		headers = obj_field(arv[1], "headers");
+		if (headers != IS_NIL && !any_is_sub(headers)) {
+			free(url); free(method); free(body); return promise_reject_now(reason);
+		}
+	}
+
+	fetch_job *job = calloc(1, sizeof *job);
+	if (!job) { free(url); free(method); free(body); return promise_reject_now(reason); }
+	job->pipe_fd = -1;
+	snprintf(job->body_tmp, sizeof job->body_tmp, "/tmp/ally-fetch-body-XXXXXX");
+	snprintf(job->out_tmp, sizeof job->out_tmp, "/tmp/ally-fetch-out-XXXXXX");
+	snprintf(job->hdr_tmp, sizeof job->hdr_tmp, "/tmp/ally-fetch-hdr-XXXXXX");
+	int body_fd = mkstemp(job->body_tmp);
+	int out_fd = mkstemp(job->out_tmp);
+	int hdr_fd = mkstemp(job->hdr_tmp);
+	if (body_fd < 0 || out_fd < 0 || hdr_fd < 0) {
+		if (body_fd >= 0) { close(body_fd); unlink(job->body_tmp); }
+		if (out_fd >= 0) { close(out_fd); unlink(job->out_tmp); }
+		if (hdr_fd >= 0) { close(hdr_fd); unlink(job->hdr_tmp); }
+		free(job); free(url); free(method); free(body);
+		return promise_reject_now(reason);
+	}
+	if (body && body_len && write(body_fd, body, body_len) != (ssize_t)body_len) {
+		close(body_fd); close(out_fd); close(hdr_fd);
+		unlink(job->body_tmp); unlink(job->out_tmp); unlink(job->hdr_tmp);
+		free(job); free(url); free(method); free(body);
+		return promise_reject_now(reason);
+	}
+	close(body_fd); close(out_fd); close(hdr_fd);
+
+	job->header_args = calloc(64, sizeof(char *));
+	if (headers != IS_NIL) {
+		p64 hobj = any_to_obj(headers, 0);
+		i64 n = len_to_get(hobj, i64);
+		p64 mem = mem_to_get(hobj, p64), keys = sub_keys(mem);
+		for (i64 i = 0; i < n && job->header_count < 32; i++) {
+			if (!any_is_str(key_raw(keys[i])) || !any_is_str(mem[i])) continue;
+			char *k = str_to_utf8(key_raw(keys[i]), NULL);
+			char *v = str_to_utf8(mem[i], NULL);
+			if (!k || !v) { free(k); free(v); continue; }
+			size_t len = strlen(k) + 2 + strlen(v) + 1;
+			char *line = malloc(len);
+			snprintf(line, len, "%s: %s", k, v);
+			job->header_args[job->header_count++] = line;
+			free(k); free(v);
+		}
+	}
+
+	char data_arg[64];
+	snprintf(data_arg, sizeof data_arg, "@%s", job->body_tmp);
+	char *argv[96];
+	int argc_curl = 0;
+	argv[argc_curl++] = "/usr/bin/curl";
+	argv[argc_curl++] = "-q";
+	argv[argc_curl++] = "--globoff";
+	argv[argc_curl++] = "--silent";
+	argv[argc_curl++] = "--show-error";
+	argv[argc_curl++] = "--location";
+	argv[argc_curl++] = "--proto";
+	argv[argc_curl++] = "=http,https";
+	argv[argc_curl++] = "--proto-redir";
+	argv[argc_curl++] = "=http,https";
+	argv[argc_curl++] = "--max-redirs";
+	argv[argc_curl++] = "10";
+	argv[argc_curl++] = "--connect-timeout";
+	argv[argc_curl++] = "10";
+	argv[argc_curl++] = "--max-time";
+	argv[argc_curl++] = "30";
+	argv[argc_curl++] = "--max-filesize";
+	argv[argc_curl++] = "16777216";
+	argv[argc_curl++] = "--disallow-username-in-url";
+	argv[argc_curl++] = "--tlsv1.2";
+	argv[argc_curl++] = "-D";
+	argv[argc_curl++] = job->hdr_tmp;
+	argv[argc_curl++] = "--output";
+	argv[argc_curl++] = job->out_tmp;
+	argv[argc_curl++] = "--write-out";
+	argv[argc_curl++] = "%{url_effective} %{http_code}";
+	if (method) {
+		argv[argc_curl++] = "-X";
+		argv[argc_curl++] = method;
+	}
+	if (body) {
+		argv[argc_curl++] = "--data-binary";
+		argv[argc_curl++] = data_arg;
+	}
+	for (int i = 0; i < job->header_count; i++) {
+		argv[argc_curl++] = "-H";
+		argv[argc_curl++] = job->header_args[i];
+	}
+	argv[argc_curl++] = "--url";
+	argv[argc_curl++] = url;
+	argv[argc_curl] = NULL;
+
+	int outpipe[2];
+	int ok = pipe(outpipe) == 0;
+	posix_spawn_file_actions_t actions;
+	posix_spawn_file_actions_init(&actions);
+	posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+	if (ok) posix_spawn_file_actions_adddup2(&actions, outpipe[1], 1);
+	posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
+	if (ok) posix_spawn_file_actions_addclose(&actions, outpipe[0]);
+	pid_t pid = 0;
+	int spawned = ok && posix_spawn(&pid, argv[0], &actions, NULL, argv, environ) == 0;
+	posix_spawn_file_actions_destroy(&actions);
+	if (ok) close(outpipe[1]);
+	free(url); free(method); free(body);
+	if (!spawned) {
+		if (ok) close(outpipe[0]);
+		for (int i = 0; i < job->header_count; i++) free(job->header_args[i]);
+		free(job->header_args);
+		unlink(job->body_tmp); unlink(job->out_tmp); unlink(job->hdr_tmp);
+		free(job);
+		return promise_reject_now(reason);
+	}
+
+	job->pid = pid;
+	job->status = 1;
+	job->pipe_fd = outpipe[0];
+	fcntl(job->pipe_fd, F_SETFL, O_NONBLOCK);
+	job->promise = promise_make();
+	job->link = jobs;
+	jobs = job;
+	i64 promise = job->promise;
+	if (!loop_ensure()) {
+		promise_settle(promise, PROMISE_REJECTED, reason);
+		fetch_job_drop(job);
+		return promise;
+	}
+	struct kevent ev[2];
+	EV_SET(&ev[0], (uintptr_t)job->pipe_fd, EVFILT_READ, EV_ADD, 0, 0, NULL);
+	EV_SET(&ev[1], (uintptr_t)job->pid, EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, NULL);
+	if (kevent(loop_kq, ev, 2, NULL, 0, NULL) < 0) {
+		kill(job->pid, SIGKILL);
+		waitpid(job->pid, NULL, 0);
+		promise_settle(promise, PROMISE_REJECTED, reason);
+		fetch_job_drop(job);
+		return promise;
+	}
+	return promise;
+}
+
+#define SERVE_HEADER_MAX 65536
+#define SERVE_BODY_MAX 16777216
+
+typedef struct serve_conn serve_conn;
+struct serve_conn {
+	int fd;
+	unsigned char *in, *out;
+	size_t in_len, in_cap, out_len, out_cap, out_off;
+	int keep, waiting;
+	i64 pending;
+	serve_conn *wait_link;
+};
+
+static serve_conn *serve_waits = NULL;
+
+static i64 serve_handler = 0, serve_on_error = 0, serve_on_listen = 0;
+static char serve_host[256];
+static int serve_port = 8000;
+static int serve_threw = 0;
+
+static void serve_fail (void) {
+	ally_throw(mkcstr("serve failed"));
+}
+
+static int serve_nonblock (int fd) {
+	int flags = fcntl(fd, F_GETFL, 0);
+	return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+static int serve_grow (unsigned char **buf, size_t *cap, size_t need) {
+	if (need <= *cap) return 1;
+	size_t next = *cap ? *cap : 4096;
+	while (next < need) next *= 2;
+	unsigned char *grown = realloc(*buf, next);
+	if (!grown) return 0;
+	*buf = grown;
+	*cap = next;
+	return 1;
+}
+
+static void serve_close (int kq, serve_conn *conn) {
+	if (!conn) return;
+	if (conn->fd >= 0) {
+		struct kevent ev;
+		EV_SET(&ev, (uintptr_t)conn->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+		kevent(kq, &ev, 1, NULL, 0, NULL);
+		EV_SET(&ev, (uintptr_t)conn->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+		kevent(kq, &ev, 1, NULL, 0, NULL);
+		close(conn->fd);
+	}
+	free(conn->in);
+	free(conn->out);
+	free(conn);
+}
+
+static const char *serve_status_text (int status) {
+	switch (status) {
+		case 201: return "Created";
+		case 204: return "No Content";
+		case 400: return "Bad Request";
+		case 404: return "Not Found";
+		case 405: return "Method Not Allowed";
+		case 413: return "Payload Too Large";
+		case 500: return "Internal Server Error";
+		default: return status >= 200 && status < 300 ? "OK" : "Error";
+	}
+}
+
+static int serve_header_eq (const char *name, size_t nlen, const char *want) {
+	size_t i = 0;
+	for (; i < nlen && want[i]; i++) {
+		if (tolower((unsigned char)name[i]) != (unsigned char)want[i]) return 0;
+	}
+	return i == nlen && want[i] == 0;
+}
+
+static i64 serve_invoke (i64 fun, i64 argc, p64 argv) {
+	serve_threw = 0;
+	p64 obj = any_to_obj(fun, 0);
+	x64 native = fun_to_get(obj, x64);
+	argv = ally_call_slot(argc, argv);
+	j64 jmp, *prev = ally_jmp;
+	ally_jmp = &jmp;
+	i64 result = IS_NIL;
+	if (ally_setjmp(jmp) == 0) result = native(argc, argv, obj);
+	else {
+		serve_threw = 1;
+		result = ally_err;
+	}
+	ally_jmp = prev;
+	return result;
+}
+
+static int serve_out (serve_conn *conn, const void *data, size_t n) {
+	if (!serve_grow(&conn->out, &conn->out_cap, conn->out_len + n)) return 0;
+	memcpy(conn->out + conn->out_len, data, n);
+	conn->out_len += n;
+	return 1;
+}
+
+static int serve_outs (serve_conn *conn, const char *text) {
+	return serve_out(conn, text, strlen(text));
+}
+
+static unsigned char *serve_headers_end (unsigned char *buf, size_t len) {
+	for (size_t i = 0; i + 3 < len; i++) {
+		if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') return buf + i + 4;
+	}
+	for (size_t i = 0; i + 1 < len; i++) {
+		if (buf[i] == '\n' && buf[i + 1] == '\n') return buf + i + 2;
+	}
+	return NULL;
+}
+
+static int serve_parse_request (serve_conn *conn, i64 *req_out, size_t *used_out, int *status_out) {
+	unsigned char *end = serve_headers_end(conn->in, conn->in_len);
+	if (!end) {
+		if (conn->in_len > SERVE_HEADER_MAX) { *status_out = 413; return -1; }
+		return 0;
+	}
+	size_t header_len = (size_t)(end - conn->in);
+	if (header_len > SERVE_HEADER_MAX) { *status_out = 413; return -1; }
+
+	char *line = (char *)conn->in;
+	char *line_end = memchr(line, '\n', header_len);
+	if (!line_end) { *status_out = 400; return -1; }
+	size_t line_len = (size_t)(line_end - line);
+	if (line_len && line[line_len - 1] == '\r') line_len--;
+	char *sp1 = memchr(line, ' ', line_len);
+	if (!sp1) { *status_out = 400; return -1; }
+	char *sp2 = memchr(sp1 + 1, ' ', line_len - (size_t)(sp1 + 1 - line));
+	if (!sp2) { *status_out = 400; return -1; }
+	size_t method_len = (size_t)(sp1 - line);
+	size_t path_len = (size_t)(sp2 - sp1 - 1);
+	if (!method_len || !path_len) { *status_out = 400; return -1; }
+
+	int http11 = line_len >= 8 && memcmp(sp2 + 1, "HTTP/1.1", 8) == 0;
+	int keep = http11;
+	size_t content_length = 0;
+	int saw_length = 0;
+	char host[256];
+	host[0] = 0;
+	p64 headers = json_object();
+	char *cur = line_end + 1;
+	char *hdr_stop = (char *)end;
+	while (cur < hdr_stop) {
+		char *nl = memchr(cur, '\n', (size_t)(hdr_stop - cur));
+		if (!nl) break;
+		size_t n = (size_t)(nl - cur);
+		if (n && cur[n - 1] == '\r') n--;
+		if (n == 0) break;
+		char *colon = memchr(cur, ':', n);
+		if (colon && colon > cur) {
+			size_t nlen = (size_t)(colon - cur);
+			char *val = colon + 1;
+			size_t vlen = n - nlen - 1;
+			while (vlen && (*val == ' ' || *val == '\t')) { val++; vlen--; }
+			if (serve_header_eq(cur, nlen, "content-length")) {
+				content_length = 0;
+				for (size_t i = 0; i < vlen; i++) {
+					if (val[i] < '0' || val[i] > '9') { *status_out = 400; return -1; }
+					content_length = content_length * 10 + (size_t)(val[i] - '0');
+					if (content_length > SERVE_BODY_MAX) { *status_out = 413; return -1; }
+				}
+				saw_length = 1;
+			} else if (serve_header_eq(cur, nlen, "transfer-encoding")) {
+				*status_out = 400; return -1;
+			} else if (serve_header_eq(cur, nlen, "connection")) {
+				if (vlen == 5 && strncasecmp(val, "close", 5) == 0) keep = 0;
+				if (vlen == 10 && strncasecmp(val, "keep-alive", 10) == 0) keep = 1;
+			} else if (serve_header_eq(cur, nlen, "host") && vlen && vlen < sizeof host) {
+				memcpy(host, val, vlen);
+				host[vlen] = 0;
+			}
+			char *name = malloc(nlen + 1);
+			if (!name) { *status_out = 500; return -1; }
+			memcpy(name, cur, nlen);
+			name[nlen] = 0;
+			for (char *p = name; *p; p++) *p = (char)tolower((unsigned char)*p);
+			obj_put(headers, mkcstr(name), mkutf8((const unsigned char *)val, vlen));
+			free(name);
+		}
+		cur = nl + 1;
+	}
+	if (!saw_length) content_length = 0;
+	if (conn->in_len < header_len + content_length) return 0;
+
+	p64 req = json_object();
+	obj_put(req, mkcstr("method"), mkutf8((const unsigned char *)line, method_len));
+	obj_put(req, mkcstr("path"), mkutf8((const unsigned char *)sp1 + 1, path_len));
+	char url[1024];
+	const char *authority = host[0] ? host : serve_host;
+	snprintf(url, sizeof url, "http://%s%.*s", authority, (int)path_len, sp1 + 1);
+	if (!host[0] && !strchr(serve_host, ':')) {
+		snprintf(url, sizeof url, "http://%s:%d%.*s", serve_host, serve_port, (int)path_len, sp1 + 1);
+	}
+	obj_put(req, mkcstr("url"), mkcstr(url));
+	obj_put(req, mkcstr("headers"), sub_to_any(headers));
+	obj_put(req, mkcstr("body"), mkutf8(conn->in + header_len, content_length));
+	conn->keep = keep;
+	*req_out = sub_to_any(req);
+	*used_out = header_len + content_length;
+	return 1;
+}
+
+static int serve_write_response (serve_conn *conn, int status, i64 headers, const unsigned char *body, size_t body_len) {
+	char head[128];
+	int n = snprintf(head, sizeof head, "HTTP/1.1 %d %s\r\n", status, serve_status_text(status));
+	conn->out_len = 0;
+	conn->out_off = 0;
+	if (n < 0 || !serve_out(conn, head, (size_t)n)) return 0;
+	int saw_type = 0, saw_length = 0, saw_connection = 0;
+	if (any_is_sub(headers)) {
+		p64 hobj = any_to_obj(headers, 0);
+		i64 count = len_to_get(hobj, i64);
+		p64 mem = mem_to_get(hobj, p64), keys = sub_keys(mem);
+		for (i64 i = 0; i < count; i++) {
+			if (!any_is_str(key_raw(keys[i])) || !any_is_str(mem[i])) continue;
+			char *k = str_to_utf8(key_raw(keys[i]), NULL);
+			char *v = str_to_utf8(mem[i], NULL);
+			if (!k || !v) { free(k); free(v); continue; }
+			if (serve_header_eq(k, strlen(k), "content-type")) saw_type = 1;
+			if (serve_header_eq(k, strlen(k), "content-length")) saw_length = 1;
+			if (serve_header_eq(k, strlen(k), "connection")) saw_connection = 1;
+			int ok = serve_outs(conn, k) && serve_outs(conn, ": ") && serve_outs(conn, v) && serve_outs(conn, "\r\n");
+			free(k); free(v);
+			if (!ok) return 0;
+		}
+	}
+	if (!saw_type && !serve_outs(conn, "Content-Type: text/plain; charset=utf-8\r\n")) return 0;
+	if (!saw_length) {
+		char len[64];
+		snprintf(len, sizeof len, "Content-Length: %zu\r\n", body_len);
+		if (!serve_outs(conn, len)) return 0;
+	}
+	if (!saw_connection && !serve_outs(conn, conn->keep ? "Connection: keep-alive\r\n" : "Connection: close\r\n")) return 0;
+	if (!serve_outs(conn, "\r\n")) return 0;
+	return body_len == 0 || serve_out(conn, body, body_len);
+}
+
+static int serve_reply (serve_conn *conn, i64 result, int threw) {
+	int status = 200;
+	i64 headers = IS_NIL;
+	unsigned char *body = NULL;
+	size_t body_len = 0;
+	int owned = 0;
+	if (threw) {
+		if (serve_on_error) {
+			i64 args[1] = {result};
+			result = serve_invoke(serve_on_error, 1, args);
+			threw = serve_threw;
+		}
+		if (threw) {
+			status = 500;
+			body = (unsigned char *)"Internal Server Error";
+			body_len = 21;
+		}
+	}
+	if (!threw) {
+		if (any_is_str(result)) {
+			char *text = str_to_utf8(result, &body_len);
+			body = (unsigned char *)text;
+			owned = 1;
+		} else if (any_is_sub(result)) {
+			i64 status_v = obj_field(result, "status");
+			if (status_v != IS_NIL && !any_is_nan(status_v)) status = (int)any_to_f64(status_v);
+			if (status < 100 || status > 999) status = 200;
+			headers = obj_field(result, "headers");
+			i64 body_v = obj_field(result, "body");
+			if (any_is_str(body_v)) {
+				body = (unsigned char *)str_to_utf8(body_v, &body_len);
+				owned = 1;
+			} else if (body_v != IS_NIL) {
+				status = 500;
+				body = (unsigned char *)"Internal Server Error";
+				body_len = 21;
+			}
+		} else if (result == IS_NIL) {
+			body = (unsigned char *)"";
+		} else {
+			status = 500;
+			body = (unsigned char *)"Internal Server Error";
+			body_len = 21;
+		}
+	}
+	int ok = serve_write_response(conn, status, headers, body ? body : (unsigned char *)"", body_len);
+	if (owned) free(body);
+	return ok;
+}
+
+static int serve_flush (int kq, serve_conn *conn) {
+	while (conn->out_off < conn->out_len) {
+		ssize_t n = send(conn->fd, conn->out + conn->out_off, conn->out_len - conn->out_off, 0);
+		if (n > 0) { conn->out_off += (size_t)n; continue; }
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			struct kevent ev;
+			EV_SET(&ev, (uintptr_t)conn->fd, EVFILT_WRITE, EV_ADD, 0, 0, conn);
+			kevent(kq, &ev, 1, NULL, 0, NULL);
+			return 1;
+		}
+		return 0;
+	}
+	struct kevent ev;
+	EV_SET(&ev, (uintptr_t)conn->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+	kevent(kq, &ev, 1, NULL, 0, NULL);
+	if (!conn->keep) return 0;
+	conn->out_len = conn->out_off = 0;
+	return 1;
+}
+
+static int serve_consume (int kq, serve_conn *conn) {
+	for (;;) {
+		i64 req = IS_NIL;
+		size_t used = 0;
+		int status = 400;
+		int parsed = serve_parse_request(conn, &req, &used, &status);
+		if (parsed == 0) return 1;
+		if (parsed < 0) {
+			conn->keep = 0;
+			if (!serve_write_response(conn, status, IS_NIL, (const unsigned char *)serve_status_text(status), strlen(serve_status_text(status)))) return 0;
+			return serve_flush(kq, conn);
+		}
+		i64 args[1] = {req};
+		i64 result = serve_invoke(serve_handler, 1, args);
+		promise_state *held = promise_find(result);
+		if (!serve_threw && held && held->status == PROMISE_PENDING) {
+			held->handled = 1;
+			conn->pending = result;
+			conn->waiting = 1;
+			conn->wait_link = serve_waits;
+			serve_waits = conn;
+			if (used < conn->in_len) memmove(conn->in, conn->in + used, conn->in_len - used);
+			conn->in_len -= used;
+			return 1;
+		}
+		if (!serve_threw && held) {
+			held->handled = 1;
+			if (held->status == PROMISE_REJECTED) {
+				result = held->value;
+				serve_threw = 1;
+			} else result = held->value;
+		}
+		if (!serve_reply(conn, result, serve_threw)) return 0;
+		if (used < conn->in_len) memmove(conn->in, conn->in + used, conn->in_len - used);
+		conn->in_len -= used;
+		if (!serve_flush(kq, conn)) return 0;
+		if (conn->out_off < conn->out_len) return 1;
+		if (!conn->keep) return 0;
+		if (conn->in_len == 0) return 1;
+	}
+}
+
+static int serve_listen (const char *host, int port) {
+	char port_text[16];
+	snprintf(port_text, sizeof port_text, "%d", port);
+	struct addrinfo hints, *info = NULL;
+	memset(&hints, 0, sizeof hints);
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_STREAM;
+	hints.ai_flags = AI_PASSIVE;
+	if (getaddrinfo(host, port_text, &hints, &info) != 0) return -1;
+	int fd = -1;
+	for (struct addrinfo *it = info; it; it = it->ai_next) {
+		fd = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
+		if (fd < 0) continue;
+		int yes = 1;
+		setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+		if (bind(fd, it->ai_addr, it->ai_addrlen) == 0 && listen(fd, 128) == 0) break;
+		close(fd);
+		fd = -1;
+	}
+	freeaddrinfo(info);
+	if (fd < 0 || !serve_nonblock(fd)) {
+		if (fd >= 0) close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static void loop_step (int timeout_ms) {
+	if (!loop_ensure()) return;
+	struct kevent events[32];
+	struct timespec ts, *tsp = NULL;
+	if (timeout_ms >= 0) {
+		ts.tv_sec = timeout_ms / 1000;
+		ts.tv_nsec = (timeout_ms % 1000) * 1000000L;
+		tsp = &ts;
+	}
+	int n = kevent(loop_kq, NULL, 0, events, 32, tsp);
+	if (n < 0) return;
+	struct kevent ev;
+	for (int i = 0; i < n; i++) {
+		fetch_job *job = NULL;
+		if (events[i].filter == EVFILT_PROC) job = fetch_job_by_pid((pid_t)events[i].ident);
+		else if (events[i].filter == EVFILT_READ) job = fetch_job_by_pipe((int)events[i].ident);
+		if (job) {
+			if (events[i].filter == EVFILT_READ) fetch_job_read(job);
+			fetch_job_finish(job);
+			continue;
+		}
+		if (loop_listen_fd >= 0 && (int)events[i].ident == loop_listen_fd) {
+			for (;;) {
+				int cfd = accept(loop_listen_fd, NULL, NULL);
+				if (cfd < 0) break;
+				int nosig = 1;
+				setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof nosig);
+				if (!serve_nonblock(cfd)) { close(cfd); continue; }
+				serve_conn *conn = calloc(1, sizeof *conn);
+				if (!conn) { close(cfd); continue; }
+				conn->fd = cfd;
+				conn->keep = 1;
+				EV_SET(&ev, (uintptr_t)cfd, EVFILT_READ, EV_ADD, 0, 0, conn);
+				if (kevent(loop_kq, &ev, 1, NULL, 0, NULL) < 0) serve_close(loop_kq, conn);
+			}
+			continue;
+		}
+		serve_conn *conn = events[i].udata;
+		if (!conn) continue;
+		if (conn->waiting) continue;
+		if (events[i].filter == EVFILT_WRITE) {
+			if (!serve_flush(loop_kq, conn) || (!conn->keep && conn->out_off >= conn->out_len)) serve_close(loop_kq, conn);
+			else if (conn->keep && conn->in_len && conn->out_off >= conn->out_len && !serve_consume(loop_kq, conn)) serve_close(loop_kq, conn);
+			continue;
+		}
+		unsigned char tmp[8192];
+		int dead = 0;
+		for (;;) {
+			ssize_t got = recv(conn->fd, tmp, sizeof tmp, 0);
+			if (got > 0) {
+				if (!serve_grow(&conn->in, &conn->in_cap, conn->in_len + (size_t)got + 1)) { dead = 1; break; }
+				memcpy(conn->in + conn->in_len, tmp, (size_t)got);
+				conn->in_len += (size_t)got;
+				continue;
+			}
+			if (got == 0) dead = 1;
+			else if (errno != EAGAIN && errno != EWOULDBLOCK) dead = 1;
+			break;
+		}
+		if (!dead && conn->out_off >= conn->out_len && !serve_consume(loop_kq, conn)) dead = 1;
+		if (dead || (events[i].flags & EV_EOF)) serve_close(loop_kq, conn);
+	}
+}
+
+void ally_loop_drain (void) {
+	promise_flush();
+	while (jobs || tasks || resume_head || fibers_pending()) {
+		loop_step(jobs ? -1 : 0);
+		promise_flush();
+		if (!jobs && !tasks && !resume_head && !fibers_pending()) break;
+		if (!jobs && fibers_pending() && !tasks && !resume_head) break;
+	}
+	for (promise_state *p = promises; p; p = p->link) {
+		if (p->status == PROMISE_REJECTED && !p->handled) ally_throw(p->value);
+	}
+}
+
+static i64 net_serve (i64 arc, p64 arv, p64 art) {
+	(void)art;
+	i64 options = IS_NIL;
+	serve_handler = 0;
+	serve_on_error = 0;
+	serve_on_listen = 0;
+	if (arc >= 1 && any_is_fun(arv[0])) {
+		serve_handler = arv[0];
+		if (arc >= 2) options = arv[1];
+	} else if (arc >= 1 && any_is_sub(arv[0])) {
+		options = arv[0];
+		serve_handler = obj_field(options, "handler");
+		if (arc >= 2 && any_is_fun(arv[1])) serve_handler = arv[1];
+	} else if (arc >= 2 && any_is_fun(arv[1])) {
+		options = arv[0];
+		serve_handler = arv[1];
+	}
+	if (!any_is_fun(serve_handler)) serve_fail();
+	if (options != IS_NIL && !any_is_sub(options) && !any_is_fun(arv[0])) serve_fail();
+
+	snprintf(serve_host, sizeof serve_host, "0.0.0.0");
+	serve_port = 8000;
+	if (any_is_sub(options)) {
+		i64 host_v = obj_field(options, "hostname");
+		if (host_v != IS_NIL) {
+			char *host = str_to_utf8(host_v, NULL);
+			if (!host || !host[0] || strlen(host) >= sizeof serve_host) { free(host); serve_fail(); }
+			snprintf(serve_host, sizeof serve_host, "%s", host);
+			free(host);
+		}
+		i64 port_v = obj_field(options, "port");
+		if (port_v != IS_NIL) {
+			if (any_is_nan(port_v)) serve_fail();
+			serve_port = (int)any_to_f64(port_v);
+			if (serve_port < 0 || serve_port > 65535) serve_fail();
+		}
+		serve_on_listen = obj_field(options, "onListen");
+		serve_on_error = obj_field(options, "onError");
+		if (serve_on_listen != IS_NIL && !any_is_fun(serve_on_listen)) serve_fail();
+		if (serve_on_error != IS_NIL && !any_is_fun(serve_on_error)) serve_fail();
+		if (serve_on_listen == IS_NIL) serve_on_listen = 0;
+		if (serve_on_error == IS_NIL) serve_on_error = 0;
+	}
+
+	signal(SIGPIPE, SIG_IGN);
+	int listen_fd = serve_listen(serve_host, serve_port);
+	if (listen_fd < 0) serve_fail();
+	struct sockaddr_storage bound;
+	socklen_t bound_len = sizeof bound;
+	if (getsockname(listen_fd, (struct sockaddr *)&bound, &bound_len) == 0) {
+		if (bound.ss_family == AF_INET) serve_port = ntohs(((struct sockaddr_in *)&bound)->sin_port);
+		if (bound.ss_family == AF_INET6) serve_port = ntohs(((struct sockaddr_in6 *)&bound)->sin6_port);
+	}
+
+	if (serve_on_listen) {
+		p64 info = json_object();
+		obj_put(info, mkcstr("hostname"), mkcstr(serve_host));
+		obj_put(info, mkcstr("port"), any_to_dec(serve_port, 0));
+		i64 args[1] = {sub_to_any(info)};
+		serve_invoke(serve_on_listen, 1, args);
+	} else {
+		fprintf(stderr, "Listening on http://%s:%d/\n", serve_host, serve_port);
+	}
+
+	if (!loop_ensure()) { close(listen_fd); serve_fail(); }
+	loop_listen_fd = listen_fd;
+	struct kevent ev;
+	EV_SET(&ev, (uintptr_t)listen_fd, EVFILT_READ, EV_ADD, 0, 0, NULL);
+	if (kevent(loop_kq, &ev, 1, NULL, 0, NULL) < 0) { close(listen_fd); serve_fail(); }
+
+	for (;;) {
+		loop_step(-1);
+		promise_flush();
+		serve_conn **link = &serve_waits;
+		while (*link) {
+			serve_conn *conn = *link;
+			promise_state *held = promise_find(conn->pending);
+			if (held && held->status == PROMISE_PENDING) {
+				link = &conn->wait_link;
+				continue;
+			}
+			*link = conn->wait_link;
+			conn->waiting = 0;
+			i64 result = conn->pending;
+			int threw = 0;
+			if (held) {
+				held->handled = 1;
+				result = held->value;
+				threw = held->status == PROMISE_REJECTED;
+			}
+			if (!serve_reply(conn, result, threw) || !serve_flush(loop_kq, conn)) serve_close(loop_kq, conn);
+			else if (conn->keep && conn->in_len && conn->out_off >= conn->out_len && !serve_consume(loop_kq, conn)) serve_close(loop_kq, conn);
+			else if (!conn->keep && conn->out_off >= conn->out_len) serve_close(loop_kq, conn);
+		}
+	}
+	return IS_NIL;
+}
+
 i64 mod_net (void) {
 	static i64 module = 0;
 	if (module) return module;
-	static const char *names[] = {"stringify", "parse"};
-	static x64 natives[] = {net_stringify, net_parse};
-	module = mod_object(2, names, natives);
+	static const char *names[] = {"stringify", "parse", "fetch", "serve"};
+	static x64 natives[] = {net_stringify, net_parse, net_fetch, net_serve};
+	module = mod_object(4, names, natives);
 	return module;
 }
 

@@ -1,0 +1,15 @@
+import sys as {console}
+
+fun outer {
+	fun inner {
+		yield 9
+	}
+	console.print('outer')
+	return inner
+}
+
+var make = outer()
+console.print('made')
+for var x of make() {
+	console.print(x)
+}

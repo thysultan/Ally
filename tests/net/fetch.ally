@@ -1,0 +1,34 @@
+import sys as {console}
+import net as {fetch, parse}
+import net as net
+
+console.print('start')
+
+fetch('file:///tmp/local.ally').catch(fun (e) {
+	console.print('caught')
+})
+
+fetch(1).catch(fun (e) {
+	console.print('caught')
+})
+
+fetch('http://127.0.0.1:18780/data.json').then(fun (got) {
+	console.print(got.ok, got.status, parse(got.body).n)
+	console.print(got.headers['content-type'])
+	return fetch('http://127.0.0.1:18780/missing.ally')
+}).then(fun (missing) {
+	console.print(missing.ok, missing.status)
+	return fetch('http://127.0.0.1:18780/echo', {method: 'POST', body: 'hi', headers: {Accept: 'text/plain'}})
+}).then(fun (posted) {
+	console.print(posted.ok, posted.body)
+	return fetch('https://127.0.0.1:18781/data.json')
+}).then(fun (secure) {
+	console.print(secure.ok, parse(secure.body).n)
+	return net.fetch('http://127.0.0.1:18780/data.json')
+}).then(fun (got) {
+	return got.status
+}).then(fun (status) {
+	console.print(status)
+})
+
+console.print('after')

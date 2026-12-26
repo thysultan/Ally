@@ -1,0 +1,16 @@
+import sys as {console}
+
+fun nums {
+	console.print('run')
+	yield 1
+	console.print('again')
+	yield 2
+}
+
+console.print('before')
+var g = nums()
+console.print('called')
+for var x of g {
+	console.print(x)
+}
+console.print('done')

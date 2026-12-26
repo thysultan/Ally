@@ -103,6 +103,10 @@ static Text *compile_children_prologue (int64_t value, Node *child, int64_t stac
 static Text *compile_children_epilogue (int64_t value, Node *child);
 static Text *compile_children_iterator (int64_t value, Node *child, int64_t stack);
 static Text *compile_children_dispatch (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+static int awaits_in (Node *node, int skip_functions);
+static int node_awaits (Node *node);
+static int yields_in (Node *node, int skip_functions);
+static int node_yields (Node *node);
 static int frame_escapes (Node *node);
 static int frame_on_stack (int64_t kind, Node *child);
 static Text *compile_children_allocate (int64_t value, Node *child, int64_t index, int on_stack);
@@ -202,6 +206,7 @@ static Text *compile_typed (Node *fn, Node *expr, int64_t name);
 
 /* The body of main, kept for compile_part */
 static Text *state_body;
+static int state_await;
 
 /* the position object literals give each key, when they all give it the same one, which fast copies
    take as a constant once a check before them finds it learned */
@@ -243,6 +248,7 @@ Text *compile_program (int64_t value, Node *child, Node *frame, int64_t stack, i
 	Text *body = compile_dispatch(value, child, NULL, stack, index);
 	state_count += node_req(child)->count;
 	state_body = body;
+	state_await = awaits_in(child, 1);
 	return compile_assemble(body);
 }
 
@@ -711,6 +717,27 @@ static Text *compile_function_iterator (int64_t value, Node *child, Node *frame,
 	if (!state_try) put(&head, local_registers);
 	put(&head, "do{");
 	put_text(&head, finish(&buf));
+	if (node_yields(child) || node_awaits(child)) {
+		int yields = node_yields(child);
+		Buf wrap = buf_new();
+		put(&wrap, "static i64 fun");
+		put_i64(&wrap, name);
+		put(&wrap, yields ? "_g(i64,p64,p64);\nstatic i64 fun" : "_a(i64,p64,p64);\nstatic i64 fun");
+		put_i64(&wrap, name);
+		put(&wrap, yields ? "(i64 arc,p64 arv,p64 art){return ally_gen(fun" : "(i64 arc,p64 arv,p64 art){return ally_async(fun");
+		put_i64(&wrap, name);
+		put(&wrap, yields ? "_g,arc,arv,art);}\nstatic i64 fun" : "_a,arc,arv,art);}\nstatic i64 fun");
+		put_i64(&wrap, name);
+		put(&wrap, yields ? "_g" : "_a");
+		Text *inner = finish(&head);
+		size_t i = 0;
+		while (i < inner->length && inner->units[i] != '(') i++;
+		for (; i < inner->length; i++) {
+			char one[2] = {(char)inner->units[i], 0};
+			put(&wrap, one);
+		}
+		head = wrap;
+	}
 	if (direct) {
 		const char *entry[2] = {"", "_r"};
 		for (int raw = 0; raw < 2; raw++) {
@@ -1018,6 +1045,38 @@ static int frame_escapes_inside (Node *node) {
 		}
 	}
 	return 0;
+}
+
+static int awaits_in (Node *node, int skip_functions) {
+	if (!node) return 0;
+	if (skip_functions && node->token == token_literal && node->value == token_function) return 0;
+	if (node->token == token_await || node->value == token_await || node->props == token_await) return 1;
+	if (node->child_kind == CHILD_NODES && node->child.nodes) {
+		for (size_t i = 0; i < node->child.nodes->length; i++) {
+			if (awaits_in(node->child.nodes->items[i], 1)) return 1;
+		}
+	}
+	return 0;
+}
+
+static int node_awaits (Node *node) {
+	return awaits_in(node, 0);
+}
+
+static int yields_in (Node *node, int skip_functions) {
+	if (!node) return 0;
+	if (skip_functions && node->token == token_literal && node->value == token_function) return 0;
+	if (node->token == token_yield || node->value == token_yield || node->props == token_yield) return 1;
+	if (node->child_kind == CHILD_NODES && node->child.nodes) {
+		for (size_t i = 0; i < node->child.nodes->length; i++) {
+			if (yields_in(node->child.nodes->items[i], 1)) return 1;
+		}
+	}
+	return 0;
+}
+
+static int node_yields (Node *node) {
+	return yields_in(node, 0);
 }
 
 static int frame_escapes (Node *node) {
@@ -1468,7 +1527,7 @@ static int typed_expr_ok (Node *n, Node *params) {
 
 /* the returned expression when fn qualifies for a typed twin, else NULL */
 static Node *typed_body (Node *fn) {
-	if (!fn || fn->superclass || fn->child_kind != CHILD_NODES || !fn->child.nodes || fn->child.nodes->length != 2) return NULL;
+	if (!fn || fn->superclass || node_awaits(fn) || node_yields(fn) || fn->child_kind != CHILD_NODES || !fn->child.nodes || fn->child.nodes->length != 2) return NULL;
 	Node *params = fn->child.nodes->items[0], *body = fn->child.nodes->items[1];
 	if (!params || params->token != token_expression || params->props != token_parameters) return NULL;
 	if (params->child_kind != CHILD_NODES || !params->child.nodes || params->child.nodes->length > 8) return NULL;
@@ -3465,7 +3524,7 @@ static Text *compile_flt_expr (Node *n, Node *frame, int64_t stack, int64_t inde
 }
 
 static int direct_ok (Node *fn) {
-	if (!fn || fn->superclass || fn->types == token_subroutine || frame_has(fn, token_try)) return 0;
+	if (!fn || fn->superclass || fn->types == token_subroutine || frame_has(fn, token_try) || node_awaits(fn) || node_yields(fn)) return 0;
 	if (fn->child_kind != CHILD_NODES || !fn->child.nodes || fn->child.nodes->length != 2) return 0;
 	Node *params = fn->child.nodes->items[0];
 	if (!params || params->token != token_expression || params->props != token_parameters) return 0;
@@ -3539,6 +3598,12 @@ static Text *direct_arg (int64_t value, Node *arg, int64_t kind, Node *frame, in
 }
 
 static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
+	if (value == token_yield && (!child || !child->length)) {
+		Buf buf = buf_new();
+		put(&buf, "rax=null;");
+		put_text(&buf, compile_operator_epilogue(value, NULL, frame, stack, index));
+		return finish(&buf);
+	}
 	Node *callee = nodes_get(child, 0);
 	if (value == token_expression && callee && callee->token == token_method) {
 		return compile_method(callee, nodes_get(child, 1), frame, stack, index);
@@ -3847,7 +3912,7 @@ static Text *compile_operator_epilogue (int64_t value, Node *child, Node *frame,
 			put_text(&buf, compile_dispatch(value, child, frame, stack, index));
 			put(&buf, value == token_for_in
 				? "}rsi=rax;rbp=any_to_plain(rax);}if(rdi<len_to_get(rbp,i64)){rax=*pbx=key_in_obj(rbp,rdi++,rsi);}else{break;}"
-				: "}rsi=rax;rbp=any_to_plain(rax);}if(rdi<len_to_get(rbp,i64)){rax=*pbx=key_of_obj(rbp,rdi++,rsi);}else{break;}");
+				: "}rsi=rax;if(any_is_gen(rax)){rbp=(p64)1;rdi=-1;}else{rbp=any_to_plain(rax);}}if(rdi<0){if(!gen_to_step(rsi,&rax))break;*pbx=rax;}else if(rdi<len_to_get(rbp,i64)){rax=*pbx=key_of_obj(rbp,rdi++,rsi);}else{break;}");
 			return finish(&buf);
 		}
 		case token_logical_if: {
@@ -3985,8 +4050,8 @@ static Text *compile_operator_dispatch (int64_t value, Node *child, Node *frame,
 		case token_shift_logical_left: return text_ascii("rax=any_to_sll(rbx,rax);");
 		case token_shift_logical_right: return text_ascii("rax=any_to_slr(rbx,rax);");
 		case token_void: return text_ascii("rax=null;");
-		case token_yield: return text_ascii("rax=any_to_jmp(rax,1);");
-		case token_await: return text_ascii("rax=any_to_jmp(rax,0);");
+		case token_yield: return text_ascii("rax=any_to_yield(rax);");
+		case token_await: return text_ascii("rax=any_to_await(rax);");
 		case token_keyof: return text_ascii("rax=any_to_map(rax,0);");
 		case token_typeof: return text_ascii("rax=any_to_tof(rax,0);");
 		case token_sizeof: return text_ascii("rax=any_to_len(rbx,rax);");
@@ -4161,8 +4226,47 @@ static Text *compile_while_copy (int64_t value, NodeList *child, Node *frame, in
 	return finish(&buf);
 }
 
+/* Bind the current for-of value into the loop variable. The identifier compile leaves the slot in pax. */
+static Text *compile_for_of_bind (int64_t value, Node *head, Node *frame, int64_t stack, int64_t index) {
+	Buf buf = buf_new();
+	put(&buf, "{");
+	put_text(&buf, compile_dispatch(value, node_at(head, 0), frame, stack, index));
+	put(&buf, "i64 rbx=rax;p64 pbx=pax;*pbx=rax;}");
+	return finish(&buf);
+}
+
+/* Arrays keep the old length walk. Generators take a separate loop, so the array path never checks rdi.
+   Iterable setup declares its own rsi, rdi and rbp, so it stays in a nested block. */
+static Text *compile_for_of_copy (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
+	Node *head = node_req(nodes_get(child, 0));
+	Buf buf = buf_new();
+	put(&buf, "{{");
+	put_text(&buf, compile_dispatch(value, node_at(head, 1), frame, stack, index));
+	put(&buf, "}rsi=rax;}if(any_is_gen(rsi)){while(1){if(!gen_to_step(rsi,&rax))break;");
+	put_text(&buf, compile_for_of_bind(value, head, frame, stack, index));
+	put(&buf, "{");
+	Node *outer_body = loop_body;
+	loop_body = nodes_get(child, 1);
+	put_text(&buf, compile_dispatch(value, nodes_get(child, 1), frame, stack, index));
+	loop_body = outer_body;
+	put(&buf, "}");
+	put_text(&buf, compile_dispatch(value, nodes_get(child, 2), frame, stack, index));
+	put(&buf, "}}else{rbp=any_to_plain(rsi);while(1){if(rdi>=len_to_get(rbp,i64))break;rax=key_of_obj(rbp,rdi++,rsi);");
+	put_text(&buf, compile_for_of_bind(value, head, frame, stack, index));
+	put(&buf, "{");
+	loop_body = nodes_get(child, 1);
+	put_text(&buf, compile_dispatch(value, nodes_get(child, 1), frame, stack, index));
+	loop_body = outer_body;
+	put(&buf, "}");
+	put_text(&buf, compile_dispatch(value, nodes_get(child, 2), frame, stack, index));
+	put(&buf, "}}");
+	return finish(&buf);
+}
+
 /* one copy of a for loop after its prologue */
 static Text *compile_for_copy (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
+	Node *first = nodes_get(child, 0);
+	if (first && first->props == token_for_of) return compile_for_of_copy(value, child, frame, stack, index);
 	Buf buf = buf_new();
 	put(&buf, "while(1){");
 	put_text(&buf, compile_for_epilogue(value, child, frame, stack, 0));
@@ -4500,7 +4604,7 @@ static Text *compile_throw (int64_t value, NodeList *child, Node *frame, int64_t
 static void put_try_return (Buf *buf, int64_t depth) {
 	put(buf, "\n#undef return\n");
 	if (depth) {
-		put(buf, "#define return rcx=rax;longjmp(tj");
+		put(buf, "#define return rcx=rax;ally_longjmp(tj");
 		put_i64(buf, depth);
 		put(buf, ",-1);\n");
 	}
@@ -4518,7 +4622,7 @@ static Text *compile_try (int64_t value, NodeList *child, Node *frame, int64_t s
 	put_i64(&buf, depth);
 	put(&buf, ";");
 	put_try_return(&buf, depth);
-	put(&buf, "switch(setjmp(tj");
+	put(&buf, "switch(ally_setjmp(tj");
 	put_i64(&buf, depth);
 	put(&buf, ")){case -1:tfg=-1;break;case 0:tfg=0;break;case 1:tfg=1;}if(!tst){tst=1;if(!tfg){");
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 0), frame, stack, index));
@@ -4667,13 +4771,25 @@ static void put_strings (Buf *buf, const char *linkage) {
 }
 
 static void put_main (Buf *buf, Text *body) {
-	put(buf, "\n#include \"cold.h\"\nint main(int argc, char** argv){");
-	if (!state_try) put(buf, local_registers);
+	put(buf, "\n#include \"cold.h\"\n");
+	if (state_await) {
+		put(buf, "static i64 ally_main_body(i64 arc,p64 arv,p64 art){");
+		if (!state_try) put(buf, local_registers);
+		put(buf, "do{");
+		put_text(buf, body);
+		put(buf, "}while(0);return rax;}\n");
+	}
+	put(buf, "int main(int argc, char** argv){");
+	if (!state_await && !state_try) put(buf, local_registers);
 	put(buf, "_argc=argc;_argv=argv;art=(p64)_re;ars=(p64)_rs;ars_end=ars+sizeof(_rs)/sizeof(i64);are=(p64)_re;arv=ars+");
 	put_i64(buf, state_count);
-	put(buf, ";do{");
-	put_text(buf, body);
-	put(buf, "}while(0);return 0;}");
+	if (state_await) {
+		put(buf, ";ally_main(ally_main_body);ally_loop_drain();return 0;}");
+	} else {
+		put(buf, ";do{");
+		put_text(buf, body);
+		put(buf, "}while(0);ally_loop_drain();return 0;}");
+	}
 }
 
 /* Which part compiles function i when the program is split into parts. Part 0 holds main; each
@@ -4725,8 +4841,25 @@ Text *compile_part (size_t part, size_t parts) {
 	for (size_t i = 0; i < state_stack->length; i++) {
 		if (part_of_function(i, parts) != part) continue;
 		Text *body = state_stack->items[i];
-		/* each body starts "static i64 funN(", which becomes external so other parts can call it */
-		put_text(&buf, &(Text){body->units + 7, body->length - 7});
+		/* the entry "static i64 funN(" becomes external so other parts can call it */
+		Buf exported = buf_new();
+		char needle[32];
+		snprintf(needle, sizeof needle, "static i64 fun%lld(", (long long)i);
+		size_t nlen = strlen(needle), at = body->length;
+		for (size_t k = 0; k + nlen <= body->length; k++) {
+			size_t m = 0;
+			while (m < nlen && body->units[k + m] == (unsigned char)needle[m]) m++;
+			if (m == nlen) { at = k; break; }
+		}
+		if (at < body->length) {
+			for (size_t k = 0; k < body->length; k++) {
+				if (k == at) k += 7;
+				char one[2] = {(char)body->units[k], 0};
+				put(&exported, one);
+			}
+			put_text(&buf, finish(&exported));
+		} else if (body->length >= 7) put_text(&buf, &(Text){body->units + 7, body->length - 7});
+		else put_text(&buf, body);
 	}
 	if (part == 0) put_main(&buf, state_body);
 	return finish(&buf);

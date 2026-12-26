@@ -25,6 +25,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/hang":
             time.sleep(60)
             return
+        if path == "/echo":
+            self.send_bytes(405, b"POST only")
+            return
         if path == "/big.ally":
             self.send_bytes(200, b"a" * 1048577)
             return
@@ -49,6 +52,15 @@ class Handler(BaseHTTPRequestHandler):
         if body is None:
             self.send_bytes(404, b"no")
             return
+        self.send_bytes(200, body)
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        if path != "/echo":
+            self.send_bytes(404, b"no")
+            return
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        body = self.rfile.read(length) if length > 0 else b""
         self.send_bytes(200, body)
 
     def serve_chain(self, path, prefix, last):

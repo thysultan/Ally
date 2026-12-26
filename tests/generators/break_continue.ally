@@ -1,0 +1,20 @@
+import sys as {console}
+
+fun nums {
+	yield 1
+	yield 2
+	yield 3
+	yield 4
+}
+
+for var x of nums() {
+	if x == 2 { continue }
+	if x == 4 { break }
+	console.print(x)
+}
+
+for var n of [1, 2, 3, 4] {
+	if n == 2 { continue }
+	if n == 4 { break }
+	console.print(n)
+}

@@ -1,0 +1,15 @@
+import sys as {console}
+
+console.print('start')
+console.print(await 7)
+
+fun load {
+	console.print('load')
+	return await 3
+}
+
+console.print('before')
+var pending = load()
+console.print('called')
+console.print(await pending)
+console.print('after')

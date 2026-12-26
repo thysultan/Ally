@@ -428,6 +428,7 @@ double token_priority (int64_t value) {
 		case token_shift_logical_right:
 			return 27;
 		case token_void:
+		case token_yield:
 		case token_await:
 		case token_keyof:
 		case token_typeof:
@@ -494,6 +495,8 @@ int64_t token_identity (int64_t value) {
 		case token_continue:
 		case token_import:
 		case token_export:
+		case token_async:
+		case token_asm:
 			return token_keyword;
 		case token_as:
 		case token_in:
@@ -503,6 +506,7 @@ int64_t token_identity (int64_t value) {
 		case token_not:
 		case token_and:
 		case token_void:
+		case token_yield:
 		case token_await:
 		case token_keyof:
 		case token_typeof:

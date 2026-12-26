@@ -1,0 +1,9 @@
+import sys as {console}
+
+for var x of [10, 20] {
+	console.print(x)
+}
+
+for var n of 0..2 {
+	console.print(n)
+}

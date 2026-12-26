@@ -5,12 +5,12 @@ Pronounced L-I, Ally is a static programming language with semi-optional types. 
 ## Reserved
 
 ```
-dec, str, obj, def, fun, var, nil,
+dec, int, flt, str, obj, def, fun, var, nil,
 true, false, null,
 import, export, as,
 continue, break, return, throw, keyof, typeof, sizeof, instanceof,
 try, catch, finally, if, else, for, in, of, while, do, switch, case,
-super, extends, await, yield
+super, extends, await, yield, async, asm
 ```
 
 ## Comments
@@ -60,7 +60,7 @@ Booleans values are identified by either `true` or `false`, or `!0` or `0`. Bool
 
 ## Number
 
-Ally has one number type, `dec`, a [DEC64](https://www.crockford.com/dec64.html) decimal floating point number: a 56-bit coefficient times ten to an exponent from -127 to 127. Whole numbers and fractions are the same type, and decimal fractions such as `0.1` are exact.
+Number literals are `dec` values. `dec` is a [DEC64](https://www.crockford.com/dec64.html) decimal floating point number: a 56-bit coefficient times ten to an exponent from -127 to 127. Whole numbers and fractions are the same type, and decimal fractions such as `0.1` are exact. Bindings, parameters, and fields may also use `int` or `flt`.
 
 ```
 dec number = 64_000 // whole number
@@ -86,6 +86,43 @@ Underscores and appended letters are ignored.
 ```
 10_000_000km
 ```
+
+## Integer
+
+`int` is a 64-bit signed integer. Assigning to an `int` binding, parameter, or field truncates toward zero and saturates at the 64-bit range. `true` becomes `1`, `false` and `null` become `0`, and a string is parsed as a number first. Other values become `0`.
+
+```
+int count = 7
+int half = 3.9   // 3
+int n = '42'     // 42
+int z = null     // 0
+```
+
+An expression built from `int` values, `int(...)` casts, and integer literals uses integer arithmetic: `+`, `-`, and `*` wrap on overflow, `/` and `%` truncate toward zero, bitwise operators work on the 64-bit bits, and shift counts are taken modulo 64. Integer literals on their own stay decimal, so `7 / 2` is `3.5` and an `int` divided by `2` is `3`. Division or remainder by zero throws.
+
+```
+int a = 7
+a / 2            // 3
+7 / 2            // 3.5
+a << 65          // 14, the count is 65 modulo 64
+```
+
+Reading an `int` as an ordinary value boxes it as a `dec` number, so `typeof` of that value is `'number'`. `int(x)` converts with the same rules as assignment.
+
+## Float
+
+`flt` is a 64-bit IEEE-754 binary float. Arithmetic with a `flt` operand converts the other numeric operand to binary and returns a `flt`. `typeof` of a float is `'float'`.
+
+```
+flt a = 1.5
+flt b = 2.25
+a + b            // 3.75
+typeof a         // 'float'
+```
+
+Binary floats are not decimal-exact: a sum of tenths can be `0.30000000000000004`. Floats can be `NaN`, `Infinity`, or `-Infinity`. Converting a float to `dec` keeps 17 significant digits; `NaN` and infinities become `null`.
+
+`flt(x)` converts a number, boolean, or numeric string to float. Any other value becomes `null`.
 
 ## String
 
@@ -155,6 +192,18 @@ for step of children {
 }
 
 for step of 0..10 {
+}
+```
+
+A function whose body contains `yield` is a generator. Nested functions are checked on their own. Calling a generator does not run the body. `for ... of` pulls each yielded value and resumes until the function returns. `yield` with no value yields `null`. `yield` may appear with `await` in the same function. `yield` outside a generator fails.
+
+```
+fun nums {
+	yield 1
+	yield 2
+}
+
+for step of nums() {
 }
 ```
 
@@ -253,6 +302,8 @@ Types are semi-optional(inferred where possible), you can attach them to functio
 
 ```
 number - DEC64 numbers, denoted as 'dec'
+integer - 64-bit integers, denoted as 'int'
+float - 64-bit IEEE-754 floats, denoted as 'flt'
 nil - null, true and false, denoted as 'nil'
 string - strings, denoted as 'str'
 definition - types, denoted as 'def'
@@ -267,6 +318,8 @@ In the form of examples this includes.
 ```
 dec number = 64_000
 dec number = 128.5
+int count = 64
+flt ratio = 1.5
 
 nil nothing = null
 nil flag = true
@@ -281,7 +334,7 @@ obj array = [['hello'], ['world']]
 obj array = [[vec()], [vec()]]
 ```
 
-A type name called like a function converts a value: `dec('1.5')` is `1.5`, `str(12)` is `'12'`, and `nil(x)` keeps `null`, `true` and `false` and turns any other value into its truthiness.
+A type name called like a function converts a value: `dec('1.5')` is `1.5`, `int(2.5)` is `2`, `flt('1.5')` is `1.5`, `str(12)` is `'12'`, and `nil(x)` keeps `null`, `true` and `false` and turns any other value into its truthiness.
 
 The use of types follow the pattern `type binding`.
 
@@ -451,6 +504,7 @@ print(typeof [1, 2, 3])       // 'array'
 print(typeof {a: 1, b: 2})    // 'object'
 print(typeof "Hello")         // 'string'
 print(typeof 2)               // 'number'
+print(typeof flt(2))          // 'float'
 print(typeof fun {})          // 'function'
 print(typeof true)            // 'boolean'
 print(typeof {[1, '1']})      // 'object'
@@ -535,13 +589,33 @@ sizeof arr == 6
 ### Network
 
 ```
-import net as {stringify, parse}
+import net as {stringify, parse, fetch, serve}
 
 stringify(obj target) str
 parse(str text) obj
+fetch(str url) obj
+fetch(str url, obj init) obj
+serve(fun handler)
+serve(obj options, fun handler)
+serve(fun handler, obj options)
 ```
 
 `parse` reads one RFC 8259 JSON value and returns the matching Ally object, array, string, number, boolean, or `null`. Surrounding JSON whitespace is allowed. Invalid JSON, leftover text, a non-string argument, and `null` from a failed `sys.read` throw a value that `try`/`catch` can catch. A JSON number that DEC64 cannot represent becomes `null`. `stringify` is unchanged.
+
+`fetch` is a runtime HTTP client for `http` and `https` URLs. It returns a promise and does not block the caller. After the program body finishes, the process stays alive until pending fetches and promise callbacks have run. `promise.then(onFulfilled)` and `promise.catch(onRejected)` each return a new promise. The fulfilled value is a plain object with `ok`, `status`, `url`, `body`, and `headers`. `ok` is true for status 200 through 299. An HTTP error status still fulfills with that object. A bad argument, a non-`http`/`https` URL, or a network failure rejects. The optional `init` object may set `method`, `headers`, and `body`. If a `then` callback returns a promise, the next callback waits for that promise. A rejection with no `catch` is thrown when the program would otherwise exit. Redirects are followed. TLS verification stays on. `fetch` uses `/usr/bin/curl`. Compile-time URL imports stay separate: a built program does not refetch imported modules.
+
+`await` unwraps a promise. A function whose body contains `await` returns a promise. Calling it starts the body and returns when the body finishes or reaches a pending `await`. Top-level `await` is allowed. `await` of a non-promise returns that value. A rejected promise throws, and `try`/`catch` can catch it. A function that also contains `yield` is a generator, and `await` runs when `for ... of` pulls the next value. `async` is reserved for later multithreaded concurrency. It does not mark a function yet, and `await` does not require it.
+
+```
+import sys as {console}
+import net as {fetch}
+
+console.print('start')
+var got = await fetch('http://127.0.0.1:18780/data.json')
+console.print(got.status)
+```
+
+`serve` starts an HTTP server and runs a single-threaded event loop. The handler receives a request object with `method`, `url`, `path`, `headers`, and `body`. It may return a string body, or an object with `status`, `headers`, and `body`. A thrown handler error becomes status 500 unless `onError` returns a response. The default listen address is `0.0.0.0:8000`. `options` may set `hostname`, `port`, `handler`, `onListen`, and `onError`. `serve` does not return while the server is running. A handler may `await` and return the later value. If the handler returns a promise, `serve` sends the response when that promise settles.
 
 ```
 import sys as {read}
@@ -639,7 +713,7 @@ Functions work in decimal, never through binary doubles. `math.sin`, `math.cos` 
 
 ### Number
 
-The number helpers are called on the `dec` type as `dec.name(...)`.
+The number helpers are called on the `dec` type as `dec.name(...)`. The `flt` type has `toFixed`, `toString`, `isNaN`, and `isFinite`.
 
 ```
 dec.isNaN(dec value) bool
@@ -659,6 +733,11 @@ dec.toScientific(dec value) str
 dec.toEngineering(dec value) str
 dec.format(dec value, dec places, str separator, dec separation, str point) str
 dec.fromString(str text, str separator, str point) dec
+
+flt.toFixed(flt value, dec digits) str
+flt.toString(flt value, dec radix) str
+flt.isNaN(flt value) bool
+flt.isFinite(flt value) bool
 
 dec.EPSILON
 dec.MAX_SAFE_INTEGER

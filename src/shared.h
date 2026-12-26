@@ -76,6 +76,8 @@
 #define token_import TOKEN_H6('i','m','p','o','r','t')
 #define token_export TOKEN_H6('e','x','p','o','r','t')
 #define token_from TOKEN_H4('f','r','o','m')
+#define token_async TOKEN_H5('a','s','y','n','c')
+#define token_asm TOKEN_H3('a','s','m')
 
 /* Token keyword operators */
 #define token_as TOKEN_H2('a','s')

@@ -58,7 +58,7 @@ static void report_name (const char *prefix, Text *name) {
 
 /* Builtin modules and their members. */
 static const char *sys_members[] = {"console", "args", "read", "write", "exit", "exists", "mkdir", "run", NULL};
-static const char *net_members[] = {"stringify", "parse", NULL};
+static const char *net_members[] = {"stringify", "parse", "fetch", "serve", NULL};
 static const char *date_members[] = {"now", NULL};
 static const char *math_members[] = {"random", "abs", "ceil", "floor", "round", "sign", "trunc", "sqrt", "cbrt", "log", "cos", "cosh", "sin", "tan", "max", "min", "hypot", "acos", "acosh", "asin", "asinh", "atan", "atanh", "atan2", "clz32", "exp", "expm1", "fround", "imul", "log1p", "log2", "log10", "pow", "sinh", "tanh", "E", "LN10", "LN2", "LOG10E", "LOG2E", "PI", "SQRT1_2", "SQRT2", NULL};
 
@@ -570,6 +570,9 @@ static Node *parse_priority (int64_t value, Node *child, Node *right, int64_t pr
 	if (child == right) {
 		if (props == token_iterable || props == token_direction) {
 			return parse_operation(props, list2(child, parse_dispatch(props, parse_next(), token_expression)));
+		}
+		if (props == token_yield && (lexer_whitespace((double)value) == 10 || !parse_peek())) {
+			return parse_operation(props, list0());
 		}
 		int64_t prec = token_priority(props) < 28 ? token_logical_not : props;
 		return parse_operation(props, list2(child, parse_dispatch(prec, parse_next(), token_expression)));

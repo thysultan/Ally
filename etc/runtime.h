@@ -35,6 +35,9 @@ typedef double f64;
 typedef i64* p64;
 typedef void* v64;
 typedef jmp_buf j64;
+// try/throw skips the signal mask. setjmp and longjmp restore it, which dominates the cost on macOS.
+#define ally_setjmp(buf) _setjmp(buf)
+#define ally_longjmp(buf, val) _longjmp(buf, val)
 typedef i64 (*x64)(i64, p64, p64);
 
 // tcc, which ally --tcc builds with, has no overflow builtins; these are the ones generated code uses
@@ -121,6 +124,7 @@ extern p64 arv, art, ars, are, ars_end;
 #define any_is_sub(a) (any_is_nan(a)&&any_to_tag(a,i64)==IS_SUB)
 #define any_is_flt(a) (any_is_nan(a)&&any_to_tag(a,i64)==IS_FLT)
 #define any_is_obj(a) (any_is_nan(a)&&(any_to_tag(a,i64)==IS_MEM||any_to_tag(a,i64)==IS_SUB))
+int any_is_gen (i64 v);
 #define any_is_chr(a) (any_is_str(a)&&any_to_val(a,i64)<0)
 #define any_is_int(a) (any_to_exo(a)>=0)
 #define flt_to_val(a) (*(f64*)any_to_val(a,p64))
@@ -653,10 +657,17 @@ i64 any_to_mat (i64 src, i64 unused, p64 arr_obj, p64 old_mem, i64 pos, i64 old_
 i64 any_to_sat (i64 src, p64 obj);
 i64 any_to_rst (i64 src, p64 keys, i64 n);
 i64 any_to_jmp (i64 a, i64 b);
+i64 any_to_await (i64 value);
+i64 any_to_yield (i64 value);
+i64 ally_async (x64 body, i64 arc, p64 arv, p64 art);
+i64 ally_gen (x64 body, i64 arc, p64 arv, p64 art);
+i64 gen_to_step (i64 gen, i64 *out);
+void ally_main (x64 body);
 i64 any_to_sep (i64 a, i64 b);
 i64 key_in_obj (p64 obj, i64 i, i64 v);
 i64 key_of_obj (p64 obj, i64 i, i64 v);
 void ally_throw (i64 val);
+void ally_loop_drain (void);
 i64 sys_console (void);
 i64 mod_sys (void);
 i64 mod_math (void);
