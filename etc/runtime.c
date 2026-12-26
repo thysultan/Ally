@@ -3318,12 +3318,233 @@ static i64 net_stringify (i64 arc, p64 arv, p64 art) {
 	return s;
 }
 
+// JSON.parse-strict reader for net.parse. Strings stay UTF-16 units, matching mkutf8.
+typedef struct { s32 s; i64 n, i; } jparse;
+
+static void json_fail (void) {
+	ally_throw(mkcstr("invalid JSON"));
+}
+
+static int json_ws (c32 c) {
+	return c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D;
+}
+
+static void json_skip (jparse *p) {
+	while (p->i < p->n && json_ws(p->s[p->i])) p->i++;
+}
+
+static c32 json_peek (jparse *p) {
+	return p->i < p->n ? p->s[p->i] : 0;
+}
+
+static int json_hex (c32 c) {
+	if (c >= '0' && c <= '9') return (int)(c - '0');
+	if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+	if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+	return -1;
+}
+
+static p64 json_object (void) {
+	p64 obj = new_to_get(4, sizeof(i64));
+	p64 mem = new_to_get(8, sizeof(i64));
+	len_to_set(obj, 0);
+	mem_to_set(obj, mem);
+	fun_to_set(obj, &fun_of_sub);
+	return obj;
+}
+
+static void json_push (p64 obj, i64 val) {
+	i64 n = len_to_get(obj, i64);
+	p64 mem = mem_to_get(obj, p64);
+	i64 cap = heap_size(mem) / (i64)sizeof(i64);
+	if (n >= cap) {
+		i64 grow = cap < 4 ? 4 : cap * 2;
+		p64 next = new_to_get(grow, sizeof(i64));
+		for (i64 i = 0; i < n; i++) next[i] = mem[i];
+		mem_to_set(obj, next);
+		mem = next;
+	}
+	mem[n] = val;
+	len_to_set(obj, n + 1);
+}
+
+static i64 json_value (jparse *p, int depth);
+
+static i64 json_string (jparse *p) {
+	if (json_peek(p) != '"') json_fail();
+	p->i++;
+	sbuf b = {0};
+	while (p->i < p->n) {
+		c32 c = p->s[p->i++];
+		if (c == '"') {
+			i64 s = mkstr(b.data, b.len);
+			free(b.data);
+			return s;
+		}
+		if (c < 0x20) json_fail();
+		if (c != '\\') {
+			sb_push(&b, c);
+			continue;
+		}
+		if (p->i >= p->n) json_fail();
+		c32 e = p->s[p->i++];
+		if (e == '"' || e == '\\' || e == '/') sb_push(&b, e);
+		else if (e == 'b') sb_push(&b, 0x08);
+		else if (e == 'f') sb_push(&b, 0x0C);
+		else if (e == 'n') sb_push(&b, 0x0A);
+		else if (e == 'r') sb_push(&b, 0x0D);
+		else if (e == 't') sb_push(&b, 0x09);
+		else if (e == 'u') {
+			int v = 0;
+			for (int k = 0; k < 4; k++) {
+				if (p->i >= p->n) json_fail();
+				int h = json_hex(p->s[p->i++]);
+				if (h < 0) json_fail();
+				v = (v << 4) | h;
+			}
+			sb_push(&b, (c32)v);
+		} else json_fail();
+	}
+	json_fail();
+	return IS_NIL;
+}
+
+static i64 json_number (jparse *p) {
+	i64 start = p->i;
+	int neg = 0;
+	if (json_peek(p) == '-') { neg = 1; p->i++; }
+	if (p->i >= p->n || p->s[p->i] < '0' || p->s[p->i] > '9') json_fail();
+	if (p->s[p->i] == '0') {
+		p->i++;
+		if (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') json_fail();
+	} else {
+		while (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') p->i++;
+	}
+	__int128 c = 0;
+	i64 e = 0;
+	int any = 0;
+	for (i64 i = start + neg; i < p->i; i++) {
+		any = 1;
+		if (c < ((__int128)1 << 100)) c = c * 10 + (p->s[i] - '0');
+		else e++;
+	}
+	if (json_peek(p) == '.') {
+		p->i++;
+		if (p->i >= p->n || p->s[p->i] < '0' || p->s[p->i] > '9') json_fail();
+		while (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') {
+			any = 1;
+			if (c < ((__int128)1 << 100)) c = c * 10 + (p->s[p->i] - '0');
+			e--;
+			p->i++;
+		}
+	}
+	if (json_peek(p) == 'e' || json_peek(p) == 'E') {
+		p->i++;
+		int xn = 0;
+		if (json_peek(p) == '-' || json_peek(p) == '+') xn = p->s[p->i++] == '-';
+		if (p->i >= p->n || p->s[p->i] < '0' || p->s[p->i] > '9') json_fail();
+		i64 x = 0;
+		while (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') {
+			if (x < 1000000) x = x * 10 + (p->s[p->i] - '0');
+			else x = 1000000;
+			p->i++;
+		}
+		e += xn ? -x : x;
+	}
+	if (!any) json_fail();
+	return dec_pack(neg ? -c : c, e);
+}
+
+static int json_word (jparse *p, const char *word) {
+	for (const char *w = word; *w; w++) {
+		if (p->i >= p->n || p->s[p->i] != (c32)(unsigned char)*w) return 0;
+		p->i++;
+	}
+	return 1;
+}
+
+static i64 json_array (jparse *p, int depth) {
+	p->i++;
+	p64 arr = mkarr_obj(0);
+	json_skip(p);
+	if (json_peek(p) == ']') { p->i++; return mem_to_any(arr); }
+	for (;;) {
+		json_push(arr, json_value(p, depth));
+		json_skip(p);
+		c32 c = json_peek(p);
+		if (c == ']') { p->i++; return mem_to_any(arr); }
+		if (c != ',') json_fail();
+		p->i++;
+		json_skip(p);
+		if (json_peek(p) == ']') json_fail();
+	}
+}
+
+static i64 json_object_value (jparse *p, int depth) {
+	p->i++;
+	p64 obj = json_object();
+	json_skip(p);
+	if (json_peek(p) == '}') { p->i++; return sub_to_any(obj); }
+	for (;;) {
+		json_skip(p);
+		i64 key = json_string(p);
+		json_skip(p);
+		if (json_peek(p) != ':') json_fail();
+		p->i++;
+		obj_put(obj, key, json_value(p, depth));
+		json_skip(p);
+		c32 c = json_peek(p);
+		if (c == '}') { p->i++; return sub_to_any(obj); }
+		if (c != ',') json_fail();
+		p->i++;
+		json_skip(p);
+		if (json_peek(p) == '}') json_fail();
+	}
+}
+
+static i64 json_value (jparse *p, int depth) {
+	if (depth > 512) json_fail();
+	json_skip(p);
+	c32 c = json_peek(p);
+	if (c == '"') return json_string(p);
+	if (c == '{') return json_object_value(p, depth + 1);
+	if (c == '[') return json_array(p, depth + 1);
+	if (c == 't') {
+		if (!json_word(p, "true")) json_fail();
+		return var_to_any(1);
+	}
+	if (c == 'f') {
+		if (!json_word(p, "false")) json_fail();
+		return var_to_any(0);
+	}
+	if (c == 'n') {
+		if (!json_word(p, "null")) json_fail();
+		return IS_NIL;
+	}
+	if (c == '-' || (c >= '0' && c <= '9')) return json_number(p);
+	json_fail();
+	return IS_NIL;
+}
+
+static i64 net_parse (i64 arc, p64 arv, p64 art) {
+	(void)art;
+	if (arc < 1 || !any_is_str(arv[0])) json_fail();
+	c32 one;
+	jparse p;
+	p.s = str_chars(arv[0], &one, &p.n);
+	p.i = 0;
+	i64 value = json_value(&p, 0);
+	json_skip(&p);
+	if (p.i != p.n) json_fail();
+	return value;
+}
+
 i64 mod_net (void) {
 	static i64 module = 0;
 	if (module) return module;
-	static const char *names[] = {"stringify"};
-	static x64 natives[] = {net_stringify};
-	module = mod_object(1, names, natives);
+	static const char *names[] = {"stringify", "parse"};
+	static x64 natives[] = {net_stringify, net_parse};
+	module = mod_object(2, names, natives);
 	return module;
 }
 

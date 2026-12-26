@@ -1,0 +1,113 @@
+import sys as {console}
+import net as {stringify, parse}
+import net as net
+
+var value = parse('{"a":[1,true,null]}')
+console.print(value.a === [1, true, null])
+
+try {
+	parse('{"a":1} trailing')
+	console.print('miss')
+} catch var e {
+	console.print('caught')
+}
+
+try {
+	parse(1)
+	console.print('miss')
+} catch var e {
+	console.print('caught')
+}
+
+obj sample = {a: 1, b: [1, 'two', null, true], c: {d: 'q"x'}}
+console.print(parse(stringify(sample)) === sample)
+console.print(parse(stringify([1, 'two', null, true])) === [1, 'two', null, true])
+console.print(parse(stringify('hi')) === 'hi')
+console.print(parse(stringify(12.5)) === 12.5)
+console.print(parse(stringify(true)) === true)
+console.print(parse(stringify(null)) === null)
+
+console.print(parse('  \n{"ok":true}  ') === {ok: true})
+
+try {
+	parse('')
+	console.print('miss')
+} catch var e {
+	console.print('caught')
+}
+try {
+	parse('1 2')
+	console.print('miss')
+} catch var e {
+	console.print('caught')
+}
+try {
+	parse('[1,]')
+	console.print('miss')
+} catch var e {
+	console.print('caught')
+}
+try {
+	parse('NaN')
+	console.print('miss')
+} catch var e {
+	console.print('caught')
+}
+try {
+	parse('01')
+	console.print('miss')
+} catch var e {
+	console.print('caught')
+}
+try {
+	parse('﻿1')
+	console.print('miss')
+} catch var e {
+	console.print('caught')
+}
+try {
+	parse('/*x*/1')
+	console.print('miss')
+} catch var e {
+	console.print('caught')
+}
+try {
+	parse("'a'")
+	console.print('miss')
+} catch var e {
+	console.print('caught')
+}
+try {
+	parse('Infinity')
+	console.print('miss')
+} catch var e {
+	console.print('caught')
+}
+try {
+	parse('+1')
+	console.print('miss')
+} catch var e {
+	console.print('caught')
+}
+
+try {
+	parse(null)
+	console.print('miss')
+} catch var e {
+	console.print('caught')
+}
+console.print(parse('null'))
+
+var dup = parse('{"a":1,"a":2}')
+console.print(dup.a)
+
+console.print(parse('1e200'))
+
+var named = parse('{"a":3}')
+console.print(named.a, named['a'])
+console.print(net.parse('true'))
+
+var emoji = parse('"😀"')
+console.print(emoji === '😀', sizeof emoji)
+var escaped = parse('"\\uD83D\\uDE00"')
+console.print(escaped === '😀', sizeof escaped)
