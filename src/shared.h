@@ -293,7 +293,8 @@ extern int64_t state_count;
 extern Text *state_path;
 extern TextList *state_files;
 
-/* Loader for imports: maps (spec, fromPath) to the resolved path and source. */
+/* Loader for imports: maps (spec, fromPath) to the resolved path and source.
+ * URL modules intern the canonical final URL as path, never a temp fetch file. */
 typedef struct Loaded {
 	Text *path;
 	Text *source;

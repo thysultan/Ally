@@ -20,6 +20,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 
+#include <ctype.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <spawn.h>
@@ -215,6 +216,197 @@ static Loaded load_module (Text *spec, Text *from) {
 	Text trimmed = read_source(target);
 	loaded.source = text_make(trimmed.units, trimmed.length);
 	return loaded;
+}
+
+/* ------------------------------------------------------------------ URL fetch */
+
+#define URL_BODY_CAP 1048576
+
+typedef struct {
+	char *url;
+	unsigned char *body;
+	size_t length;
+} FetchMemo;
+
+static FetchMemo *fetch_memo = NULL;
+static size_t fetch_memo_count = 0;
+static size_t fetch_memo_cap = 0;
+
+static void ascii_lower (char *text) {
+	for (; *text; text++) {
+		if (*text >= 'A' && *text <= 'Z') *text = (char)(*text - 'A' + 'a');
+	}
+}
+
+/* Canonical http(s) URL: strip fragment, lowercase scheme and host, drop default ports. Rejects userinfo. */
+static char *url_canonical (const char *input, int *https_out) {
+	const char *sep = strstr(input, "://");
+	if (!sep) return NULL;
+	size_t scheme_len = (size_t)(sep - input);
+	if (scheme_len != 4 && scheme_len != 5) return NULL;
+	char scheme[6];
+	if (scheme_len >= sizeof scheme) return NULL;
+	memcpy(scheme, input, scheme_len);
+	scheme[scheme_len] = 0;
+	ascii_lower(scheme);
+	int https = strcmp(scheme, "https") == 0;
+	if (!https && strcmp(scheme, "http") != 0) return NULL;
+
+	const char *rest = sep + 3;
+	const char *frag = strchr(rest, '#');
+	size_t rest_len = frag ? (size_t)(frag - rest) : strlen(rest);
+	const char *auth_end = rest + rest_len;
+	for (const char *p = rest; p < rest + rest_len; p++) {
+		if (*p == '/' || *p == '?') {
+			auth_end = p;
+			break;
+		}
+	}
+	size_t auth_len = (size_t)(auth_end - rest);
+	if (auth_len == 0) return NULL;
+	for (size_t i = 0; i < auth_len; i++) {
+		if (rest[i] == '@') return NULL;
+	}
+
+	char *auth = arena_alloc(ally_arena, auth_len + 1);
+	memcpy(auth, rest, auth_len);
+	auth[auth_len] = 0;
+
+	char *host = auth;
+	char *port = NULL;
+	if (auth[0] == '[') {
+		char *close = strchr(auth, ']');
+		if (!close) return NULL;
+		if (close[1] == ':') {
+			port = close + 2;
+			close[1] = 0;
+		} else if (close[1] != 0) {
+			return NULL;
+		}
+	} else {
+		char *colon = strrchr(auth, ':');
+		if (colon) {
+			*colon = 0;
+			port = colon + 1;
+		}
+	}
+	if (!host[0]) return NULL;
+	ascii_lower(host);
+	if (port && ((https && strcmp(port, "443") == 0) || (!https && strcmp(port, "80") == 0))) port = NULL;
+	if (port && !port[0]) return NULL;
+
+	const char *tail = auth_end;
+	size_t tail_len = rest_len - auth_len;
+	size_t out_len = strlen(scheme) + 3 + strlen(host) + (port ? 1 + strlen(port) : 0) + tail_len + 1;
+	char *out = arena_alloc(ally_arena, out_len);
+	if (port) snprintf(out, out_len, "%s://%s:%s%.*s", scheme, host, port, (int)tail_len, tail);
+	else snprintf(out, out_len, "%s://%s%.*s", scheme, host, (int)tail_len, tail);
+	if (https_out) *https_out = https;
+	return out;
+}
+
+static int fetch_memo_get (const char *url, unsigned char **body, size_t *length) {
+	for (size_t i = 0; i < fetch_memo_count; i++) {
+		if (strcmp(fetch_memo[i].url, url) == 0) {
+			*body = fetch_memo[i].body;
+			*length = fetch_memo[i].length;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void fetch_memo_put (const char *url, unsigned char *body, size_t length) {
+	if (fetch_memo_count == fetch_memo_cap) {
+		fetch_memo_cap = fetch_memo_cap ? fetch_memo_cap * 2 : 8;
+		fetch_memo = realloc(fetch_memo, fetch_memo_cap * sizeof *fetch_memo);
+		if (!fetch_memo) ally_fail();
+	}
+	fetch_memo[fetch_memo_count].url = cat("", url);
+	fetch_memo[fetch_memo_count].body = body;
+	fetch_memo[fetch_memo_count].length = length;
+	fetch_memo_count++;
+}
+
+/* GET one http(s) URL with /usr/bin/curl. Returns 1 and fills body plus canonical final URL on success. */
+static int fetch_url (const char *input, unsigned char **body, size_t *length, char **final_url) {
+	int https = 0;
+	char *url = url_canonical(input, &https);
+	if (!url) return 0;
+	if (fetch_memo_get(url, body, length)) {
+		*final_url = url;
+		return 1;
+	}
+
+	char tmp[] = "/tmp/ally-url-XXXXXX";
+	int fd = mkstemp(tmp);
+	if (fd < 0) return 0;
+	close(fd);
+
+	int outpipe[2];
+	if (pipe(outpipe) != 0) {
+		unlink(tmp);
+		return 0;
+	}
+
+	char *argv[] = {
+		"/usr/bin/curl", "-q", "--globoff", "--silent", "--show-error", "--fail", "--location",
+		"--proto", "=http,https", "--proto-redir", https ? "=https" : "=http,https",
+		"--max-redirs", "10", "--connect-timeout", "10", "--max-time", "30",
+		"--max-filesize", "1048576", "--disallow-username-in-url", "--tlsv1.2",
+		"--output", tmp, "--write-out", "%{url_effective} %{http_code}", "--url", url, NULL
+	};
+
+	posix_spawn_file_actions_t actions;
+	posix_spawn_file_actions_init(&actions);
+	posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+	posix_spawn_file_actions_adddup2(&actions, outpipe[1], 1);
+	posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
+	posix_spawn_file_actions_addclose(&actions, outpipe[0]);
+	pid_t pid = 0;
+	int spawned = posix_spawn(&pid, argv[0], &actions, NULL, argv, environ) == 0;
+	posix_spawn_file_actions_destroy(&actions);
+	close(outpipe[1]);
+
+	char record[8192];
+	size_t used = 0;
+	for (;;) {
+		if (used + 1 >= sizeof record) break;
+		ssize_t got = read(outpipe[0], record + used, sizeof record - 1 - used);
+		if (got <= 0) break;
+		used += (size_t)got;
+	}
+	close(outpipe[0]);
+	record[used] = 0;
+
+	int status = 1;
+	if (spawned) {
+		int wait_status = 0;
+		waitpid(pid, &wait_status, 0);
+		status = WIFEXITED(wait_status) ? WEXITSTATUS(wait_status) : 1;
+	}
+
+	int ok = 0;
+	if (spawned && status == 0) {
+		char *space = strrchr(record, ' ');
+		if (space && space[1]) {
+			*space = 0;
+			int code = atoi(space + 1);
+			int final_https = 0;
+			char *canon = url_canonical(record, &final_https);
+			struct stat info;
+			if (canon && code >= 200 && code <= 299 && stat(tmp, &info) == 0 && info.st_size >= 0 && info.st_size <= URL_BODY_CAP) {
+				if (!(https && !final_https) && read_file(tmp, body, length) && *length <= URL_BODY_CAP) {
+					*final_url = canon;
+					fetch_memo_put(canon, *body, *length);
+					if (strcmp(canon, url) != 0) fetch_memo_put(url, *body, *length);
+					ok = 1;
+				}
+			}
+		}
+	}
+	unlink(tmp);
+	return ok;
 }
 
 /* ------------------------------------------------------------------ build */
@@ -624,6 +816,7 @@ int main (int argc, char **argv) {
 	state_count = 1024;
 	state_path = text_ascii(absolute);
 	state_loader = load_module;
+	(void)fetch_url;
 	lexer_open(&source);
 	Node *program = parse_program(0, NULL);
 	Text *code = compile_program(0, program, NULL, 0, 0);
