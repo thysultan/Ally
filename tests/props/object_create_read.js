@@ -1,7 +1,9 @@
 const N = 5000000
+let held = null
 
 function make (x, y, z) {
-	return {x, y, z}
+	held = {x, y, z}
+	return held
 }
 
 function run () {

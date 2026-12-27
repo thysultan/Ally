@@ -125,6 +125,8 @@ extern p64 arv, art, ars, are, ars_end;
 #define any_is_flt(a) (any_is_nan(a)&&any_to_tag(a,i64)==IS_FLT)
 #define any_is_obj(a) (any_is_nan(a)&&(any_to_tag(a,i64)==IS_MEM||any_to_tag(a,i64)==IS_SUB))
 int any_is_gen (i64 v);
+#define PROMISE_MARK 0x006573696d6f7250LL
+#define any_is_promise(v) (any_is_sub(v)&&fun_to_get(any_to_val(v,p64),i64)==PROMISE_MARK)
 #define any_is_chr(a) (any_is_str(a)&&any_to_val(a,i64)<0)
 #define any_is_int(a) (any_to_exo(a)>=0)
 #define flt_to_val(a) (*(f64*)any_to_val(a,p64))

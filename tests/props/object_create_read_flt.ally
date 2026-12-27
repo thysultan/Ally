@@ -1,9 +1,11 @@
 import sys as {console}
 
 int N = 5000000
+var held = null
 
 fun make flt x, flt y, flt z {
-	return {x: x, y: y, z: z}
+	held = {x: x, y: y, z: z}
+	return held
 }
 
 fun run {

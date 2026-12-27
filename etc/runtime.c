@@ -3646,7 +3646,7 @@ static void promise_scan (void) {
 }
 
 static promise_state *promise_find (i64 promise) {
-	if (!any_is_sub(promise)) return NULL;
+	if (!any_is_promise(promise)) return NULL;
 	p64 obj = any_to_obj(promise, 0);
 	for (promise_state *p = promises; p; p = p->link) {
 		if (any_to_obj(p->promise, 0) == obj) return p;
@@ -3759,6 +3759,7 @@ static i64 promise_catch (i64 arc, p64 arv, p64 art);
 
 static i64 promise_make (void) {
 	p64 obj = json_object();
+	fun_to_set(obj, PROMISE_MARK);
 	i64 promise = sub_to_any(obj);
 	promise_state *state = calloc(1, sizeof *state);
 	if (!state) ally_fail("out of memory");
@@ -4153,16 +4154,31 @@ static void fiber_suspend (void) {
 	ars_end = item->rs + FIBER_RS;
 }
 
+static void await_top (i64 value) {
+	for (;;) {
+		promise_flush();
+		promise_state *state = promise_find(value);
+		if (!state || state->status != PROMISE_PENDING) return;
+		if (!jobs && !tasks && !resume_head) ally_fail("await of unsettled promise");
+		loop_step(jobs ? -1 : 0);
+	}
+}
+
 i64 any_to_await (i64 value) {
+	if (!any_is_promise(value)) return value;
 	promise_state *state = promise_find(value);
 	if (!state) return value;
 	if (state->status == PROMISE_PENDING) {
-		if (!fiber_now) ally_fail("await outside async function");
 		state->handled = 1;
-		fiber_now->await_link = state->awaiters;
-		state->awaiters = fiber_now;
-		fiber_suspend();
-		state = promise_find(value);
+		if (fiber_now) {
+			fiber_now->await_link = state->awaiters;
+			state->awaiters = fiber_now;
+			fiber_suspend();
+			state = promise_find(value);
+		} else {
+			await_top(value);
+			state = promise_find(value);
+		}
 	}
 	if (!state) return value;
 	state->handled = 1;

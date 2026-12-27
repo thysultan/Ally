@@ -1,0 +1,43 @@
+import sys as {console}
+import date as date
+
+int N = 20000000
+var held = null
+dec start = 0
+dec sum = 0
+
+fun one { return 1 }
+
+fun object {
+	held = {n: 1}
+	return held
+}
+
+fun awaited {
+	return await one()
+}
+
+sum = 0
+start = date.now()
+for int i = 0, i < N, i++ { sum += one() }
+console.print('call', date.now() - start, 'ms', sum)
+
+sum = 0
+start = date.now()
+for int i = 0, i < N, i++ { sum += await one() }
+console.print('await', date.now() - start, 'ms', sum)
+
+sum = 0
+start = date.now()
+for int i = 0, i < N, i++ { sum += object().n }
+console.print('object', date.now() - start, 'ms', sum)
+
+sum = 0
+start = date.now()
+for int i = 0, i < N, i++ { sum += (await object()).n }
+console.print('await_object', date.now() - start, 'ms', sum)
+
+sum = 0
+start = date.now()
+for int i = 0, i < 2000, i++ { sum += await awaited() }
+console.print('await_fn', date.now() - start, 'ms', sum)

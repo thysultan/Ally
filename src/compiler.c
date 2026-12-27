@@ -206,7 +206,6 @@ static Text *compile_typed (Node *fn, Node *expr, int64_t name);
 
 /* The body of main, kept for compile_part */
 static Text *state_body;
-static int state_await;
 
 /* the position object literals give each key, when they all give it the same one, which fast copies
    take as a constant once a check before them finds it learned */
@@ -248,7 +247,6 @@ Text *compile_program (int64_t value, Node *child, Node *frame, int64_t stack, i
 	Text *body = compile_dispatch(value, child, NULL, stack, index);
 	state_count += node_req(child)->count;
 	state_body = body;
-	state_await = awaits_in(child, 1);
 	return compile_assemble(body);
 }
 
@@ -4051,7 +4049,7 @@ static Text *compile_operator_dispatch (int64_t value, Node *child, Node *frame,
 		case token_shift_logical_right: return text_ascii("rax=any_to_slr(rbx,rax);");
 		case token_void: return text_ascii("rax=null;");
 		case token_yield: return text_ascii("rax=any_to_yield(rax);");
-		case token_await: return text_ascii("rax=any_to_await(rax);");
+		case token_await: return text_ascii("if(any_is_promise(rax))rax=any_to_await(rax);");
 		case token_keyof: return text_ascii("rax=any_to_map(rax,0);");
 		case token_typeof: return text_ascii("rax=any_to_tof(rax,0);");
 		case token_sizeof: return text_ascii("rax=any_to_len(rbx,rax);");
@@ -4772,24 +4770,13 @@ static void put_strings (Buf *buf, const char *linkage) {
 
 static void put_main (Buf *buf, Text *body) {
 	put(buf, "\n#include \"cold.h\"\n");
-	if (state_await) {
-		put(buf, "static i64 ally_main_body(i64 arc,p64 arv,p64 art){");
-		if (!state_try) put(buf, local_registers);
-		put(buf, "do{");
-		put_text(buf, body);
-		put(buf, "}while(0);return rax;}\n");
-	}
 	put(buf, "int main(int argc, char** argv){");
-	if (!state_await && !state_try) put(buf, local_registers);
+	if (!state_try) put(buf, local_registers);
 	put(buf, "_argc=argc;_argv=argv;art=(p64)_re;ars=(p64)_rs;ars_end=ars+sizeof(_rs)/sizeof(i64);are=(p64)_re;arv=ars+");
 	put_i64(buf, state_count);
-	if (state_await) {
-		put(buf, ";ally_main(ally_main_body);ally_loop_drain();return 0;}");
-	} else {
-		put(buf, ";do{");
-		put_text(buf, body);
-		put(buf, "}while(0);ally_loop_drain();return 0;}");
-	}
+	put(buf, ";do{");
+	put_text(buf, body);
+	put(buf, "}while(0);ally_loop_drain();return 0;}");
 }
 
 /* Which part compiles function i when the program is split into parts. Part 0 holds main; each

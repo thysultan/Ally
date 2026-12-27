@@ -1,0 +1,10 @@
+import sys as {console}
+
+var plain = {n: 4}
+console.print(await plain)
+
+fun load {
+	return await 9
+}
+
+console.print(await load())

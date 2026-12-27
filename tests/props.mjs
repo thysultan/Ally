@@ -2,6 +2,7 @@
 // name.ally (or name_flt.ally / name_int.ally) and name.js, at the same problem size. Both run a few times;
 // the best wall time and its peak memory are reported. Ally's output is checked against its own reference,
 // name.out (written with --update), and compared with Node's.
+// Objects created in a timed loop are stored in a live binding, so Node has to allocate them.
 import {readFileSync, writeFileSync, readdirSync, existsSync} from 'node:fs'
 import {join, dirname, basename} from 'node:path'
 import {spawnSync} from 'node:child_process'

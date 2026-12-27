@@ -1,0 +1,17 @@
+import sys as {console}
+
+int N = 20000000
+var held = null
+
+fun foo {
+	held = {n: 1}
+	return held
+}
+
+fun run {
+	flt sum = 0
+	for int r = 0, r < N, r++ { sum += foo().n }
+	return sum
+}
+
+console.print(flt.toFixed(run(), 0))
