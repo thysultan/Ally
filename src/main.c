@@ -736,8 +736,9 @@ static char *runtime_object (const char *root, const char *build, RuntimeKind ki
 	char pid[32];
 	snprintf(pid, sizeof pid, ".%ld", (long)getpid());
 	char *temporary = cat(object, pid);
-	char *argv[12] = {"cc", cat("-I", etc), "-O2", source, "-o", temporary};
-	size_t at = 6;
+	char *argv[20] = {"cc", cat("-I", etc), "-O2", "-w", "-Wno-everything",
+		source, "-o", temporary};
+	size_t at = 8;
 	if (kind == RUNTIME_SHARED) {
 #ifdef __APPLE__
 		argv[at++] = "-dynamiclib";
@@ -797,15 +798,17 @@ static int build_parts (const char *file, const char *build, const char *stem, c
 		char *source = cat(base, ".c");
 		objects[i] = cat(base, ".o");
 		write_text(source, compile_part(i, parts));
-		char **argv = arena_alloc(ally_arena, 8 * sizeof(char *));
+		char **argv = arena_alloc(ally_arena, 12 * sizeof(char *));
 		argv[0] = "cc";
 		argv[1] = (char *)include;
 		argv[2] = (char *)level;
-		argv[3] = "-c";
-		argv[4] = source;
-		argv[5] = "-o";
-		argv[6] = objects[i];
-		argv[7] = NULL;
+		argv[3] = "-w";
+		argv[4] = "-Wno-everything";
+		argv[5] = "-c";
+		argv[6] = source;
+		argv[7] = "-o";
+		argv[8] = objects[i];
+		argv[9] = NULL;
 		argvs[i] = argv;
 	}
 	char *log = cat(build, cat("/", cat(stem, ".log")));
@@ -924,7 +927,7 @@ static int build_program (const char *file, const char *name, const char *argv0,
 	char *object = runtime_object(root, build, compiler ? RUNTIME_SHARED : lto ? RUNTIME_LTO : RUNTIME_OBJECT);
 	if (!object) return 1;
 
-	char *argv[16];
+	char *argv[24];
 	size_t at = 0;
 	if (compiler) {
 		parts = 1;
@@ -942,11 +945,15 @@ static int build_program (const char *file, const char *name, const char *argv0,
 #ifndef __APPLE__
 		argv[at++] = "-lm";
 #endif
+		argv[at++] = "-w";
+		argv[at++] = "-Wno-everything";
 	} else {
 		parts = parts_for(code, parts, lto);
 		argv[at++] = "cc";
 		argv[at++] = include;
 		argv[at++] = (char *)level;
+		argv[at++] = "-w";
+		argv[at++] = "-Wno-everything";
 		argv[at++] = source;
 		argv[at++] = object;
 		argv[at++] = "-lm";

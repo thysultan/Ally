@@ -1,2 +1,2 @@
 exit 1
-ally: unknown module nope
+tests/parity/errors/unknown_builtin.ally:1:12: ally: unknown module nope

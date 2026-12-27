@@ -1,0 +1,10 @@
+import sys as {console}
+import sys as sys
+import math as math
+import './util' as util
+import './util' as {add}
+
+var m = math
+fun scale = (n) => n + 1
+scale = (n) => n + 2
+console.print(math.sqrt(9), util.add(1, 2), add(2, 3), m.sqrt(4), scale(1), sys.console == console)

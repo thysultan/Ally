@@ -1,5 +1,6 @@
-// Builds and runs every tests/perf/*.ally benchmark. Each program prints lines of `name <ms> ms result`;
-// the timings are reported, and the names and results are checked against the sibling .out file.
+// Builds and runs every tests/perf/*.ally benchmark against the sibling Node program.
+// Each program prints lines of `name <ms> ms result`; the timings are reported, Ally names and
+// results are checked against the sibling .out file, and Node results are compared with Ally.
 import {readFileSync, readdirSync, existsSync} from 'node:fs'
 import {join, dirname, basename} from 'node:path'
 import {spawnSync} from 'node:child_process'
@@ -8,6 +9,23 @@ import {fileURLToPath} from 'node:url'
 const here = join(dirname(fileURLToPath(import.meta.url)), 'perf')
 const ally = join(here, '..', '..', 'builds', 'ally')
 const filter = process.argv[2]
+
+function parse (stdout) {
+	const rows = []
+	for (const line of stdout.trim().split('\n')) {
+		const [label, ms, , ...rest] = line.split(' ')
+		rows.push({label, ms, result: rest.join(' ')})
+	}
+	return rows
+}
+
+function runTimed (command, args) {
+	// the first launch of a fresh process pays startup checks, so it is not timed
+	spawnSync(command, args, {timeout: 120000})
+	const started = performance.now()
+	const run = spawnSync(command, args, {encoding: 'utf8', timeout: 120000})
+	return {wall: performance.now() - started, status: run.status, signal: run.signal, stdout: run.stdout, stderr: run.stderr}
+}
 
 let failed = false
 for (const entry of readdirSync(here).filter(name => name.endsWith('.ally')).sort()) {
@@ -20,24 +38,45 @@ for (const entry of readdirSync(here).filter(name => name.endsWith('.ally')).sor
 		failed = true
 		continue
 	}
-	// the first launch of a fresh binary pays the OS's executable checks, so it is not timed
-	spawnSync(build.stdout.trim(), {timeout: 120000})
-	const started = performance.now()
-	const run = spawnSync(build.stdout.trim(), {encoding: 'utf8', timeout: 120000})
-	const wall = performance.now() - started
-	if (run.status !== 0) {
-		console.log(`FAIL ${name} (exit ${run.status ?? run.signal})\n${run.stderr}`)
+	const allyRun = runTimed(build.stdout.trim(), [])
+	if (allyRun.status !== 0) {
+		console.log(`FAIL ${name} (exit ${allyRun.status ?? allyRun.signal})\n${allyRun.stderr}`)
 		failed = true
 		continue
 	}
+	const nodePath = join(here, `${name}.js`)
+	if (!existsSync(nodePath)) {
+		console.log(`FAIL ${name} (missing ${name}.js)`)
+		failed = true
+		continue
+	}
+	const nodeRun = runTimed(process.execPath, [nodePath])
+	if (nodeRun.status !== 0) {
+		console.log(`FAIL ${name} (node exit ${nodeRun.status ?? nodeRun.signal})\n${nodeRun.stderr}`)
+		failed = true
+		continue
+	}
+	const allyRows = parse(allyRun.stdout)
+	const nodeRows = parse(nodeRun.stdout)
 	const results = []
 	console.log(name)
-	for (const line of run.stdout.trim().split('\n')) {
-		const [label, ms, , ...rest] = line.split(' ')
-		console.log(`  ${label.padEnd(10)} ${ms.padStart(6)} ms`)
-		results.push(`${label} ${rest.join(' ')}`)
+	console.log(`  ${'name'.padEnd(12)} ${'ally'.padStart(10)} ${'node'.padStart(10)} ${'ratio'.padStart(7)}`)
+	for (let i = 0; i < allyRows.length; i++) {
+		const row = allyRows[i]
+		const node = nodeRows[i]
+		const allyMs = Number(row.ms)
+		const nodeMs = node ? Number(node.ms) : NaN
+		const ratio = nodeMs > 0 ? `${(allyMs / nodeMs).toFixed(2)}x` : 'n/a'
+		console.log(`  ${row.label.padEnd(12)} ${String(row.ms).padStart(10)} ${String(node ? node.ms : '?').padStart(10)} ${ratio.padStart(7)}`)
+		results.push(`${row.label} ${row.result}`)
+		if (!node || node.label !== row.label) {
+			console.log(`FAIL ${name} (node labels differ)`)
+			failed = true
+		} else if (node.result !== row.result) {
+			console.log(`  note ${row.label} result ally=${row.result} node=${node.result}`)
+		}
 	}
-	console.log(`  ${'total'.padEnd(10)} ${wall.toFixed(0).padStart(6)} ms (wall, process included)`)
+	console.log(`  ${'total'.padEnd(12)} ${allyRun.wall.toFixed(0).padStart(10)} ${nodeRun.wall.toFixed(0).padStart(10)} ${(allyRun.wall / nodeRun.wall).toFixed(2).padStart(6)}x  (wall, process included)`)
 	const expectedPath = join(here, `${name}.out`)
 	const expected = existsSync(expectedPath) ? readFileSync(expectedPath, 'utf8').trim() : null
 	if (expected !== results.join('\n')) {

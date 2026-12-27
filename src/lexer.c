@@ -14,6 +14,9 @@ Text state_value;
 Node *state_child = NULL;
 double state_token = 1;
 long state_index = 0;
+long state_line = 1;
+long state_column = 1;
+static long state_line_start = 0;
 double state_caret = 0;
 int64_t state_count = 0;
 Text *state_path = NULL;
@@ -38,9 +41,56 @@ static long ix (double value) {
 	return (long)value;
 }
 
+static void locate_index (long index) {
+	long line = 1;
+	long column = 1;
+	long start = 0;
+	size_t limit = state_value.length;
+	if (index < 0) index = 0;
+	if ((size_t)index > limit) index = (long)limit;
+	if (state_value.units) {
+		for (long i = 0; i < index; i++) {
+			if (state_value.units[i] == '\n') {
+				line++;
+				column = 1;
+				start = i + 1;
+			} else {
+				column++;
+			}
+		}
+	}
+	state_line = line;
+	state_column = column;
+	state_line_start = start;
+}
+
 double lexer_jump (double value) {
-	state_index = ix(value);
+	long next = ix(value);
+	long prev = state_index;
+	state_index = next;
+	if (next == prev + 1) {
+		if (prev >= 0 && (size_t)prev < state_value.length && state_value.units[prev] == '\n') {
+			state_line++;
+			state_column = 1;
+			state_line_start = next;
+		} else if ((size_t)next <= state_value.length) {
+			state_column++;
+		}
+	} else if (next == prev - 1) {
+		if (next < state_line_start) {
+			locate_index(next);
+		} else {
+			state_column--;
+		}
+	} else if (next != prev) {
+		locate_index(next);
+	}
 	return value;
+}
+
+void lexer_restore_index (long index) {
+	state_index = index;
+	locate_index(index);
 }
 
 double lexer_move (double value) {
@@ -121,11 +171,56 @@ Node *lexer_next_set (Node *value) {
 	return value;
 }
 
+static int state_loaded = 0;
+static int entry_path_set = 0;
+static Text entry_path;
+static int state_error_placed = 0;
+static long state_error_line = 1;
+static long state_error_column = 1;
+
 void lexer_open (Text *value) {
 	state_value = *value;
 	state_child = NULL;
 	state_token = 1;
 	state_index = 0;
+	state_line = 1;
+	state_column = 1;
+	state_line_start = 0;
+	state_loaded = 1;
+	if (!entry_path_set && state_path) {
+		entry_path = *state_path;
+		entry_path_set = 1;
+	}
+}
+
+void ally_locate (long line, long column) {
+	state_error_placed = line > 0;
+	state_error_line = line;
+	state_error_column = column;
+}
+
+static void error_position (long *line, long *column) {
+	if (state_error_placed) {
+		*line = state_error_line;
+		*column = state_error_column;
+	} else {
+		*line = state_line;
+		*column = state_column;
+	}
+}
+
+/* Entry-file errors keep the CLI path; imported modules use the path the loader interned. */
+static const char *error_source_name (void) {
+	if (!state_path || !entry_path_set || text_equal(state_path, &entry_path)) {
+		return ally_source_name;
+	}
+	unsigned char *bytes = NULL;
+	size_t count = text_to_utf8(ally_arena, *state_path, &bytes);
+	char *out = malloc(count + 1);
+	if (!out) ally_fatal("ally: out of memory");
+	memcpy(out, bytes, count);
+	out[count] = 0;
+	return out;
 }
 
 double lexer_whitespace (double value) {
@@ -597,14 +692,34 @@ void ally_fatal (const char *message) {
 	exit(1);
 }
 
+void ally_error_at (const char *message, long line, long column) {
+	if (state_loaded) {
+		fprintf(stderr, "%s:%ld:%ld: %s\n", error_source_name(), line, column, message);
+	} else {
+		fprintf(stderr, "%s\n", message);
+	}
+	exit(1);
+}
+
 void ally_error (const char *message) {
-	fprintf(stderr, "%s\n", message);
+	long line, column;
+	error_position(&line, &column);
+	ally_error_at(message, line, column);
+}
+
+void ally_fail_at (long line, long column) {
+	if (state_loaded) {
+		fprintf(stderr, "%s:%ld:%ld: ally: syntax error\n", error_source_name(), line, column);
+	} else {
+		fprintf(stderr, "ally: syntax error in %s\n", ally_source_name);
+	}
 	exit(1);
 }
 
 void ally_fail (void) {
-	fprintf(stderr, "ally: syntax error in %s\n", ally_source_name);
-	exit(1);
+	long line, column;
+	error_position(&line, &column);
+	ally_fail_at(line, column);
 }
 
 void arena_init (Arena *arena, size_t capacity) {
@@ -1068,6 +1183,8 @@ static Node *make_node (int64_t token, int64_t value, int64_t props) {
 	node->value = value;
 	node->props = props;
 	node->caret = state_index;
+	node->line = state_line;
+	node->column = state_column;
 	return node;
 }
 

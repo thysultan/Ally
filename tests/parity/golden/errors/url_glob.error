@@ -1,2 +1,2 @@
 exit 1
-ally: missing module http://127.0.0.1:18780/{a,b}.ally
+tests/parity/errors/url_glob.ally:1:54: ally: missing module http://127.0.0.1:18780/{a,b}.ally

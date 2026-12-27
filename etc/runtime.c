@@ -1,5 +1,6 @@
 // Ally runtime, compiled once into runtime.o and linked into every generated program. Its interface,
 // including the fast paths generated code contains inline, is runtime.h.
+#define ALLY_RUNTIME
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #ifdef __APPLE__
@@ -304,7 +305,7 @@ static p64 mkarr_obj (i64 n) {
 #define DEC_HI ((__int128)36028797018963967LL)
 #define DEC_LO ((__int128)-36028797018963968LL)
 
-static const __int128 dec_p10_table[39] = {
+const __int128 dec_p10_table[39] = {
 	(__int128)1ULL, (__int128)10ULL, (__int128)100ULL, (__int128)1000ULL,
 	(__int128)10000ULL, (__int128)100000ULL, (__int128)1000000ULL, (__int128)10000000ULL,
 	(__int128)100000000ULL, (__int128)1000000000ULL, (__int128)10000000000ULL, (__int128)100000000000ULL,
@@ -333,33 +334,7 @@ static i64 dec_digits (__int128 m) {
 	return d < 39 && m >= dec_p10_table[d] ? d + 1 : d;
 }
 
-// (u1 * 2^64 + u0) / v for u1 < v, so the quotient fits 64 bits, with two 64-bit hardware divides
-// (Hacker's Delight divlu). arm64 has no 128 by 64 divide, and the library's general one is far slower.
-static inline __attribute__((always_inline)) u64 dec_divlu (u64 u1, u64 u0, u64 v, u64 *rem) {
-	const u64 b = 1ULL << 32;
-	int s = __builtin_clzll(v);
-	v <<= s;
-	u64 vn1 = v >> 32, vn0 = v & 0xFFFFFFFF;
-	u64 un32 = s ? (u1 << s) | (u0 >> (64 - s)) : u1;
-	u64 un10 = u0 << s;
-	u64 un1 = un10 >> 32, un0 = un10 & 0xFFFFFFFF;
-	u64 q1 = un32 / vn1, rhat = un32 - q1 * vn1;
-	while (q1 >= b || q1 * vn0 > b * rhat + un1) {
-		q1--;
-		rhat += vn1;
-		if (rhat >= b) break;
-	}
-	u64 un21 = un32 * b + un1 - q1 * v;
-	u64 q0 = un21 / vn1;
-	rhat = un21 - q0 * vn1;
-	while (q0 >= b || q0 * vn0 > b * rhat + un0) {
-		q0--;
-		rhat += vn1;
-		if (rhat >= b) break;
-	}
-	*rem = (un21 * b + un0 - q0 * v) >> s;
-	return q1 * b + q0;
-}
+// dec_divlu lives in runtime.h
 
 // (u1 * 2^64 + u0) / 10^k for u1 < 10^k. Each case divides by a constant, which the compiler turns
 // into multiplications; a hardware divide by a variable 10^k costs several times as much.
@@ -401,12 +376,12 @@ static int dec_ends_zero (__int128 m) {
 
 // dec_round_at[neg][k]: the least m whose rounding to k fewer digits exceeds the top coefficient, which is
 // DEC_HI, or one more for a negative coefficient
-static __int128 dec_round_at[2][20];
+__int128 dec_round_at[2][20];
 
 // m / 10^k for m below 2^124 is the top of m * dec_recip[k] shifted right by dec_recip_shift[k], with
 // dec_recip[k] = ceil(2^shift / 10^k) and shift = 124 + ceil(log2 10^k) (Granlund and Montgomery)
-static unsigned __int128 dec_recip[20];
-static int dec_recip_shift[20];
+unsigned __int128 dec_recip[20];
+int dec_recip_shift[20];
 
 __attribute__((constructor)) static void dec_round_init (void) {
 	for (int neg = 0; neg < 2; neg++) {
@@ -428,23 +403,10 @@ __attribute__((constructor)) static void dec_round_init (void) {
 	}
 }
 
-// m / 10^k with its remainder, for 1 <= k <= 19 and m below 2^124 with a quotient that fits 64 bits
-static inline __attribute__((always_inline)) u64 dec_recip_div (unsigned __int128 m, i64 k, u64 *rem) {
-	u64 m0 = (u64)m, m1 = (u64)(m >> 64), r0 = (u64)dec_recip[k], r1 = (u64)(dec_recip[k] >> 64);
-	unsigned __int128 t = (unsigned __int128)m0 * r0;
-	t = (unsigned __int128)m0 * r1 + (u64)(t >> 64);
-	u64 a1 = (u64)t, a2 = (u64)(t >> 64);
-	t = (unsigned __int128)m1 * r0 + a1;
-	t = (unsigned __int128)m1 * r1 + a2 + (u64)(t >> 64);
-	u64 q = (u64)(t >> (dec_recip_shift[k] - 128));
-	*rem = (u64)(m - (unsigned __int128)q * (u64)dec_p10_table[k]);
-	return q;
-}
-
 // the usual rounding of a positive m above 64 bits or above the top coefficient, in one division: drop
 // the digits beyond 17, or one more when the 17 left would round past the top coefficient. The
-// exponent advances by the digits dropped and trailing fraction zeros go. Returns 0 when m or the
-// exponent is out of this path's reach, for dec_pack's general rounding.
+// exponent advances by the digits dropped. Returns 0 when m or the exponent is out of this path's
+// reach, for dec_pack's general rounding.
 static inline __attribute__((always_inline)) i64 dec_round (__int128 m, i64 *exponent, int neg) {
 	i64 k = dec_digits(m) - 17;
 	if (k < 0) k = 0;
@@ -457,21 +419,19 @@ static inline __attribute__((always_inline)) i64 dec_round (__int128 m, i64 *exp
 	u64 r, p = (u64)dec_p10_table[k];
 	u64 s = dec_recip_div(u, k, &r);
 	s += r >= p - r;
-	if (e < 0) while (e < 0 && s % 10 == 0) { s /= 10; e++; }
 	*exponent = e;
 	return (i64)s;
 }
 
-static i64 dec_pack_slow (__int128 c, i64 e);
 
-// pack a coefficient and exponent into a number, normalizing as dec64 requires: excess digits are
-// dropped in one step with a single round half away from zero, so a result is never rounded twice
+// pack a coefficient and exponent into a number. Trailing zeros stay unless the coefficient or
+// exponent cannot be stored; excess digits are dropped in one step with a single round half away
+// from zero, so a result is never rounded twice
 static inline __attribute__((always_inline)) i64 dec_pack (__int128 c, i64 e) {
 	if (c == 0) return 0;
 	if (c <= INT64_MAX && c >= INT64_MIN) {
-		i64 s = (i64)c, x = e;
-		while (x < 0 && s % 10 == 0) { s /= 10; x++; }
-		if (s >= (i64)DEC_LO && s <= (i64)DEC_HI && x >= -127 && x <= 127) return cof_to_dec(s) | exp_to_dec(x);
+		i64 s = (i64)c;
+		if (s >= (i64)DEC_LO && s <= (i64)DEC_HI && e >= -127 && e <= 127) return cof_to_dec(s) | exp_to_dec(e);
 	}
 	if (e >= -127) {
 		int neg = c < 0;
@@ -481,13 +441,15 @@ static inline __attribute__((always_inline)) i64 dec_pack (__int128 c, i64 e) {
 	return dec_pack_slow(c, e);
 }
 
-static __attribute__((noinline)) i64 dec_pack_slow (__int128 c, i64 e) {
-	// drop trailing fraction zeros, in 64 bits once the coefficient fits; a coefficient and exponent that
-	// then fit DEC64 need nothing else
-	while (e < 0 && (c > INT64_MAX || c < INT64_MIN) && dec_ends_zero(c < 0 ? -c : c)) { c /= 10; e++; }
+__attribute__((noinline)) i64 dec_pack_slow (__int128 c, i64 e) {
+	// drop trailing zeros only while the coefficient or exponent cannot be stored; a value that then
+	// fits DEC64 keeps any zeros that remain
+	while (e < 127 && (c > DEC_HI || c < DEC_LO || e < -127) && c != 0 && dec_ends_zero(c < 0 ? -c : c)) {
+		c /= 10;
+		e++;
+	}
 	if (c <= INT64_MAX && c >= INT64_MIN) {
 		i64 s = (i64)c;
-		while (e < 0 && s % 10 == 0) { s /= 10; e++; }
 		if (s >= (i64)DEC_LO && s <= (i64)DEC_HI && e >= -127 && e <= 127) return cof_to_dec(s) | exp_to_dec(e);
 		c = s;
 	}
@@ -509,13 +471,11 @@ static __attribute__((noinline)) i64 dec_pack_slow (__int128 c, i64 e) {
 		}
 		e += k;
 		if (m == 0) return 0;
-		i64 s = (i64)m;
-		while (e < 0 && s % 10 == 0) { s /= 10; e++; }
-		m = s;
 	}
 	// a large exponent with a short coefficient still fits once the coefficient takes the zeros
 	while (e > 127 && m * 10 <= top) { m *= 10; e--; }
 	if (e > 127) return IS_NIL; // too large to represent: nan
+	if (e < -127) return 0;
 	c = neg ? -m : m;
 	return (i64)(((u64)(i64)c << 8) | ((u64)e & 0xFF));
 }
@@ -605,6 +565,61 @@ static const i64 dec_pow10[18] = {1, 10, 100, 1000, 10000, 100000, 1000000, 1000
 	1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000,
 	1000000000000000, 10000000000000000, 100000000000000000};
 
+i64 num_pack64_slow (i64 c, i64 e) {
+	return dec_pack(c, e);
+}
+
+static i64 num_pack64_rt (i64 c, i64 e) {
+	if (!c) return 0;
+	if (c >= (i64)DEC_LO && c <= (i64)DEC_HI && e >= -127 && e <= 127)
+		return cof_to_dec(c) | exp_to_dec(e);
+	return dec_pack(c, e);
+}
+
+// mixed exponents that still align in 64 bits, without the wide path's 128-bit work
+i64 num_add_mixed (i64 a, i64 b, i64 sign) {
+	i64 ea = dec_e(a), eb = dec_e(b);
+	if (ea != -128 && eb != -128) {
+		i64 x = get_to_cof(a), y = get_to_cof(b), scaled, sum;
+		if (sign < 0) y = -y;
+		if (x == 0) return sign < 0 ? num_pack64_rt(-get_to_cof(b), eb) : b;
+		if (y == 0) return a;
+		if (ea > eb) {
+			i64 gap = ea - eb;
+			if (gap <= 17 && !__builtin_mul_overflow(x, dec_pow10[gap], &scaled)
+				&& !__builtin_add_overflow(scaled, y, &sum))
+				return num_pack64_rt(sum, eb);
+		} else if (eb > ea) {
+			i64 gap = eb - ea;
+			if (gap <= 17 && !__builtin_mul_overflow(y, dec_pow10[gap], &scaled)
+				&& !__builtin_add_overflow(scaled, x, &sum))
+				return num_pack64_rt(sum, ea);
+		}
+	}
+	return num_add_wide(a, b, sign);
+}
+
+i64 num_cmp_mixed (i64 a, i64 b) {
+	i64 ea = dec_e(a), eb = dec_e(b);
+	if (ea != -128 && eb != -128) {
+		i64 x = get_to_cof(a), y = get_to_cof(b), scaled;
+		if (x == 0) return y < 0 ? 1 : y > 0 ? -1 : 0;
+		if (y == 0) return x < 0 ? -1 : 1;
+		if (ea > eb) {
+			i64 gap = ea - eb;
+			if (gap >= 17) return x < 0 ? -1 : 1;
+			if (!__builtin_mul_overflow(x, dec_pow10[gap], &scaled))
+				return scaled < y ? -1 : scaled > y;
+		} else if (eb > ea) {
+			i64 gap = eb - ea;
+			if (gap >= 17) return y < 0 ? 1 : -1;
+			if (!__builtin_mul_overflow(y, dec_pow10[gap], &scaled))
+				return x < scaled ? -1 : x > scaled;
+		}
+	}
+	return num_cmp_wide(a, b);
+}
+
 i64 num_add_wide (i64 a, i64 b, i64 sign) {
 	if (dec_c(a) == 0) return dec_pack(sign * dec_c(b), dec_e(b));
 	if (dec_c(b) == 0) return dec_pack(dec_c(a), dec_e(a));
@@ -636,20 +651,65 @@ static i64 num_mul (i64 a, i64 b) {
 	return dec_pack(dec_c(a) * dec_c(b), dec_e(a) + dec_e(b));
 }
 
+static i64 dec_udigits (u64 m) {
+	i64 bits = m ? 64 - __builtin_clzll(m) : 1;
+	i64 d = (((bits - 1) * 1233) >> 12) + 1;
+	return d < 20 && m >= (u64)dec_p10_table[d] ? d + 1 : d;
+}
+
+static i64 num_div (i64 a, i64 b);
+
+// exported for tcc builds and for runtime.c, which declares it because ALLY_RUNTIME skips the header inline
+i64 num_div_finish (u64 q, i64 e, int neg) {
+	__int128 c = neg ? -(__int128)q : (__int128)q;
+	if (q <= (u64)DEC_HI && e >= -127 && e <= 127) return cof_to_dec((i64)c) | exp_to_dec(e);
+	if (e >= -127) {
+		i64 v = dec_round(q, &e, neg);
+		if (v) return cof_to_dec(neg ? -v : v) | exp_to_dec(e);
+	}
+	return dec_pack_slow(c, e);
+}
+
+i64 num_div_slow (i64 a, i64 b) {
+	return num_div(a, b);
+}
+
 static i64 num_div (i64 a, i64 b) {
-	if (dec_c(b) == 0) return IS_NIL; // division by zero is nan
-	if (dec_c(a) == 0) return 0;
+	i64 xa = get_to_cof(a), xb = get_to_cof(b);
+	if (xb == 0) return IS_NIL; // division by zero is nan
+	if (xa == 0) return 0;
 	// scale the numerator to 18 digits more than the divisor, so the quotient has 18 or 19 digits (beyond
 	// the 17 a coefficient keeps) and still fits 64 bits; truncating it before dec_pack rounds cannot cross
 	// a rounding boundary, since the cut part is below 1
-	__int128 ca = dec_c(a), cb = dec_c(b);
-	int neg = (ca < 0) != (cb < 0);
-	if (ca < 0) ca = -ca;
-	if (cb < 0) cb = -cb;
-	i64 s = dec_digits(cb) + 18 - dec_digits(ca);
-	unsigned __int128 n = (unsigned __int128)(ca * dec_p10(s));
-	u64 r, q = dec_divlu((u64)(n >> 64), (u64)n, (u64)cb, &r);
-	return dec_pack(neg ? -(__int128)q : (__int128)q, dec_e(a) - dec_e(b) - s);
+	int neg = (xa < 0) != (xb < 0);
+	u64 ca = xa < 0 ? 0 - (u64)xa : (u64)xa;
+	u64 cb = xb < 0 ? 0 - (u64)xb : (u64)xb;
+	i64 s = dec_udigits(cb) + 18 - dec_udigits(ca);
+	u64 q;
+	if (s < 0) {
+		// dec_p10 leaves a negative scale as 1, so the dividend is divided as it stands
+		q = ca / cb;
+	} else if (s <= 19) {
+		u64 p = (u64)dec_p10_table[s];
+		if (ca <= UINT64_MAX / p) q = (ca * p) / cb;
+		else {
+			unsigned __int128 n = (unsigned __int128)ca * p;
+			u64 r;
+			q = (u64)(n >> 64) == 0 ? (u64)n / cb : dec_divlu((u64)(n >> 64), (u64)n, cb, &r);
+		}
+	} else {
+		unsigned __int128 n = (unsigned __int128)ca * (unsigned __int128)dec_p10(s);
+		u64 r;
+		q = (u64)(n >> 64) == 0 ? (u64)n / cb : dec_divlu((u64)(n >> 64), (u64)n, cb, &r);
+	}
+	i64 e = dec_e(a) - dec_e(b) - s;
+	__int128 c = neg ? -(__int128)q : (__int128)q;
+	if (q <= (u64)DEC_HI && e >= -127 && e <= 127) return cof_to_dec((i64)c) | exp_to_dec(e);
+	if (e >= -127) {
+		i64 v = dec_round(q, &e, neg);
+		if (v) return cof_to_dec(neg ? -v : v) | exp_to_dec(e);
+	}
+	return dec_pack_slow(c, e);
 }
 
 static i64 num_mod (i64 a, i64 b) {
@@ -674,7 +734,9 @@ i64 num_cmp_wide (i64 a, i64 b) {
 	__int128 x, y;
 	i64 e;
 	if (!num_align(a, b, &x, &y, &e)) {
-		// the term with the larger exponent outweighs the other entirely
+		// a zero is smaller or larger by the other term's sign; otherwise the larger exponent outweighs
+		if (dec_c(a) == 0) return dec_c(b) < 0 ? 1 : dec_c(b) > 0 ? -1 : 0;
+		if (dec_c(b) == 0) return dec_c(a) < 0 ? -1 : 1;
 		__int128 d = dec_e(a) > dec_e(b) ? dec_c(a) : -dec_c(b);
 		return d < 0 ? -1 : d > 0;
 	}
@@ -1608,44 +1670,40 @@ static i64 shift_count (i64 b) {
 	return (s < 0 || s > 63) ? -1 : s;
 }
 
-i64 any_to_nor (i64 a, i64 b) {
+i64 any_to_nor_wide (i64 a, i64 b) {
 	if (any_is_nan(a) || any_is_nan(b)) return IS_NIL;
 	return dec_pack(dec_int(a) | dec_int(b), 0);
 }
 
-i64 any_to_xor (i64 a, i64 b) {
+i64 any_to_xor_wide (i64 a, i64 b) {
 	if (any_is_nan(a) || any_is_nan(b)) return IS_NIL;
 	return dec_pack(dec_int(a) ^ dec_int(b), 0);
 }
 
-i64 any_to_and (i64 a, i64 b) {
+i64 any_to_and_wide (i64 a, i64 b) {
 	if (any_is_nan(a) || any_is_nan(b)) return IS_NIL;
 	return dec_pack(dec_int(a) & dec_int(b), 0);
 }
 
-i64 any_to_sal (i64 a, i64 b) {
+i64 any_to_sal_wide (i64 a, i64 b) {
 	i64 s = shift_count(b);
 	if (any_is_nan(a) || s < 0) return IS_NIL;
 	return dec_pack((i64)(int32_t)((uint32_t)(int32_t)dec_int(a) << (s & 31)), 0);
 }
 
-i64 any_to_sar (i64 a, i64 b) {
+i64 any_to_sar_wide (i64 a, i64 b) {
 	i64 s = shift_count(b);
 	if (any_is_nan(a) || s < 0) return IS_NIL;
 	return dec_pack((i64)((int32_t)dec_int(a) >> (s & 31)), 0);
 }
 
-i64 any_to_sll (i64 a, i64 b) {
-	return any_to_sal(a, b);
-}
-
-i64 any_to_slr (i64 a, i64 b) {
+i64 any_to_slr_wide (i64 a, i64 b) {
 	i64 s = shift_count(b);
 	if (any_is_nan(a) || s < 0) return IS_NIL;
 	return dec_pack((i64)((uint32_t)(int32_t)dec_int(a) >> (s & 31)), 0);
 }
 
-i64 any_to_not (i64 a, i64 b) {
+i64 any_to_not_wide (i64 a, i64 b) {
 	if (any_is_nan(a)) return IS_NIL;
 	return dec_pack(~dec_int(a), 0);
 }
@@ -2431,10 +2489,11 @@ void idx_set_f64_wide (i64 index, i64 container, f64 v) {
 			return;
 		}
 	}
-	if (any_is_mem(container) && (index & 0xFF) == 0) {
+	i64 at = (index & 0xFF) == 0 ? index >> 8 : any_is_nan(index) ? -1 : any_to_int(index);
+	if (any_is_mem(container) && at >= 0) {
 		p64 obj = any_to_val(container, p64);
 		if (arr_is_raw(obj) ? arr_raw_len(obj) == 0 : len_to_get(obj, i64) == 0) obj[0] = 1;
-		i64 n = arr_raw_len(obj), i = index >> 8;
+		i64 n = arr_raw_len(obj), i = at;
 		if (arr_is_f64(obj) && i == n) {
 			p64 mem = mem_to_get(obj, p64);
 			if (!mem || n >= heap_size(mem) / (i64)sizeof(i64)) {
@@ -2933,7 +2992,8 @@ static i64 mod_object (i64 n, const char **names, x64 *natives) {
 	len_to_set(obj, n);
 	mem_to_set(obj, mem);
 	fun_to_set(obj, &fun_of_sub);
-	return sub_to_any(obj);
+	i64 module = sub_to_any(obj);
+	return module;
 }
 
 // builtin math module: every function works in DEC64 or wide decimal and rounds once, so no
@@ -2961,34 +3021,14 @@ static i64 math_ceil (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return dec_round
 static i64 math_round (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return dec_round_mode(arv[0], 3); }
 static i64 math_sign (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return dec_pack(dec_c(arv[0]) > 0 ? 1 : dec_c(arv[0]) < 0 ? -1 : 0, 0); }
 
-// square root rounded once into DEC64 using 128-bit integers: the coefficient is scaled to 36 or 37
-// digits with an even exponent, so the integer root has 18 or 19 digits and a nonzero remainder becomes
-// a sticky digit below them
-static i64 dec_sqrt (i64 v) {
-	__int128 c = dec_c(v);
-	i64 e = dec_e(v);
-	if (c < 0) return IS_NIL;
-	if (c == 0) return any_to_dec(0, 0);
-	u128 n = (u128)c;
-	const u128 low = (u128)10000000000000000000ULL * 10000000000000000ULL;
-	int digits = 1;
-	for (u64 t = (u64)c; t >= 10; t /= 10) digits++;
-	if (digits < 36) { n *= wd_p10(36 - digits); e -= 36 - digits; }
-	while (n < low) { n *= 10; e--; }
-	if (e & 1) { n *= 10; e--; }
-	// the double root is good to about 16 of the 19 digits, so one Newton step leaves it within one
-	// n is below 10^37, so its root and n / root fit 64 bits
-	u64 r0 = (u64)sqrt((f64)(u64)(n >> 64) * 18446744073709551616.0 + (f64)(u64)n), rem;
-	u128 r = ((u128)r0 + dec_divlu((u64)(n >> 64), (u64)n, r0, &rem)) / 2;
-	while (r * r > n) r--;
-	while ((r + 1) * (r + 1) <= n) r++;
-	return dec_pack((__int128)(r * 10 + (r * r != n)), e / 2 - 1);
-}
-
 static i64 math_sqrt (i64 arc, p64 arv, p64 art) {
 	if (arc >= 1 && any_is_flt(arv[0])) return flt_to_any(sqrt(flt_to_val(arv[0])));
 	MATH_ARG(1);
-	return dec_sqrt(arv[0]);
+	return ally_sqrt_dec(arv[0]);
+}
+
+i64 ally_math_sqrt (i64 v) {
+	return ally_math_sqrt_inline(v);
 }
 
 static i64 math_cbrt (i64 arc, p64 arv, p64 art) {
@@ -3231,8 +3271,6 @@ static const char *math_constants[] = {
 	"1.414213562373095048801688724209698079",  // SQRT2
 };
 
-i64 math_module, math_sqrt_fun, math_sqrt_key, math_sqrt_at;
-
 i64 mod_math (void) {
 	static i64 module = 0;
 	if (module) return module;
@@ -3257,14 +3295,6 @@ i64 mod_math (void) {
 	mem_to_set(obj, mem);
 	fun_to_set(obj, &fun_of_sub);
 	module = sub_to_any(obj);
-	for (i64 i = 0; i < fns; i++) {
-		if (natives[i] == math_sqrt) {
-			math_sqrt_at = i;
-			math_sqrt_fun = mem[i];
-			math_sqrt_key = sub_keys(mem)[i];
-		}
-	}
-	math_module = module;
 	return module;
 }
 
@@ -3840,8 +3870,7 @@ static void promise_flush (void) {
 }
 
 #define FIBER_STACK (1 << 20)
-#define FIBER_RS (1 << 20)
-#define FIBER_ARG 900000
+#define FIBER_RS (1 << 12)
 
 typedef struct {
 	i64 rax, rbx, rcx, rdx, rsi, rdi, nop, rip, arc, ally_err;
@@ -3931,11 +3960,60 @@ struct fiber {
 	fiber *await_link, *resume_link, *link;
 };
 
-static fiber *fibers = NULL, *fiber_now = NULL, *resume_head = NULL, *resume_tail = NULL;
+static fiber *fibers = NULL, *fiber_now = NULL, *resume_head = NULL, *resume_tail = NULL, *fiber_idle = NULL;
 static fiber_regs main_regs;
 static void *main_sp = NULL;
 static int main_saved = 0;
 static i64 main_promise = 0;
+static p64 root_ars = NULL, root_are = NULL, root_ars_end = NULL;
+
+/* Fibers share the program register stack, so globals stay in one place. */
+static void fiber_roots (void) {
+	if (!root_ars && ars) {
+		root_ars = ars;
+		root_are = are;
+		root_ars_end = ars_end;
+	}
+}
+
+static void fiber_bind (fiber *item) {
+	fiber_roots();
+	ars = root_ars;
+	are = root_are;
+	ars_end = root_ars_end;
+	arv = item->rs;
+	art = item->frame;
+	arc = item->arc;
+}
+
+static fiber *fiber_alloc (void) {
+	fiber *item = fiber_idle;
+	if (item) {
+		fiber_idle = item->link;
+		char *stack = item->stack;
+		p64 rs = item->rs;
+		memset(item, 0, sizeof *item);
+		item->stack = stack;
+		item->rs = rs;
+		memset(rs, 0, FIBER_RS * sizeof(i64));
+		return item;
+	}
+	item = calloc(1, sizeof *item);
+	if (!item) ally_fail("out of memory");
+	item->stack = malloc(FIBER_STACK);
+	item->rs = calloc(FIBER_RS, sizeof(i64));
+	if (!item->stack || !item->rs) ally_fail("out of memory");
+	return item;
+}
+
+static void fiber_release (fiber *item) {
+	if (!item || item->gen) return;
+	fiber **link = &fibers;
+	while (*link && *link != item) link = &(*link)->link;
+	if (*link) *link = item->link;
+	item->link = fiber_idle;
+	fiber_idle = item;
+}
 
 static fiber *fiber_await_next (fiber *item) {
 	return item ? item->await_link : NULL;
@@ -4001,16 +4079,10 @@ static void fiber_enter (fiber *item, int fresh) {
 	main_saved = 1;
 	fiber_now = item;
 	if (fresh) {
-		ars = item->rs;
-		ars_end = item->rs + FIBER_RS;
-		arv = item->rs + FIBER_ARG;
-		art = item->frame;
-		arc = item->arc;
+		fiber_bind(item);
 		ally_jmp = 0;
 	} else {
 		fiber_load(&item->regs);
-		ars = item->rs;
-		ars_end = item->rs + FIBER_RS;
 	}
 }
 
@@ -4051,7 +4123,7 @@ static void fiber_run (void) {
 	fiber *item = fiber_now;
 	j64 jmp, *prev = ally_jmp;
 	ally_jmp = &jmp;
-	if (ally_setjmp(jmp) == 0) item->result = item->body(item->arc, item->rs + FIBER_ARG, item->frame);
+	if (ally_setjmp(jmp) == 0) item->result = item->body(item->arc, item->rs, item->frame);
 	else {
 		item->threw = 1;
 		item->result = ally_err;
@@ -4068,7 +4140,10 @@ static void fiber_resume (fiber *item) {
 	ally_ctx_switch(&item->ret, &item->ctx);
 	int done = item->done;
 	fiber_leave();
-	if (done) fiber_finish(item);
+	if (done) {
+		fiber_finish(item);
+		fiber_release(item);
+	}
 }
 
 static int fiber_flush (void) {
@@ -4090,19 +4165,14 @@ static int fibers_pending (void) {
 }
 
 i64 ally_async (x64 body, i64 arc_in, p64 arv_in, p64 art_in) {
-	fiber *item = calloc(1, sizeof *item);
-	if (!item) ally_fail("out of memory");
-	item->stack = malloc(FIBER_STACK);
-	item->rs = calloc(FIBER_RS, sizeof(i64));
-	if (!item->stack || !item->rs) ally_fail("out of memory");
+	fiber *item = fiber_alloc();
 	item->body = body;
 	item->arc = arc_in;
 	item->frame = art_in;
-	item->promise = promise_make();
-	if (ars) memcpy(item->rs, ars, (size_t)FIBER_ARG * sizeof(i64));
 	if (arv_in && arc_in > 0) {
 		if (arc_in > 4096) ally_fail("too many arguments");
-		for (i64 i = 0; i < arc_in; i++) item->rs[FIBER_ARG + i] = arv_in[i];
+		if (arc_in > FIBER_RS) ally_fail("too many arguments");
+		for (i64 i = 0; i < arc_in; i++) item->rs[i] = arv_in[i];
 	}
 	item->link = fibers;
 	fibers = item;
@@ -4120,38 +4190,40 @@ i64 ally_async (x64 body, i64 arc_in, p64 arv_in, p64 art_in) {
 		main_saved = 1;
 	}
 	fiber_now = item;
-	ars = item->rs;
-	ars_end = item->rs + FIBER_RS;
-	arv = item->rs + FIBER_ARG;
-	art = item->frame;
-	arc = item->arc;
+	fiber_bind(item);
 	ally_jmp = 0;
 	ally_ctx_switch(&item->ret, &item->ctx);
 	int done = item->done;
 	if (!done) fiber_save(&item->regs);
 	fiber_now = prev;
-	if (prev) {
-		fiber_load(&saved);
-		ars = prev->rs;
-		ars_end = prev->rs + FIBER_RS;
-	} else {
+	if (prev) fiber_load(&saved);
+	else {
 		fiber_load(&main_regs);
 		main_sp = saved_sp;
 		main_saved = saved_main;
 	}
-	if (done) fiber_finish(item);
+	if (done) {
+		fiber_finish(item);
+		/* The body finished without suspending, so the call returns that result.
+		   A promise is returned only when a pending await suspends the fiber. */
+		i64 result = item->result;
+		int threw = item->threw;
+		fiber_release(item);
+		if (threw) ally_throw(result);
+		return result;
+	}
+	if (!item->promise) ally_fail("await did not start a promise");
 	return item->promise;
 }
 
 static void fiber_suspend (void) {
 	fiber *item = fiber_now;
 	if (!item) ally_fail("await outside async function");
+	if (!item->gen && !item->promise) item->promise = promise_make();
 	fiber_save(&item->regs);
 	ally_ctx_switch(&item->ctx, &item->ret);
 	fiber_now = item;
 	fiber_load(&item->regs);
-	ars = item->rs;
-	ars_end = item->rs + FIBER_RS;
 }
 
 static void await_top (i64 value) {
@@ -4187,18 +4259,14 @@ i64 any_to_await (i64 value) {
 }
 
 static fiber *fiber_make (x64 body, i64 arc_in, p64 arv_in, p64 art_in) {
-	fiber *item = calloc(1, sizeof *item);
-	if (!item) ally_fail("out of memory");
-	item->stack = malloc(FIBER_STACK);
-	item->rs = calloc(FIBER_RS, sizeof(i64));
-	if (!item->stack || !item->rs) ally_fail("out of memory");
+	fiber *item = fiber_alloc();
 	item->body = body;
 	item->arc = arc_in;
 	item->frame = art_in;
-	if (ars) memcpy(item->rs, ars, (size_t)FIBER_ARG * sizeof(i64));
 	if (arv_in && arc_in > 0) {
 		if (arc_in > 4096) ally_fail("too many arguments");
-		for (i64 i = 0; i < arc_in; i++) item->rs[FIBER_ARG + i] = arv_in[i];
+		if (arc_in > FIBER_RS) ally_fail("too many arguments");
+		for (i64 i = 0; i < arc_in; i++) item->rs[i] = arv_in[i];
 	}
 	item->link = fibers;
 	fibers = item;
@@ -4219,26 +4287,17 @@ static void fiber_jump (fiber *item, int fresh) {
 	}
 	fiber_now = item;
 	if (fresh) {
-		ars = item->rs;
-		ars_end = item->rs + FIBER_RS;
-		arv = item->rs + FIBER_ARG;
-		art = item->frame;
-		arc = item->arc;
+		fiber_bind(item);
 		ally_jmp = 0;
 	} else {
 		fiber_load(&item->regs);
-		ars = item->rs;
-		ars_end = item->rs + FIBER_RS;
 	}
 	ally_ctx_switch(&item->ret, &item->ctx);
 	int done = item->done;
 	if (!done) fiber_save(&item->regs);
 	fiber_now = prev;
-	if (prev) {
-		fiber_load(&saved);
-		ars = prev->rs;
-		ars_end = prev->rs + FIBER_RS;
-	} else {
+	if (prev) fiber_load(&saved);
+	else {
 		fiber_load(&main_regs);
 		main_sp = saved_sp;
 		main_saved = saved_main;
@@ -5208,6 +5267,39 @@ i64 mod_date (void) {
 	return module;
 }
 
+// builtin performance module: monotonic milliseconds since the module was first loaded
+static struct timespec performance_origin;
+static int performance_ready = 0;
+
+static void performance_start (void) {
+	if (performance_ready) return;
+	clock_gettime(CLOCK_MONOTONIC, &performance_origin);
+	performance_ready = 1;
+}
+
+static i64 performance_now (i64 arc, p64 arv, p64 art) {
+	struct timespec ts;
+	performance_start();
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	i64 sec = (i64)ts.tv_sec - (i64)performance_origin.tv_sec;
+	i64 nsec = (i64)ts.tv_nsec - (i64)performance_origin.tv_nsec;
+	if (nsec < 0) {
+		sec--;
+		nsec += 1000000000;
+	}
+	return dec_pack((i64)sec * 1000000000 + nsec, -6);
+}
+
+i64 mod_performance (void) {
+	static i64 module = 0;
+	if (module) return module;
+	performance_start();
+	static const char *names[] = {"now"};
+	static x64 natives[] = {performance_now};
+	module = mod_object(1, names, natives);
+	return module;
+}
+
 // type helper methods: str.name(...) compiles to a direct call of typ_str_name(arc, arv), and each
 // checks its argument types first, returning null when they do not match
 
@@ -6066,6 +6158,34 @@ i64 typ_num_toFixed (i64 arc, p64 arv) {
 	return typ_done(&b);
 }
 
+static int cf_fixed_text (i64 v, int digits, char *out, size_t cap) {
+	if (any_is_nan(v) || digits < 0 || digits > 12) return 0;
+	sbuf b = {0};
+	typ_dec_fixed(v, digits, &b);
+	if ((size_t)b.len + 1 > cap) { free(b.data); return 0; }
+	for (i64 i = 0; i < b.len; i++) out[i] = (char)b.data[i];
+	out[b.len] = 0;
+	free(b.data);
+	return 1;
+}
+
+// Outward decimal bounds of a float interval, then Ally's decimal toFixed on both ends.
+int cf_fixed_print (f64 lo, f64 hi, int digits) {
+	if (!isfinite(lo) || !isfinite(hi) || digits < 0 || digits > 12) return 0;
+	if (lo > hi) { f64 t = lo; lo = hi; hi = t; }
+	f64 pad = (fabs(lo) + fabs(hi)) * 1e-15 + 1e-18;
+	lo -= pad;
+	hi += pad;
+	char a[64], b[64];
+	if (!cf_fixed_text(f64_to_dec(lo), digits, a, sizeof a)) return 0;
+	if (!cf_fixed_text(f64_to_dec(hi), digits, b, sizeof b)) return 0;
+	if (strcmp(a, b)) return 0;
+	// the decimal result lies in the interval, and both ends print the same Ally text
+	fputs(a, stdout);
+	fputc('\n', stdout);
+	return 1;
+}
+
 i64 typ_num_toPrecision (i64 arc, p64 arv) {
 	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
 	if (arc < 2 || any_is_nil(arv[1])) return typ_num_toString(1, arv);
@@ -6288,3 +6408,110 @@ i64 typ_num_toLocaleString (i64 arc, p64 arv) {
 	free(raw.data);
 	return typ_done(&b);
 }
+
+// pure-call memo: one growable dense table per function id, keyed by whole-number arguments
+MemoTab memo_tabs[MEMO_FIDS];
+
+static int memo_index (i64 v, i64 *out) {
+	if ((v & 0xFF) != 0) return 0;
+	i64 c = v >> 8;
+	if (c < 0 || c >= MEMO_CAP) return 0;
+	*out = c;
+	return 1;
+}
+
+static int memo_grow (MemoTab *t, i64 need, i64 arity) {
+	if (need <= t->dim && t->val) return 1;
+	i64 dim = t->dim ? t->dim : 8;
+	while (dim < need) {
+		if (dim > MEMO_CAP / 2) { dim = MEMO_CAP; break; }
+		dim *= 2;
+	}
+	if (dim < need || dim > MEMO_CAP) return 0;
+	i64 slots = arity == 2 ? dim * dim : dim;
+	i64 words = (slots + 63) / 64;
+	i64 *val = calloc((size_t)slots, sizeof(i64));
+	u64 *fill = calloc((size_t)words, sizeof(u64));
+	if (!val || !fill) { free(val); free(fill); return 0; }
+	if (t->val && t->dim) {
+		if (arity == 2) {
+			for (i64 i = 0; i < t->dim; i++) {
+				for (i64 j = 0; j < t->dim; j++) {
+					i64 old = i * t->dim + j, neu = i * dim + j;
+					if (t->fill[old >> 6] & (1ULL << (old & 63))) {
+						val[neu] = t->val[old];
+						fill[neu >> 6] |= 1ULL << (neu & 63);
+					}
+				}
+			}
+		} else {
+			for (i64 i = 0; i < t->dim; i++) {
+				if (t->fill[i >> 6] & (1ULL << (i & 63))) {
+					val[i] = t->val[i];
+					fill[i >> 6] |= 1ULL << (i & 63);
+				}
+			}
+		}
+	}
+	free(t->val);
+	free(t->fill);
+	t->val = val;
+	t->fill = fill;
+	t->dim = dim;
+	t->arity = arity;
+	return 1;
+}
+
+int ally_threads (void) {
+	static int n;
+	if (!n) {
+		long c = sysconf(_SC_NPROCESSORS_ONLN);
+		n = c < 1 ? 1 : c > 8 ? 8 : (int)c;
+	}
+	return n;
+}
+
+typedef struct {
+	i64 i0, i1;
+	void (*fn)(i64, i64, void *);
+	void *ctx;
+} AllyPar;
+
+static void *ally_par_worker (void *arg) {
+	AllyPar *job = arg;
+	job->fn(job->i0, job->i1, job->ctx);
+	return NULL;
+}
+
+void ally_parallel_for (i64 n, void (*fn)(i64, i64, void *), void *ctx) {
+	int threads = ally_threads();
+	if (n < 64 || threads < 2) {
+		fn(0, n, ctx);
+		return;
+	}
+	if (threads > n) threads = (int)n;
+	pthread_t th[8];
+	AllyPar jobs[8];
+	for (int t = 0; t < threads; t++) {
+		jobs[t].i0 = t * n / threads;
+		jobs[t].i1 = (t + 1) * n / threads;
+		jobs[t].fn = fn;
+		jobs[t].ctx = ctx;
+		if (t + 1 < threads) pthread_create(&th[t], NULL, ally_par_worker, &jobs[t]);
+		else fn(jobs[t].i0, jobs[t].i1, ctx);
+	}
+	for (int t = 0; t + 1 < threads; t++) pthread_join(th[t], NULL);
+}
+
+void memo_save (i64 fid, i64 a, i64 b, i64 arity, i64 value) {
+	i64 ia, ib = 0;
+	if (fid < 0 || fid >= MEMO_FIDS || (arity != 1 && arity != 2) || !memo_index(a, &ia)) return;
+	if (arity == 2 && !memo_index(b, &ib)) return;
+	MemoTab *t = &memo_tabs[fid];
+	i64 need = (arity == 2 ? (ia > ib ? ia : ib) : ia) + 1;
+	if (!memo_grow(t, need, arity)) return;
+	i64 slot = arity == 2 ? ia * t->dim + ib : ia;
+	t->val[slot] = value;
+	t->fill[slot >> 6] |= 1ULL << (slot & 63);
+}
+

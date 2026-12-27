@@ -26,10 +26,8 @@ fun fib int n {
 }
 console.print(fib(20))
 
-// the global rebound to another function is called instead
-fun scale flt x {
-	return x * 2
-}
+// a lambda binding rebound to another function is called instead
+fun scale = (flt x) => x * 2
 console.print(scale(1.25))
 scale = fun (x) { return 'other ' + x }
 console.print(scale(1.25))

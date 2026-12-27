@@ -1,9 +1,9 @@
 // loop bodies of flt field updates run a direct copy only while every object keeps its shape and every
-// guarded call is the original; each case below must take the general copy at least once
+// reassignable lambda still holds its function; each case below must take the general copy at least once
 import sys as {console}
 import math as math
 
-fun half flt x { return x / 2 }
+fun half = (flt x) => x / 2
 
 flt h = 0.5
 var objs = [{p: 1, q: 2}, {p: 3, q: 4}, {q: 5, p: 6}, {p: 7, q: 'eight'}]
@@ -29,9 +29,8 @@ for dec i = 0, i < 3, i++ {
 }
 console.print(a)
 
-// replacing math.sqrt or the typed function after the first runs
-math.sqrt = fun n { return 100 }
+// a lambda binding can still be replaced; math.sqrt stays the builtin
 step()
 half = fun x { return 1000 }
 step()
-console.print(objs)
+console.print(objs, math.sqrt(4))

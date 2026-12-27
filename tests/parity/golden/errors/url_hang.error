@@ -1,2 +1,2 @@
 exit 1
-ally: missing module http://127.0.0.1:18780/hang
+tests/parity/errors/url_hang.ally:1:48: ally: missing module http://127.0.0.1:18780/hang

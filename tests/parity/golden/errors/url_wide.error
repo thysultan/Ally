@@ -1,2 +1,2 @@
 exit 1
-ally: URL import graph is too large
+http://127.0.0.1:18780/wide.ally:32:30: ally: URL import graph is too large

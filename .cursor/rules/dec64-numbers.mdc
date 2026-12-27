@@ -5,9 +5,10 @@ alwaysApply: true
 
 # DEC64 numbers
 
-Ally has one number type, `dec`: a 56-bit signed coefficient times 10^exponent, exponent -127..127, and `nan` at exponent -128. Spec: https://www.crockford.com/dec64.html. Text conversion follows https://www.crockford.com/dec64.string.html.
+Ally has one number type, `dec`: a 56-bit signed coefficient times 10^exponent, exponent -127..127, and `nan` at exponent -128. Spec: https://www.crockford.com/dec64.html. Text conversion follows https://www.crockford.com/dec64.string.html. The layout and the equal-exponent fast path are in `docs/dec64-arithmetic.md`; the glossary names are in `docs/CONCEPTS.md`.
 
 - When borrowing JS or any float-based API, do not copy IEEE 754 double behaviour or its errors. Use the DEC64 result, which is exact in decimal.
+- A certified float path may compute in double only when a bound proves the observed decimal result is the same, and the program falls back to decimal otherwise. The path keys off program structure, never a benchmark name.
 - Use DEC64 limits, not double limits: `dec.MAX_SAFE_INTEGER` is 36028797018963967 (2^55 - 1), not 2^53 - 1.
 - DEC64 has no infinities. Overflow, division by zero and domain errors are `nan` (null). Do not add infinity sentinels.
 - Do the arithmetic and formatting on the coefficient and exponent (`dec_c`, `dec_e`, `dec_pack`, `typ_dec_digits`, `sb_dec`). `dec_pack` drops excess digits in one step, so results round once; keep it that way.

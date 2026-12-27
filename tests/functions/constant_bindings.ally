@@ -1,0 +1,50 @@
+import sys as {console}
+
+fun scale = (x) => x * 2
+console.print(scale(3))
+
+fun later = (x) => x + 1
+console.print(later(5))
+later = (x) => x + 10
+console.print(later(5))
+
+dec PI = 3.141592653589793
+dec TAU = 2 * PI
+console.print(TAU)
+
+fun useTau {
+	return TAU
+}
+console.print(useTau())
+
+var point = {x: 2, y: 3}
+console.print(point.x + point.y)
+point.x = 4
+console.print(point.x + point.y)
+
+var items = [{n: 1}, {n: 2}]
+console.print(items[0].n + items[1].n)
+
+fun show {
+	return point.y
+}
+console.print(show())
+
+var place = {a: 1, x: 2}
+place = {x: 9}
+console.print(place.x)
+
+flt raw = 1.5
+var box = {x: raw}
+box.x = 2.5
+console.print(box.x)
+
+var n = 1
+console.print(n)
+n = 8
+console.print(n)
+
+var flag = true
+console.print(flag)
+flag = false
+console.print(flag)

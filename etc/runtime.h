@@ -240,6 +240,130 @@ p64 any_to_plain (i64 v);
 // fast paths the generated code contains inline; their slow paths live in runtime.c
 i64 num_add_wide (i64 a, i64 b, i64 sign);
 i64 num_cmp_wide (i64 a, i64 b);
+i64 num_pack64_slow (i64 c, i64 e);
+
+#define DEC_COF_MAX 36028797018963967LL
+#define DEC_COF_MIN (-36028797018963968LL)
+
+static const i64 dec_ten[19] = {
+	1LL, 10LL, 100LL, 1000LL, 10000LL, 100000LL, 1000000LL, 10000000LL, 100000000LL,
+	1000000000LL, 10000000000LL, 100000000000LL, 1000000000000LL, 10000000000000LL,
+	100000000000000LL, 1000000000000000LL, 10000000000000000LL, 100000000000000000LL,
+	1000000000000000000LL
+};
+
+// pack a 64-bit coefficient, leaving trailing zeros in place when the value already fits.
+// tcc and the runtime keep the rounding call; generated cc builds contain it inline, below.
+#if defined(__TINYC__) || defined(ALLY_RUNTIME)
+static inline i64 num_pack64 (i64 c, i64 e) {
+	if (!c) return 0;
+	if (c >= DEC_COF_MIN && c <= DEC_COF_MAX && e >= -127 && e <= 127)
+		return cof_to_dec(c) | exp_to_dec(e);
+	return num_pack64_slow(c, e);
+}
+#endif
+
+// 128-bit pack and mixed-exponent arithmetic, inlined into generated loops. tcc has no __int128, so
+// those builds keep the out-of-line copies in runtime.c.
+#ifndef __TINYC__
+extern const __int128 dec_p10_table[39];
+extern __int128 dec_round_at[2][20];
+extern unsigned __int128 dec_recip[20];
+extern int dec_recip_shift[20];
+i64 dec_pack_slow (__int128 c, i64 e);
+
+static inline __attribute__((always_inline)) i64 dec_digits128 (__int128 m) {
+	unsigned __int128 u = (unsigned __int128)m;
+	u64 hi = (u64)(u >> 64), lo = (u64)u;
+	i64 bits = hi ? 128 - __builtin_clzll(hi) : lo ? 64 - __builtin_clzll(lo) : 1;
+	i64 d = (((bits - 1) * 1233) >> 12) + 1;
+	return d < 39 && m >= dec_p10_table[d] ? d + 1 : d;
+}
+
+static inline __attribute__((always_inline)) u64 dec_recip_div (unsigned __int128 m, i64 k, u64 *rem) {
+	u64 m0 = (u64)m, m1 = (u64)(m >> 64), r0 = (u64)dec_recip[k], r1 = (u64)(dec_recip[k] >> 64);
+	unsigned __int128 t = (unsigned __int128)m0 * r0;
+	t = (unsigned __int128)m0 * r1 + (u64)(t >> 64);
+	u64 a1 = (u64)t, a2 = (u64)(t >> 64);
+	t = (unsigned __int128)m1 * r0 + a1;
+	t = (unsigned __int128)m1 * r1 + a2 + (u64)(t >> 64);
+	u64 q = (u64)(t >> (dec_recip_shift[k] - 128));
+	*rem = (u64)(m - (unsigned __int128)q * (u64)dec_p10_table[k]);
+	return q;
+}
+
+static inline __attribute__((always_inline)) i64 dec_round128 (__int128 m, i64 *exponent, int neg) {
+	i64 k = dec_digits128(m) - 17;
+	if (k < 0) k = 0;
+	if (k > 18) return 0;
+	k += m >= dec_round_at[neg][k];
+	if (k == 0) return 0;
+	i64 e = *exponent + k;
+	if (e > 127) return 0;
+	unsigned __int128 u = (unsigned __int128)m;
+	u64 r, p = (u64)dec_p10_table[k];
+	u64 s = dec_recip_div(u, k, &r);
+	s += r >= p - r;
+	*exponent = e;
+	return (i64)s;
+}
+
+static inline __attribute__((always_inline)) i64 num_pack128 (__int128 c, i64 e) {
+	if (c == 0) return 0;
+	if (c <= 9223372036854775807LL && c >= (-9223372036854775807LL - 1)) {
+		i64 s = (i64)c;
+		if (s >= DEC_COF_MIN && s <= DEC_COF_MAX && e >= -127 && e <= 127) return cof_to_dec(s) | exp_to_dec(e);
+	}
+	if (e >= -127) {
+		int neg = c < 0;
+		i64 v = dec_round128(neg ? -c : c, &e, neg);
+		if (v) return cof_to_dec(neg ? -v : v) | exp_to_dec(e);
+	}
+	return dec_pack_slow(c, e);
+}
+
+#ifndef ALLY_RUNTIME
+// a 64-bit product that left 56 bits still rounds here; the call is only for an exponent this path cannot store
+static inline __attribute__((always_inline)) i64 num_pack64 (i64 c, i64 e) {
+	if (!c) return 0;
+	if (c >= DEC_COF_MIN && c <= DEC_COF_MAX && e >= -127 && e <= 127)
+		return cof_to_dec(c) | exp_to_dec(e);
+	if (e >= -127) {
+		int neg = c < 0;
+		i64 v = dec_round128(neg ? -(__int128)c : (__int128)c, &e, neg);
+		if (v) return cof_to_dec(neg ? -v : v) | exp_to_dec(e);
+	}
+	return num_pack64_slow(c, e);
+}
+#endif
+
+// (u1 * 2^64 + u0) / v for u1 < v, so the quotient fits 64 bits
+static inline __attribute__((always_inline)) u64 dec_divlu (u64 u1, u64 u0, u64 v, u64 *rem) {
+	const u64 b = 1ULL << 32;
+	int s = __builtin_clzll(v);
+	v <<= s;
+	u64 vn1 = v >> 32, vn0 = v & 0xFFFFFFFF;
+	u64 un32 = s ? (u1 << s) | (u0 >> (64 - s)) : u1;
+	u64 un10 = u0 << s;
+	u64 un1 = un10 >> 32, un0 = un10 & 0xFFFFFFFF;
+	u64 q1 = un32 / vn1, rhat = un32 - q1 * vn1;
+	while (q1 >= b || q1 * vn0 > b * rhat + un1) {
+		q1--;
+		rhat += vn1;
+		if (rhat >= b) break;
+	}
+	u64 un21 = un32 * b + un1 - q1 * v;
+	u64 q0 = un21 / vn1;
+	rhat = un21 - q0 * vn1;
+	while (q0 >= b || q0 * vn0 > b * rhat + un0) {
+		q0--;
+		rhat += vn1;
+		if (rhat >= b) break;
+	}
+	*rem = (un21 * b + un0 - q0 * v) >> s;
+	return q1 * b + q0;
+}
+#endif
 int str_order (i64 a, i64 b);
 i64 any_to_seq (i64 a, i64 b);
 f64 dec_to_f64 (i64 v);
@@ -269,6 +393,12 @@ hot i64 int_to_any (i64 v) {
 }
 hot i64 any_to_int (i64 v) {
 	if (__builtin_expect(any_to_exo(v) == 0, 1)) return get_to_cof(v);
+	if (!any_is_nan(v)) {
+		i64 e = any_to_exo(v), c = get_to_cof(v), r;
+		// a trailing zero leaves a whole number at a negative exponent, as in 10 * 0.1
+		if (e < 0 && e >= -18) return c / dec_ten[-e];
+		if (e > 0 && e <= 18 && !__builtin_mul_overflow(c, dec_ten[e], &r)) return r;
+	}
 	return any_to_int_wide(v);
 }
 hot i64 f64_to_int (f64 x) {
@@ -285,16 +415,77 @@ hot i64 int_mod (i64 a, i64 b) {
 	return a % b;
 }
 
-// whether m is the math module with its built-in sqrt still in place, so math.sqrt(x) on a flt may
-// compile to the hardware square root
-extern i64 math_module, math_sqrt_fun, math_sqrt_key, math_sqrt_at;
+#if !defined(__TINYC__) && !defined(ALLY_RUNTIME)
+#define ally_math_sqrt(v) ally_math_sqrt_inline(v)
+#else
+i64 ally_math_sqrt (i64 v);
+#endif
 
-hot int math_sqrt_native (i64 m) {
-	if (m != math_module || !m) return 0;
-	p64 obj = any_to_val(m, p64), mem = mem_to_get(obj, p64);
-	return math_sqrt_at < len_to_get(obj, i64) && mem[math_sqrt_at] == math_sqrt_fun
-		&& mem[mem[-2] / 16 + math_sqrt_at] == math_sqrt_key;
+#ifndef __TINYC__
+// square root rounded once into DEC64: scale the coefficient to 36 or 37 digits with an even exponent,
+// take the integer root, append a sticky digit when the root is inexact, then round that once.
+// Generated cc builds contain this body. tcc has no __int128, so those builds call the runtime copy.
+hot i64 ally_sqrt_pack (unsigned __int128 m, i64 e) {
+	unsigned __int128 top = 10000000000000000000ULL;
+	u64 q, rem;
+	int k;
+	if (m < top) {
+		u64 v = (u64)m;
+		if (m >= (unsigned __int128)dec_round_at[0][2]) {
+			k = 3;
+			q = v / 1000;
+			rem = v - q * 1000;
+			q += rem >= 1000 - rem;
+		} else {
+			k = 2;
+			q = v / 100;
+			rem = v - q * 100;
+			q += rem >= 100 - rem;
+		}
+	} else if (m >= (unsigned __int128)dec_round_at[0][3]) {
+		k = 4;
+		q = dec_recip_div(m, 4, &rem);
+		q += rem >= 10000 - rem;
+	} else {
+		k = 3;
+		q = dec_recip_div(m, 3, &rem);
+		q += rem >= 1000 - rem;
+	}
+	e += k;
+	if (e > 127 || e < -127 || q == 0 || q > (u64)DEC_COF_MAX) return num_pack128((__int128)m, e - k);
+	return cof_to_dec((i64)q) | exp_to_dec(e);
 }
+
+hot i64 ally_sqrt_dec (i64 v) {
+	i64 c = get_to_cof(v), e = any_to_exo(v);
+	if (c < 0) return IS_NIL;
+	if (c == 0) return 0;
+	unsigned __int128 n = (unsigned __int128)c;
+	unsigned __int128 low = (unsigned __int128)10000000000000000000ULL * 10000000000000000ULL;
+	i64 bits = 64 - __builtin_clzll((u64)c);
+	i64 digits = (((bits - 1) * 1233) >> 12) + 1;
+	if (digits < 20 && (u64)c >= (u64)dec_p10_table[digits]) digits++;
+	if (digits < 36) { n *= (unsigned __int128)dec_p10_table[36 - digits]; e -= 36 - digits; }
+	while (n < low) { n *= 10; e--; }
+	if (e & 1) { n *= 10; e--; }
+	u64 rem;
+	u64 r0 = (u64)sqrt((f64)(u64)(n >> 64) * 18446744073709551616.0 + (f64)(u64)n);
+	unsigned __int128 r = ((unsigned __int128)r0 + dec_divlu((u64)(n >> 64), (u64)n, r0, &rem)) / 2;
+	while (r * r > n) r--;
+	while ((r + 1) * (r + 1) <= n) r++;
+	unsigned __int128 sticky = r * 10 + (r * r != n);
+	i64 root_e = e / 2 - 1;
+	if (sticky >= 1000000000000000000ULL && sticky < (unsigned __int128)10000000000000000000ULL * 10)
+		return ally_sqrt_pack(sticky, root_e);
+	return num_pack128((__int128)sticky, root_e);
+}
+
+hot i64 ally_math_sqrt_inline (i64 v) {
+	if (any_is_flt(v)) return flt_to_any(sqrt(flt_to_val(v)));
+	if (any_is_nan(v)) return IS_NIL;
+	return ally_sqrt_dec(v);
+}
+#endif
 
 hot f64 any_to_f64 (i64 v) {
 	if (any_is_flt(v)) return flt_to_val(v);
@@ -308,30 +499,93 @@ hot f64 int_to_f64 (i64 v) {
 	return any_to_f64(int_to_any_wide(v));
 }
 
+i64 num_add_mixed (i64 a, i64 b, i64 sign);
+i64 num_cmp_mixed (i64 a, i64 b);
+
+#ifndef __TINYC__
+// exponents more than 17 apart: align exactly through a gap of 20, otherwise keep 20 extra digits and a sticky digit
+hot i64 num_add_far (i64 a, i64 b, i64 sign) {
+	i64 ea = (i08)a, eb = (i08)b;
+	i64 x = a >> 8, y = b >> 8;
+	if (sign < 0) y = -y;
+	i64 gap = ea > eb ? ea - eb : eb - ea;
+	if (gap <= 20) {
+		__int128 xa = x, yb = y;
+		i64 e;
+		if (ea > eb) { xa *= dec_p10_table[gap]; e = eb; }
+		else { yb *= dec_p10_table[gap]; e = ea; }
+		return num_pack128(xa + yb, e);
+	}
+	__int128 big = x, small = y;
+	i64 ebig = ea, es = eb;
+	if (es > ebig) {
+		__int128 t = big; big = small; small = t;
+		i64 u = ebig; ebig = es; es = u;
+	}
+	i64 s = ebig - 20 - es;
+	i64 sm = (i64)small;
+	__int128 hi = big * dec_p10_table[20];
+	__int128 lo = s > 17 ? 0 : sm / (i64)dec_p10_table[s];
+	int cut = s > 17 ? sm != 0 : sm % (i64)dec_p10_table[s] != 0;
+	__int128 sum = (hi + lo) * 10 + (cut ? (small < 0 ? -5 : 5) : 0);
+	return num_pack128(sum, ebig - 21);
+}
+#endif
+
 // equal exponents, the usual case for integers, add the coefficients in place: the exponent byte is
 // masked off, so the i64 sum overflows exactly when the coefficient leaves 56 bits
 hot i64 num_add (i64 a, i64 b, i64 sign) {
-	if (((a ^ b) & 0xFF) == 0) {
+	if (__builtin_expect(((a ^ b) & 0xFF) == 0, 1)) {
 		i64 r;
 		int over = sign > 0 ? __builtin_add_overflow(a & ~0xFFLL, b & ~0xFFLL, &r)
 			: __builtin_sub_overflow(a & ~0xFFLL, b & ~0xFFLL, &r);
-		if (!over) {
-			if (r == 0) return 0;
-			i64 e = (i08)(a & 0xFF);
-			if (e >= 0) return r | (a & 0xFF);
-			// a fraction sum drops its trailing zeros, as dec_pack does
-			i64 c = r >> 8;
-			while (e < 0 && c % 10 == 0) { c /= 10; e++; }
-			return cof_to_dec(c) | exp_to_dec(e);
-		}
+		if (__builtin_expect(!over, 1)) return r ? r | (a & 0xFF) : 0;
 	}
-	return num_add_wide(a, b, sign);
+#ifndef __TINYC__
+	i64 ea = (i08)a, eb = (i08)b;
+	if (ea != -128 && eb != -128) {
+		i64 x = a >> 8, y = b >> 8;
+		if (sign < 0) y = -y;
+		if (x == 0) return sign < 0 ? num_pack128(- (b >> 8), eb) : b;
+		if (y == 0) return a;
+		if (ea > eb) {
+			i64 gap = ea - eb;
+			if (gap <= 17) return num_pack128((__int128)x * dec_ten[gap] + y, eb);
+		} else {
+			i64 gap = eb - ea;
+			if (gap <= 17) return num_pack128((__int128)y * dec_ten[gap] + x, ea);
+		}
+		return num_add_far(a, b, sign);
+	}
+#endif
+	return num_add_mixed(a, b, sign);
 }
 
 // equal exponents compare as plain integers, since the exponent byte is the same
 hot i64 num_cmp (i64 a, i64 b) {
-	if (((a ^ b) & 0xFF) == 0) return a < b ? -1 : a > b;
-	return num_cmp_wide(a, b);
+	if (__builtin_expect(((a ^ b) & 0xFF) == 0, 1)) return a < b ? -1 : a > b;
+#ifndef __TINYC__
+	i64 ea = (i08)a, eb = (i08)b;
+	if (ea != -128 && eb != -128) {
+		i64 x = a >> 8, y = b >> 8, scaled;
+		if (x == 0) return y < 0 ? 1 : y > 0 ? -1 : 0;
+		if (y == 0) return x < 0 ? -1 : 1;
+		if (ea > eb) {
+			i64 gap = ea - eb;
+			if (gap >= 17) return x < 0 ? -1 : 1;
+			if (!__builtin_mul_overflow(x, dec_ten[gap], &scaled)) return scaled < y ? -1 : scaled > y;
+			__int128 wide = (__int128)x * dec_ten[gap];
+			return wide < y ? -1 : wide > y;
+		} else {
+			i64 gap = eb - ea;
+			if (gap >= 17) return y < 0 ? 1 : -1;
+			if (!__builtin_mul_overflow(y, dec_ten[gap], &scaled)) return x < scaled ? -1 : x > scaled;
+			__int128 wide = (__int128)y * dec_ten[gap];
+			return x < wide ? -1 : x > wide;
+		}
+	}
+#endif
+	return num_cmp_mixed(a, b);
 }
 
 hot int val_order (i64 a, i64 b) {
@@ -383,6 +637,22 @@ int str_eq (i64 a, i64 b);
 p64 any_to_box (i64 v, i64 kind);
 i64 any_to_mul_wide (i64 a, i64 b);
 i64 any_to_div_wide (i64 a, i64 b);
+// generated cc builds contain this inline. runtime.c and tcc builds call the copy exported from the runtime:
+// tcc has no __int128, and runtime.c is compiled by cc, so the inline body is not the linked symbol.
+#if !defined(__TINYC__) && !defined(ALLY_RUNTIME)
+hot i64 num_div_finish (u64 q, i64 e, int neg) {
+	__int128 c = neg ? -(__int128)q : (__int128)q;
+	if (q <= (u64)DEC_COF_MAX && e >= -127 && e <= 127) return cof_to_dec((i64)c) | exp_to_dec(e);
+	if (e >= -127) {
+		i64 v = dec_round128((__int128)q, &e, neg);
+		if (v) return cof_to_dec(neg ? -v : v) | exp_to_dec(e);
+	}
+	return dec_pack_slow(c, e);
+}
+#else
+i64 num_div_finish (u64 q, i64 e, int neg);
+#endif
+i64 num_div_slow (i64 a, i64 b);
 i64 any_to_mod_wide (i64 a, i64 b);
 i64 any_to_key_wide (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 hint, i64 writable);
 i64 any_to_idx_wide (i64 index, i64 container, p64 *slot, p64 writable);
@@ -403,11 +673,67 @@ hot i64 any_to_ump (i64 a, i64 b) { return var_to_any(!val_eq(a, b)); }
 
 // integers (exponent 0) multiply, divide exactly and take remainders on the coefficients directly. With
 // b's exponent byte zero, a's coefficient times b is the product shifted into place, and it overflows
-// i64 exactly when the product leaves 56 bits
+// i64 exactly when the product leaves 56 bits. Other products that still fit i64 pack in place.
 hot i64 any_to_mul (i64 a, i64 b) {
 	i64 r;
 	if (((a | b) & 0xFF) == 0 && !__builtin_mul_overflow(a >> 8, b, &r)) return r;
+	if (!any_is_nan(a) && !any_is_nan(b)) {
+		i64 ca = a >> 8, cb = b >> 8;
+		if (cb == 1) return num_pack64(ca, (i64)(i08)a + (i64)(i08)b);
+		if (cb == -1) return num_pack64(-ca, (i64)(i08)a + (i64)(i08)b);
+		if (ca == 1) return num_pack64(cb, (i64)(i08)a + (i64)(i08)b);
+		if (ca == -1) return num_pack64(-cb, (i64)(i08)a + (i64)(i08)b);
+	}
+	if (!any_is_nan(a) && !any_is_nan(b)
+		&& !__builtin_mul_overflow(a >> 8, b >> 8, &r))
+		return num_pack64(r, (i64)(i08)a + (i08)b);
+#ifndef __TINYC__
+	if (!any_is_nan(a) && !any_is_nan(b))
+		return num_pack128((__int128)(a >> 8) * (b >> 8), (i64)(i08)a + (i08)b);
+#endif
 	return any_to_mul_wide(a, b);
+}
+
+static inline i64 dec_udigits64 (u64 m) {
+	i64 bits = m ? 64 - __builtin_clzll(m) : 1;
+	i64 d = (((bits - 1) * 1233) >> 12) + 1;
+	return d < 19 && m >= (u64)dec_ten[d] ? d + 1 : d;
+}
+
+// scale into 64 bits and divide there; a 128-bit dividend covers the rest that still fits
+hot i64 num_div_fast (i64 a, i64 b) {
+	if (any_is_nan(a) || any_is_nan(b)) return any_to_div_wide(a, b);
+	i64 xa = a >> 8, xb = b >> 8;
+	if (xb == 0) return IS_NIL;
+	if (xa == 0) return 0;
+	int neg = (xa < 0) != (xb < 0);
+	u64 ca = xa < 0 ? 0 - (u64)xa : (u64)xa;
+	u64 cb = xb < 0 ? 0 - (u64)xb : (u64)xb;
+	i64 s = dec_udigits64(cb) + 18 - dec_udigits64(ca);
+	i64 e = (i64)(i08)a - (i64)(i08)b - s;
+	if (s >= 1 && s <= 18) {
+		u64 p = (u64)dec_ten[s];
+		if (ca <= ~(u64)0 / p) return num_div_finish((ca * p) / cb, e, neg);
+	}
+#ifndef __TINYC__
+	if (s >= 1 && s <= 38) {
+		unsigned __int128 n = (unsigned __int128)ca * (unsigned __int128)dec_p10_table[s];
+		u64 q, r;
+		if ((u64)(n >> 64) == 0) q = (u64)n / cb;
+		else if ((u64)(n >> 64) < cb) q = dec_divlu((u64)(n >> 64), (u64)n, cb, &r);
+		else return num_div_slow(a, b);
+		if (q <= (u64)DEC_COF_MAX && e >= -127 && e <= 127) {
+			i64 c = neg ? -(i64)q : (i64)q;
+			return cof_to_dec(c) | exp_to_dec(e);
+		}
+		if (e >= -127) {
+			i64 v = dec_round128(q, &e, neg);
+			if (v) return cof_to_dec(neg ? -v : v) | exp_to_dec(e);
+		}
+		return dec_pack_slow(neg ? -(__int128)q : (__int128)q, e);
+	}
+#endif
+	return num_div_slow(a, b);
 }
 
 hot i64 any_to_div (i64 a, i64 b) {
@@ -415,7 +741,7 @@ hot i64 any_to_div (i64 a, i64 b) {
 		i64 x = a >> 8, y = b >> 8;
 		if (y != -1 && x % y == 0) return cof_to_dec(x / y);
 	}
-	return any_to_div_wide(a, b);
+	return num_div_fast(a, b);
 }
 
 hot i64 any_to_mod (i64 a, i64 b) {
@@ -447,6 +773,52 @@ hot i64 any_to_key (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 hi
 	}
 	return any_to_key_wide(key, container, slot, obj, pos, hint, writable);
 }
+
+// a named call keeps the function it resolved last time; the receiver still holds it at that slot
+hot int call_kept (i64 recv, i64 fun, i64 pos) {
+	if (!fun || pos < 0 || !any_is_sub(recv)) return 0;
+	p64 obj = any_to_val(recv, p64);
+	p64 mem = mem_to_get(obj, p64);
+	return mem && pos < len_to_get(obj, i64) && mem[pos] == fun;
+}
+
+// remember fun and its slot when the lookup found an own function of recv
+hot i64 call_keep (i64 fun, p64 slot, i64 recv, i64 *held, i64 *pos) {
+	if (any_is_fun(fun) && slot && any_is_sub(recv)) {
+		p64 mem = mem_to_get(any_to_val(recv, p64), p64);
+		i64 n = len_to_get(any_to_val(recv, p64), i64);
+		if (mem && slot >= mem && slot < mem + n) {
+			*held = fun;
+			*pos = slot - mem;
+		}
+	}
+	return fun;
+}
+
+// Remember a pure function's result for whole-number arguments, so a later call with the same
+// arguments returns the stored value. The tables are plain malloc memory, outside the collector.
+#define MEMO_FIDS 4096
+#define MEMO_CAP 65536
+typedef struct { i64 dim, arity; i64 *val; u64 *fill; } MemoTab;
+extern MemoTab memo_tabs[MEMO_FIDS];
+hot int memo_load (i64 fid, i64 a, i64 b, i64 arity, i64 *out) {
+	i64 ia, ib = 0;
+	if (fid < 0 || fid >= MEMO_FIDS || (arity != 1 && arity != 2) || (a & 0xFF) != 0) return 0;
+	ia = a >> 8;
+	if (ia < 0 || ia >= MEMO_CAP) return 0;
+	if (arity == 2) {
+		if ((b & 0xFF) != 0) return 0;
+		ib = b >> 8;
+		if (ib < 0 || ib >= MEMO_CAP) return 0;
+	}
+	MemoTab *t = &memo_tabs[fid];
+	if (!t->val || ia >= t->dim || (arity == 2 && ib >= t->dim)) return 0;
+	i64 slot = arity == 2 ? ia * t->dim + ib : ia;
+	if (!(t->fill[slot >> 6] & (1ULL << (slot & 63)))) return 0;
+	*out = t->val[slot];
+	return 1;
+}
+void memo_save (i64 fid, i64 a, i64 b, i64 arity, i64 value);
 
 // A constructed object without inner functions keeps its shape in header word 0: an interned list of its
 // keys, raw flags included, tagged with bit 0 (a frame keeps its environment there, which is never
@@ -497,6 +869,46 @@ hot i64 fast_link_at (i64 v, i64 key, p64 site) {
 	}
 	return fast_link_fill(v, key, site);
 }
+// shaped objects keep a key at one position. The site remembers that shape and position; any other
+// receiver takes the general lookup so a missing key or a raw float field stays correct
+hot i64 fast_field_get (i64 v, i64 key, p64 site) {
+	if (any_is_sub(v)) {
+		p64 obj = any_to_val(v, p64);
+		i64 shape = obj[0];
+		if (shape == site[0]) return mem_to_get(obj, p64)[site[1]];
+		if (shape & 1) {
+			i64 at = pc_find(shape, key);
+			if (at >= 0 && !(at & 1)) {
+				site[0] = shape;
+				site[1] = at >> 1;
+				return mem_to_get(obj, p64)[site[1]];
+			}
+		}
+	}
+	p64 slot = 0;
+	i64 pos = -1;
+	return any_to_key(key, v, &slot, any_to_obj(v, 1), &pos, pos, 0);
+}
+hot void fast_field_set (i64 v, i64 key, i64 val, p64 site) {
+	if (any_is_sub(v)) {
+		p64 obj = any_to_val(v, p64);
+		i64 shape = obj[0];
+		if (shape == site[0]) { mem_to_get(obj, p64)[site[1]] = val; return; }
+		if (shape & 1) {
+			i64 at = pc_find(shape, key);
+			if (at >= 0 && !(at & 1)) {
+				site[0] = shape;
+				site[1] = at >> 1;
+				mem_to_get(obj, p64)[site[1]] = val;
+				return;
+			}
+		}
+	}
+	p64 slot = 0;
+	i64 pos = -1;
+	any_to_key(key, v, &slot, any_to_obj(v, 1), &pos, pos, 1);
+	*slot = val;
+}
 f64 key_get_f64_wide (i64 key, i64 container, fsite *site);
 i64 fast_learn (i64 v, i64 key, i64 *pos);
 i64 sub_shape_new (p64 obj);
@@ -525,9 +937,12 @@ hot void key_set_f64 (i64 key, i64 container, fsite *site, f64 v) {
 // an array element at an integer index within its length, or a write just past it while the array's
 // block has room (an array's memory is always a heap block, or null when it never had any)
 hot i64 any_to_idx (i64 index, i64 container, p64 *slot, p64 writable) {
-	if (any_is_mem(container) && (index & 0xFF) == 0) {
-		p64 obj = any_to_val(container, p64), mem = mem_to_get(obj, p64);
-		u64 i = (u64)(index >> 8), n = (u64)len_to_get(obj, i64);
+	i64 at = (index & 0xFF) == 0 ? index >> 8 : any_is_nan(index) ? -1 : any_to_int(index);
+	if (any_is_mem(container) && at >= 0) {
+		p64 obj = any_to_val(container, p64);
+		if (arr_is_raw(obj)) arr_plain(obj);
+		p64 mem = mem_to_get(obj, p64);
+		u64 i = (u64)at, n = (u64)len_to_get(obj, i64);
 		if (i < n) {
 			*slot = &mem[i];
 			return mem[i];
@@ -567,7 +982,9 @@ i64 any_to_idx_cold (i64 index, i64 container, p64 *slot, p64 writable);
 // the same with an int index, which needs no conversion
 hot i64 any_to_idx_i (i64 i, i64 container, p64 *slot, p64 writable) {
 	if (any_is_mem(container)) {
-		p64 obj = any_to_val(container, p64), mem = mem_to_get(obj, p64);
+		p64 obj = any_to_val(container, p64);
+		if (arr_is_raw(obj)) arr_plain(obj);
+		p64 mem = mem_to_get(obj, p64);
 		u64 n = (u64)len_to_get(obj, i64);
 		if ((u64)i < n) {
 			*slot = &mem[i];
@@ -596,19 +1013,21 @@ int idx_put_raw_i (i64 container, i64 i, i64 v);
 f64 idx_get_f64_wide (i64 index, i64 container);
 void idx_set_f64_wide (i64 index, i64 container, f64 v);
 hot f64 idx_get_f64 (i64 index, i64 container) {
-	if (any_is_mem(container) && (index & 0xFF) == 0) {
+	i64 at = (index & 0xFF) == 0 ? index >> 8 : any_is_nan(index) ? -1 : any_to_int(index);
+	if (any_is_mem(container) && at >= 0) {
 		p64 obj = any_to_val(container, p64), mem = mem_to_get(obj, p64);
-		u64 i = (u64)(index >> 8);
+		u64 i = (u64)at;
 		if (arr_is_f64(obj) && i < (u64)arr_raw_len(obj)) return bits_to_f64(mem[i]);
 		if (i < (u64)len_to_get(obj, i64)) return any_to_f64(mem[i]);
 	}
 	return idx_get_f64_wide(index, container);
 }
 hot void idx_set_f64 (i64 index, i64 container, f64 v) {
-	if (any_is_mem(container) && (index & 0xFF) == 0) {
+	i64 at = (index & 0xFF) == 0 ? index >> 8 : any_is_nan(index) ? -1 : any_to_int(index);
+	if (any_is_mem(container) && at >= 0) {
 		p64 obj = any_to_val(container, p64), mem = mem_to_get(obj, p64);
 		i64 h = obj[0];
-		u64 i = (u64)(index >> 8), n = (u64)(h >> 2);
+		u64 i = (u64)at, n = (u64)(h >> 2);
 		if ((h & 3) == 1) {
 			if (i < n) {
 				mem[i] = f64_to_bits(v);
@@ -636,14 +1055,56 @@ i64 any_to_seq (i64 a, i64 b);
 i64 any_to_cast (i64 v, i64 kind);
 p64 any_to_box (i64 v, i64 kind);
 i64 any_to_pow (i64 a, i64 b);
-i64 any_to_nor (i64 a, i64 b);
-i64 any_to_xor (i64 a, i64 b);
-i64 any_to_and (i64 a, i64 b);
-i64 any_to_sal (i64 a, i64 b);
-i64 any_to_sar (i64 a, i64 b);
-i64 any_to_sll (i64 a, i64 b);
-i64 any_to_slr (i64 a, i64 b);
-i64 any_to_not (i64 a, i64 b);
+i64 any_to_nor_wide (i64 a, i64 b);
+i64 any_to_xor_wide (i64 a, i64 b);
+i64 any_to_and_wide (i64 a, i64 b);
+i64 any_to_sal_wide (i64 a, i64 b);
+i64 any_to_sar_wide (i64 a, i64 b);
+i64 any_to_slr_wide (i64 a, i64 b);
+i64 any_to_not_wide (i64 a, i64 b);
+// bitwise operators use the integer part; whole numbers skip the conversion
+hot i64 any_to_nor (i64 a, i64 b) {
+	if (((a | b) & 0xFF) == 0) return cof_to_dec((a >> 8) | (b >> 8));
+	return any_to_nor_wide(a, b);
+}
+hot i64 any_to_xor (i64 a, i64 b) {
+	if (((a | b) & 0xFF) == 0) return cof_to_dec((a >> 8) ^ (b >> 8));
+	return any_to_xor_wide(a, b);
+}
+hot i64 any_to_and (i64 a, i64 b) {
+	if (((a | b) & 0xFF) == 0) return cof_to_dec((a >> 8) & (b >> 8));
+	return any_to_and_wide(a, b);
+}
+hot i64 any_to_sar (i64 a, i64 b) {
+	if (((a | b) & 0xFF) == 0) {
+		i64 s = b >> 8;
+		if (s < 0 || s > 63) return IS_NIL;
+		return cof_to_dec((i64)((int32_t)(a >> 8) >> (s & 31)));
+	}
+	return any_to_sar_wide(a, b);
+}
+hot i64 any_to_sal (i64 a, i64 b) {
+	if (((a | b) & 0xFF) == 0) {
+		i64 s = b >> 8;
+		if (s < 0 || s > 63) return IS_NIL;
+		return cof_to_dec((i64)(int32_t)((uint32_t)(int32_t)(a >> 8) << (s & 31)));
+	}
+	return any_to_sal_wide(a, b);
+}
+hot i64 any_to_sll (i64 a, i64 b) { return any_to_sal(a, b); }
+hot i64 any_to_slr (i64 a, i64 b) {
+	if (((a | b) & 0xFF) == 0) {
+		i64 s = b >> 8;
+		if (s < 0 || s > 63) return IS_NIL;
+		return cof_to_dec((i64)((uint32_t)(int32_t)(a >> 8) >> (s & 31)));
+	}
+	return any_to_slr_wide(a, b);
+}
+hot i64 any_to_not (i64 a, i64 b) {
+	(void)b;
+	if ((a & 0xFF) == 0) return cof_to_dec(~(a >> 8));
+	return any_to_not_wide(a, b);
+}
 i64 any_to_cmq (i64 a, i64 b);
 i64 any_to_umq (i64 a, i64 b);
 i64 any_to_len (i64 a, i64 b);
@@ -675,6 +1136,7 @@ i64 mod_sys (void);
 i64 mod_math (void);
 i64 mod_net (void);
 i64 mod_date (void);
+i64 mod_performance (void);
 i64 typ_str_charCodeAt (i64 arc, p64 arv);
 i64 typ_str_fromCharCode (i64 arc, p64 arv);
 i64 typ_str_slice (i64 arc, p64 arv);
@@ -734,5 +1196,95 @@ i64 typ_num_toEngineering (i64 arc, p64 arv);
 i64 typ_num_format (i64 arc, p64 arv);
 i64 typ_num_fromString (i64 arc, p64 arv);
 i64 typ_num_toLocaleString (i64 arc, p64 arv);
+
+// Certified float: a decimal value and a bound on how far the float is from that decimal.
+// Used only when a later observation is proven to match the decimal result.
+typedef struct { f64 v, e; } cfv;
+
+hot f64 cf_unit (void) { return 0x1p-51; }
+hot f64 cf_derr (f64 x) { return fabs(x) * 2e-15 + 1e-28; }
+
+hot cfv cf_make (f64 v, f64 e) {
+	cfv r;
+	r.v = v;
+	r.e = e;
+	return r;
+}
+
+hot cfv cf_dec (i64 d) {
+	f64 v = any_to_f64(d);
+	if (!isfinite(v)) return cf_make(v, 1e300);
+	return cf_make(v, fabs(v) * cf_unit() + cf_derr(v));
+}
+
+hot cfv cf_add (cfv a, cfv b) {
+	f64 v = a.v + b.v;
+	return cf_make(v, a.e + b.e + fabs(v) * cf_unit() + cf_derr(v));
+}
+
+hot cfv cf_sub (cfv a, cfv b) {
+	f64 v = a.v - b.v;
+	return cf_make(v, a.e + b.e + fabs(v) * cf_unit() + cf_derr(v));
+}
+
+hot cfv cf_mul (cfv a, cfv b) {
+	f64 v = a.v * b.v;
+	f64 e = fabs(a.v) * b.e + fabs(b.v) * a.e + a.e * b.e + fabs(v) * cf_unit() + cf_derr(v);
+	return cf_make(v, e);
+}
+
+hot cfv cf_div (cfv a, cfv b) {
+	f64 den = fabs(b.v) - b.e;
+	if (!(den > 0) || !isfinite(a.v) || !isfinite(b.v)) return cf_make(0, 1e300);
+	f64 v = a.v / b.v;
+	f64 e = (a.e + fabs(v) * b.e) / den + fabs(v) * cf_unit() + cf_derr(v);
+	return cf_make(v, e);
+}
+
+hot cfv cf_neg (cfv a) { return cf_make(-a.v, a.e); }
+
+hot cfv cf_sqrt (cfv a) {
+	if (!(a.v - a.e > 0) || !isfinite(a.v)) return cf_make(0, 1e300);
+	f64 v = sqrt(a.v);
+	f64 e = a.e / (2 * v) + fabs(v) * cf_unit() + cf_derr(v) + 1e-16;
+	return cf_make(v, e);
+}
+
+/* The interval holds exactly one integer, so a comparison of two such values is exact. */
+hot int cf_whole (cfv a, i64 *k) {
+	if (!isfinite(a.v) || !isfinite(a.e) || a.e >= 0.5) return 0;
+	f64 lo = a.v - a.e, hi = a.v + a.e;
+	i64 n = (i64)llround(a.v);
+	if ((f64)n < lo || (f64)n > hi) return 0;
+	if ((f64)(n - 1) >= lo || (f64)(n + 1) <= hi) return 0;
+	*k = n;
+	return 1;
+}
+
+// 1 when the decimal comparison is true, 0 when it is false, -1 when the bound cannot tell
+hot int cf_le (cfv a, cfv b) {
+	i64 ia, ib;
+	if (cf_whole(a, &ia) && cf_whole(b, &ib)) return ia <= ib;
+	if (!isfinite(a.v) || !isfinite(b.v) || !isfinite(a.e) || !isfinite(b.e) || a.e > 1e-3 || b.e > 1e-3) return -1;
+	if (a.v + a.e <= b.v - b.e) return 1;
+	if (a.v - a.e > b.v + b.e) return 0;
+	return -1;
+}
+hot int cf_lt (cfv a, cfv b) {
+	i64 ia, ib;
+	if (cf_whole(a, &ia) && cf_whole(b, &ib)) return ia < ib;
+	if (!isfinite(a.v) || !isfinite(b.v) || !isfinite(a.e) || !isfinite(b.e) || a.e > 1e-3 || b.e > 1e-3) return -1;
+	if (a.v + a.e < b.v - b.e) return 1;
+	if (a.v - a.e >= b.v + b.e) return 0;
+	return -1;
+}
+hot int cf_ge (cfv a, cfv b) { return cf_le(b, a); }
+hot int cf_gt (cfv a, cfv b) { return cf_lt(b, a); }
+
+// Print the Ally toFixed text when every value in [lo, hi] formats to the same decimal text.
+// Returns 0 when the interval is too wide, so the caller runs the decimal program.
+int cf_fixed_print (f64 lo, f64 hi, int digits);
+int ally_threads (void);
+void ally_parallel_for (i64 n, void (*fn)(i64 i0, i64 i1, void *ctx), void *ctx);
 
 #endif

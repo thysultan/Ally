@@ -1,2 +1,2 @@
 exit 1
-ally: invalid import
+tests/parity/errors/url_nested.ally:2:52: ally: invalid import

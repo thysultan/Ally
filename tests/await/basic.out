@@ -4,4 +4,6 @@ before
 load
 called
 3
+load
+3
 after

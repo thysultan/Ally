@@ -42,30 +42,38 @@ static char *utf8_text (Text *text) {
 	return out;
 }
 
-static void report (const char *message) {
+static void report_at (const char *message, long line, long column) {
 	char buffer[512];
 	snprintf(buffer, sizeof buffer, "ally: %s", message);
-	ally_error(buffer);
+	ally_error_at(buffer, line, column);
 }
 
-static void report_name (const char *prefix, Text *name) {
+static void report_node (const char *message, Node *node) {
+	if (node) report_at(message, node->line, node->column);
+	else report_at(message, state_line, state_column);
+}
+
+static void report_name_at (const char *prefix, Text *name, Node *at) {
 	char *tail = utf8_text(name);
 	size_t len = strlen(prefix) + strlen(tail) + 16;
 	char *buffer = arena_alloc(ally_arena, len);
 	snprintf(buffer, len, "ally: %s%s", prefix, tail);
-	ally_error(buffer);
+	if (at) ally_error_at(buffer, at->line, at->column);
+	else ally_error(buffer);
 }
 
 /* Builtin modules and their members. */
 static const char *sys_members[] = {"console", "args", "read", "write", "exit", "exists", "mkdir", "run", NULL};
 static const char *net_members[] = {"stringify", "parse", "fetch", "serve", NULL};
 static const char *date_members[] = {"now", NULL};
+static const char *performance_members[] = {"now", NULL};
 static const char *math_members[] = {"random", "abs", "ceil", "floor", "round", "sign", "trunc", "sqrt", "cbrt", "log", "cos", "cosh", "sin", "tan", "max", "min", "hypot", "acos", "acosh", "asin", "asinh", "atan", "atanh", "atan2", "clz32", "exp", "expm1", "fround", "imul", "log1p", "log2", "log10", "pow", "sinh", "tanh", "E", "LN10", "LN2", "LOG10E", "LOG2E", "PI", "SQRT1_2", "SQRT2", NULL};
 
 static const char **module_members (Text *name) {
 	if (text_eq(name, "sys")) return sys_members;
 	if (text_eq(name, "net")) return net_members;
 	if (text_eq(name, "date")) return date_members;
+	if (text_eq(name, "performance")) return performance_members;
 	if (text_eq(name, "math")) return math_members;
 	return NULL;
 }
@@ -126,9 +134,10 @@ static void parse_parameters (int64_t value, Node *child, Node *right, int64_t p
 static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count, int64_t state, Node *scope, NodeList *queue);
 static Node *parse_lookup (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count);
 static Node *parse_super (Node *child, Node *frame);
-static void parse_export (Node *frame);
+static void parse_export (Node *child, Node *frame);
 static void parse_import (Node *child, Node *frame);
 static Node *parse_specifier (Node *child);
+static void parse_constants (Node *child);
 
 /* ------------------------------------------------------------------ scan */
 
@@ -281,7 +290,9 @@ static Node *parse_collection (int64_t props) {
 
 Node *parse_program (int64_t value, Node *child) {
 	child = parse_collection(token_subroutine);
-	return parse_verify(value, child, child, list0(), 0, 0, 0, child, list0());
+	child = parse_verify(value, child, child, list0(), 0, 0, 0, child, list0());
+	parse_constants(child);
+	return child;
 }
 
 static Node *parse_literal (int64_t value, Node *child) {
@@ -296,7 +307,7 @@ static Node *parse_typings (int64_t value, Node *child, Node *right, int64_t pro
 		if (!peek || peek->token != token_expression) {
 			char message[64];
 			snprintf(message, sizeof message, "%s is a type keyword and cannot be a name", type_name(right->props));
-			report(message);
+			report_node(message, right);
 		}
 	}
 	if (value == token_function && right) {
@@ -315,7 +326,7 @@ static Node *parse_typings (int64_t value, Node *child, Node *right, int64_t pro
 		}
 	}
 	if (!right) {
-		report("invalid variable");
+		report_node("invalid variable", child);
 		return NULL;
 	}
 	switch (right->token) {
@@ -356,6 +367,8 @@ static Node *parse_typings (int64_t value, Node *child, Node *right, int64_t pro
 							sup->types = token_variable;
 							nodes_unshift(nodes_req(node_at(body, 1)), sup);
 						}
+						/* fun name ... and def Name ... bind a constant. fun name = ... stays reassignable. */
+						right->constant = 1;
 						return parse_operation(token_assignment, list2(right, body));
 					}
 					parse_prev(body);
@@ -383,14 +396,14 @@ static Node *parse_typings (int64_t value, Node *child, Node *right, int64_t pro
 					return parse_operation(token_iterable, list2(right, id));
 				}
 			}
-			report("invalid variable");
+			report_node("invalid variable", right);
 			break;
 		case token_membership:
 		case token_subroutine:
 			parse_identifiee(value, right, right, props);
 			break;
 		default:
-			report("invalid variable");
+			report_node("invalid variable", right);
 			break;
 	}
 	return right;
@@ -451,7 +464,7 @@ static Node *parse_method (int64_t value, Node *child, int64_t props) {
 	parse_next();
 	Node *name = parse_next();
 	if (!name || name->child_kind != CHILD_STR) {
-		report("invalid variable");
+		report_node("invalid variable", name ? name : child);
 		return NULL;
 	}
 	int is_method = type_method(child->props, name->child.str) != NULL;
@@ -459,27 +472,31 @@ static Node *parse_method (int64_t value, Node *child, int64_t props) {
 	if (!is_method && !is_property) {
 		char prefix[64];
 		snprintf(prefix, sizeof prefix, "unknown %s method ", type_name(child->props));
-		report_name(prefix, name->child.str);
+		report_name_at(prefix, name->child.str, name);
 	}
 	Node *peek = parse_peek();
 	if (is_property && !is_method) {
 		if (peek && peek->token == token_expression) {
 			char prefix[64];
 			snprintf(prefix, sizeof prefix, "%s property cannot be called: ", type_name(child->props));
-			report_name(prefix, name->child.str);
+			report_name_at(prefix, name->child.str, name);
 		}
 		/* a static property is read by calling its function with no arguments */
 		Node *read = lexer_node_str(token_method, token_method, child->props, name->child.str);
 		read->caret = child->caret;
+		read->line = child->line;
+		read->column = child->column;
 		return parse_invocation(read, parse_expression(token_expression, token_membership, list0()));
 	}
 	if (!peek || peek->token != token_expression) {
 		char prefix[64];
 		snprintf(prefix, sizeof prefix, "%s method must be called: ", type_name(child->props));
-		report_name(prefix, name->child.str);
+		report_name_at(prefix, name->child.str, name);
 	}
 	Node *method = lexer_node_str(token_method, token_method, child->props, name->child.str);
 	method->caret = child->caret;
+	method->line = child->line;
+	method->column = child->column;
 	return parse_identifier(value, method, peek, props);
 }
 
@@ -487,7 +504,7 @@ static Node *parse_property (int64_t value, Node *child) {
 	if (token_property(value) && child && child->token == token_typings) {
 		char message[64];
 		snprintf(message, sizeof message, "%s is a type keyword and cannot be a name", type_name(child->props));
-		report(message);
+		report_node(message, child);
 	}
 	if (token_property(value) && child && child->child_kind == CHILD_STR) {
 		child->token = child->value = token_identifier;
@@ -792,7 +809,7 @@ static Node *parse_keywords (int64_t value, Node *child, Node *right, int64_t pr
 			}
 			return parse_statement(value, value, list1(parse_dispatch(token_expression, parse_next(), token_expression)));
 	}
-	report("keyword syntax");
+	report_node("keyword syntax", child ? child : right);
 	return NULL;
 }
 
@@ -868,7 +885,7 @@ static Node *parse_identifiee (int64_t value, Node *child, Node *right, int64_t 
 					for (size_t i = 0; i < items->length; i++) {
 						if (!items->items[i] || items->items[i]->token != token_identifier) return NULL;
 					}
-					ally_fail();
+					ally_fail_at(child->line, child->column);
 					break;
 				}
 				case token_initialize:
@@ -926,7 +943,7 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 						entry->superclass->scope = scope;
 						entry->superclass->state = state;
 						if (!parse_lookup(value, entry->superclass, frame, stack, 0, count)) {
-							report_name("unknown superclass ", entry->superclass->child_kind == CHILD_STR ? entry->superclass->child.str : text_ascii(""));
+							report_name_at("unknown superclass ", entry->superclass->child_kind == CHILD_STR ? entry->superclass->child.str : text_ascii(""), entry->superclass);
 						}
 					}
 					if (index && (child->props == token_initialize || child->props == token_assignment)) {
@@ -978,7 +995,7 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 								items->items[index] = access;
 								declare = 0;
 							} else {
-								report("undefined variable");
+								report_node("undefined variable", entry);
 							}
 						}
 					}
@@ -1029,7 +1046,7 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 						break;
 					}
 					case token_export:
-						parse_export(frame);
+						parse_export(entry, frame);
 						break;
 					case token_import:
 						parse_import(entry, frame);
@@ -1070,6 +1087,8 @@ static Node *parse_lookup (int64_t value, Node *child, Node *frame, NodeList *st
 		if (entry && entry != parse_declaring && child->props == entry->props) {
 			child->types = 0;
 			child->declared = entry->declared;
+			child->constant = entry->constant;
+			child->frozen = entry->frozen;
 			child->index = entry->index;
 			child->state = frame->state - entry->state;
 			if (entry->state) {
@@ -1107,12 +1126,25 @@ static Node *parse_super (Node *child, Node *frame) {
 	return target;
 }
 
-static void parse_export (Node *frame) {
-	if (frame->frame) report("invalid export");
+static void parse_export (Node *child, Node *frame) {
+	if (frame->frame) report_node("invalid export", child);
+}
+
+static void mark_import_binding (Node *node) {
+	if (!node) return;
+	if (node->token == token_identifier) {
+		node->constant = 1;
+		node->frozen = 1;
+		return;
+	}
+	if (node->child_kind == CHILD_NODES && node->child.nodes) {
+		for (size_t i = 0; i < node->child.nodes->length; i++) mark_import_binding(node->child.nodes->items[i]);
+	}
 }
 
 static void parse_import (Node *child, Node *frame) {
-	if (frame->frame) report("invalid import");
+	if (frame->frame) report_node("invalid import", child);
+	mark_import_binding(node_at(child, 1));
 
 	Node *spec = node_req(node_at(child, 0));
 	if (spec->types == token_builtin) {
@@ -1123,14 +1155,14 @@ static void parse_import (Node *child, Node *frame) {
 			const char **known = module_members(name);
 			for (size_t i = 0; i < entries->length; i++) {
 				Node *entry = node_req(entries->items[i]);
-				if (!known) ally_fail();
+				if (!known) ally_fail_at(members->line, members->column);
 				if (!(entry->child_kind == CHILD_STR && text_in_list(known, entry->child.str))) {
 					char *head = utf8_text(name);
 					char *tail = utf8_text(entry->child_kind == CHILD_STR ? entry->child.str : text_ascii(""));
 					size_t len = strlen(head) + strlen(tail) + 32;
 					char *message = arena_alloc(ally_arena, len);
 					snprintf(message, len, "ally: unknown %s member %s", head, tail);
-					ally_error(message);
+					ally_error_at(message, entry->line, entry->column);
 				}
 			}
 		}
@@ -1139,9 +1171,11 @@ static void parse_import (Node *child, Node *frame) {
 
 	Text *path = texts_join(strs_req(spec));
 	if (!state_loader) {
-		report("file imports require a loader");
+		report_node("file imports require a loader", child);
 	}
+	ally_locate(child->line, child->column);
 	Loaded loaded = state_loader(path, state_path);
+	ally_locate(0, 0);
 	long idx = -1;
 	for (size_t i = 0; i < state_files->length; i++) {
 		if (text_equal(state_files->items[i], loaded.path)) {
@@ -1169,7 +1203,7 @@ static void parse_import (Node *child, Node *frame) {
 		state_value = saved_value;
 		state_child = saved_child;
 		state_token = saved_token;
-		state_index = saved_index;
+		lexer_restore_index(saved_index);
 		state_path = saved_path;
 
 		child->module = module;
@@ -1180,10 +1214,157 @@ static void parse_import (Node *child, Node *frame) {
 	child->module_index = idx;
 }
 
+/* Declarations collected while checking that constant bindings stay unchanged. */
+static Node **const_decls;
+static size_t const_decl_n, const_decl_cap;
+
+static void const_decl_add (Node *node) {
+	if (const_decl_n == const_decl_cap) {
+		size_t next = const_decl_cap ? const_decl_cap * 2 : 32;
+		Node **grown = arena_alloc(ally_arena, next * sizeof(Node *));
+		if (const_decl_n) memcpy(grown, const_decls, const_decl_n * sizeof(Node *));
+		const_decls = grown;
+		const_decl_cap = next;
+	}
+	const_decls[const_decl_n++] = node;
+}
+
+static Node *const_unwrap (Node *node) {
+	while (node && node->token == token_expression && node->child_kind == CHILD_NODES && node->child.nodes
+			&& node->child.nodes->length == 1 && node->value != token_operator) {
+		node = node->child.nodes->items[0];
+	}
+	return node;
+}
+
+static Node *const_decl_of (Node *use) {
+	if (!use || use->token != token_identifier) return NULL;
+	for (size_t i = 0; i < const_decl_n; i++) {
+		Node *decl = const_decls[i];
+		if (use->global) {
+			if (decl->state == 0 && decl->index == use->index && decl->value == use->value) return decl;
+		} else if (decl->index == use->index && decl->frame == (use->target ? use->target : use->frame)) {
+			return decl;
+		}
+	}
+	return NULL;
+}
+
+static int const_writes (int64_t props) {
+	return token_assignee(props) || props == token_initialize || props == token_increment || props == token_decrement
+		|| props == token_for_in || props == token_for_of;
+}
+
+static void const_collect (Node *node) {
+	if (!node) return;
+	if (node->token == token_identifier && node->types == TYPE_DECLARED) const_decl_add(node);
+	if (node->child_kind == CHILD_NODES && node->child.nodes) {
+		for (size_t i = 0; i < node->child.nodes->length; i++) const_collect(node->child.nodes->items[i]);
+	}
+	if (node->superclass) const_collect(node->superclass);
+}
+
+static int const_alias_pass (Node *node) {
+	int changed = 0;
+	if (!node) return 0;
+	if (node->token == token_expression && node->value == token_operator && node->child_kind == CHILD_NODES
+			&& node->child.nodes && node->child.nodes->length > 1
+			&& (node->props == token_initialize || node->props == token_assignment)) {
+		Node *lhs = const_unwrap(node->child.nodes->items[0]);
+		Node *rhs = const_unwrap(node->child.nodes->items[1]);
+		if (lhs && lhs->token == token_identifier && rhs && rhs->token == token_identifier && rhs->frozen) {
+			Node *decl = lhs->types == TYPE_DECLARED ? lhs : const_decl_of(lhs);
+			if (decl && !decl->frozen) {
+				decl->frozen = 1;
+				changed = 1;
+			}
+		}
+	}
+	if (node->child_kind == CHILD_NODES && node->child.nodes) {
+		for (size_t i = 0; i < node->child.nodes->length; i++) changed |= const_alias_pass(node->child.nodes->items[i]);
+	}
+	if (node->superclass) changed |= const_alias_pass(node->superclass);
+	return changed;
+}
+
+static void const_copy_frozen (Node *node) {
+	if (!node) return;
+	if (node->token == token_identifier && node->types != TYPE_DECLARED) {
+		Node *decl = const_decl_of(node);
+		if (decl && decl->frozen) node->frozen = 1;
+	}
+	if (node->child_kind == CHILD_NODES && node->child.nodes) {
+		for (size_t i = 0; i < node->child.nodes->length; i++) const_copy_frozen(node->child.nodes->items[i]);
+	}
+	if (node->superclass) const_copy_frozen(node->superclass);
+}
+
+static void const_reject_id (Node *id, const char *message) {
+	id = const_unwrap(id);
+	if (id && id->token == token_identifier && id->constant && id->types != TYPE_DECLARED) report_node(message, id);
+}
+
+static void const_reject_write (Node *lhs) {
+	lhs = const_unwrap(lhs);
+	if (!lhs) return;
+	if (lhs->token == token_identifier) {
+		const_reject_id(lhs, "constant binding cannot be reassigned");
+		return;
+	}
+	if (lhs->token == token_expression && lhs->value == token_operator && lhs->child_kind == CHILD_NODES && lhs->child.nodes
+			&& (lhs->props == token_properties || lhs->props == token_assignment_properties
+				|| lhs->props == token_properties_optional || lhs->props == token_assignment_properties_optional
+				|| lhs->props == token_membership || lhs->props == token_assignment_membership)) {
+		Node *object = const_unwrap(lhs->child.nodes->items[0]);
+		if (object && object->token == token_identifier && object->frozen) {
+			report_node("import object is constant", object);
+		}
+		return;
+	}
+	if (lhs->child_kind == CHILD_NODES && lhs->child.nodes) {
+		for (size_t i = 0; i < lhs->child.nodes->length; i++) const_reject_write(lhs->child.nodes->items[i]);
+	}
+}
+
+static void const_check (Node *node) {
+	if (!node) return;
+	if (node->token == token_expression && node->value == token_operator && node->child_kind == CHILD_NODES && node->child.nodes
+			&& node->child.nodes->length) {
+		Node *lhs = node->child.nodes->items[0];
+		if (const_writes(node->props) || node->props == token_assignment_properties
+				|| node->props == token_assignment_properties_optional || node->props == token_assignment_membership) {
+			const_reject_write(lhs);
+		}
+	}
+	if ((node->props == token_for_in || node->props == token_for_of || node->value == token_for_in || node->value == token_for_of)
+			&& node->child_kind == CHILD_NODES && node->child.nodes && node->child.nodes->length) {
+		Node *head = node->child.nodes->items[0];
+		if (head && head->child_kind == CHILD_NODES && head->child.nodes && head->child.nodes->length) {
+			const_reject_id(head->child.nodes->items[0], "constant binding cannot be reassigned");
+		} else {
+			const_reject_id(head, "constant binding cannot be reassigned");
+		}
+	}
+	if (node->child_kind == CHILD_NODES && node->child.nodes) {
+		for (size_t i = 0; i < node->child.nodes->length; i++) const_check(node->child.nodes->items[i]);
+	}
+	if (node->superclass) const_check(node->superclass);
+}
+
+static void parse_constants (Node *child) {
+	const_decls = NULL;
+	const_decl_n = 0;
+	const_decl_cap = 0;
+	const_collect(child);
+	while (const_alias_pass(child)) {}
+	const_copy_frozen(child);
+	const_check(child);
+}
+
 static Node *parse_specifier (Node *child) {
 	if (child->token == token_identifier) {
 		if (child->child_kind != CHILD_STR || !module_members(child->child.str)) {
-			report_name("unknown module ", child->child_kind == CHILD_STR ? child->child.str : text_ascii(""));
+			report_name_at("unknown module ", child->child_kind == CHILD_STR ? child->child.str : text_ascii(""), child);
 		}
 		Text *name = child->child.str;
 		child->token = token_literal;

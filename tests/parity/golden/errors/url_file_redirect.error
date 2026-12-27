@@ -1,2 +1,2 @@
 exit 1
-ally: missing module https://127.0.0.1:18781/to-file
+tests/parity/errors/url_file_redirect.ally:1:52: ally: missing module https://127.0.0.1:18781/to-file

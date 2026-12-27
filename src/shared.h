@@ -169,10 +169,17 @@ extern Arena *ally_arena;
 void ally_init (Arena *arena);
 
 /* Error exits: ally_error prints an explicit message (e.g. "ally: undefined variable");
- * ally_fail prints "ally: syntax error in <file>"; ally_fatal prints an internal error. */
+ * ally_fail prints "ally: syntax error in <file>"; ally_fatal prints an internal error.
+ * After the source is opened, both prefix file:line:column stored on the node or lexer.
+ * ally_error / ally_fail use the lexer cursor, or the position set by ally_locate;
+ * *_at uses the given 1-based line and column. */
 extern const char *ally_source_name;
+void ally_locate (long line, long column);
+void lexer_restore_index (long index);
 void ally_error (const char *message);
+void ally_error_at (const char *message, long line, long column);
 void ally_fail (void);
+void ally_fail_at (long line, long column);
 void ally_fatal (const char *message);
 
 /* Source text as UTF-16 code units (KTD4). */
@@ -236,6 +243,8 @@ struct Node {
 		TextList *strs;
 	} child;
 	long caret;
+	long line;
+	long column;
 	int64_t literal_exact; /* 1: a decimal literal rounded once to DEC64, literal_coef * 10^props; 2: too large (nan) */
 	int64_t literal_coef;
 	int64_t literal_integer; /* 1: a number spelled as an integer that fits an i64, literal_int */
@@ -256,6 +265,8 @@ struct Node {
 	int global;
 	int self;
 	int first_load;
+	int constant; /* binding cannot be reassigned: import, fun declaration, or class */
+	int frozen; /* import object: properties cannot be written */
 	long module_index;
 };
 
@@ -290,6 +301,8 @@ extern Text state_value;
 extern Node *state_child;
 extern double state_token;
 extern long state_index;
+extern long state_line;
+extern long state_column;
 extern double state_caret;
 extern int64_t state_count;
 extern Text *state_path;

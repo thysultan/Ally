@@ -1,0 +1,20 @@
+---
+description: Imports, function declarations, and classes are constant bindings. Lambdas assigned with = can be reassigned. Enforce this in the parser, and let the runtime assume those bindings never change.
+alwaysApply: true
+---
+
+# Constant bindings
+
+These bindings are constant. The parser rejects any later assignment, increment, or loop write to them.
+
+- Every import binding, including `import sys as sys`, `import math as {sqrt}`, and `import "./file.ally" as Foo`.
+- A function declaration `fun foo a, b {}` or `fun foo => ...`.
+- A class declaration `def Name ...`.
+
+A lambda binding written with `=` can change: `fun foo = () => {}` and `var foo = () => {}`.
+
+An import also names a constant object. A property write, index write, or added key on that object is a compile error, including through an alias such as `var m = math`.
+
+The check is a compile error. The runtime does not freeze these objects or ignore the write. Generated code assumes the binding and the imported object never change, so it calls `math.sqrt` and a declared function directly and does not recheck that the reference is still the original.
+
+A binding the compiler proves is never reassigned is compiled as a constant even when the language allows a later write: a lambda name, an object, or a primitive. A call through that name skips the identity check, a known object shape loads and stores the field at its constant index, and a primitive is inlined at the use. A name the compiler proves is reassigned keeps the general path from the write onward. A call that happens before a later reassignment still uses the function the name holds at that point.

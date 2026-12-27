@@ -1,6 +1,8 @@
-# Builds builds/ally, the native Ally compiler. Stock toolchain, default warnings, no suppression flags.
+# Builds builds/ally, the native Ally compiler.
+# Warnings and ignorable errors are silenced; see .cursor/rules/unsafe-c-and-warnings.mdc.
 CC ?= cc
-CFLAGS ?= -std=c11 -Wall -Wextra -O2
+CWARN ?= -w -Wno-everything
+CFLAGS ?= -std=c11 -O2 $(CWARN)
 ROOT := $(abspath ..)
 BUILD := $(ROOT)/builds
 SOURCES := main.c lexer.c parser.c compiler.c
@@ -11,11 +13,13 @@ all: $(BUILD)/ally $(BUILD)/obj/runtime.o
 # the runtime every generated program links; the driver also rebuilds it on demand with the same flags
 $(BUILD)/obj/runtime.o: $(ROOT)/etc/runtime.c $(ROOT)/etc/runtime.h
 	@mkdir -p $(BUILD)/obj
-	$(CC) -I$(ROOT)/etc -O2 -c $< -o $@
+	$(CC) -I$(ROOT)/etc -O2 $(CWARN) -c $< -o $@
 
 $(BUILD)/ally: $(OBJECTS)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $(OBJECTS)
+
+$(BUILD)/obj/compiler.o: compiler.c certified.c $(wildcard *.h)
 
 $(BUILD)/obj/%.o: %.c $(wildcard *.h)
 	@mkdir -p $(BUILD)/obj

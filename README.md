@@ -209,7 +209,7 @@ for step of nums() {
 
 ## Function
 
-Functions are first class values that have the type `function`. These share the form of `fun name arguments body`.
+Functions are first class values that have the type `function`. These share the form of `fun name arguments body`. The name of a function declaration is a constant binding and cannot be reassigned.
 
 ```
 fun name {
@@ -244,7 +244,7 @@ fun name
 
 ## Lambdas
 
-Lambdas are identical to functions and share the same type of `function`. The expression immediatly after '=>' is the return value of a lambda function.
+Lambdas are identical to functions and share the same type of `function`. The expression immediatly after '=>' is the return value of a lambda function. A name bound with `=` , as in `fun name = () => {}`, can be reassigned.
 
 ```
 (var a) => 'return'
@@ -350,7 +350,7 @@ fun name dec age, obj subjects, obj person => 'return'
 
 ## Class
 
-Classes are created using the def keyword that follow the pattern `def Name ...args? {}`.
+Classes are created using the def keyword that follow the pattern `def Name ...args? {}`. The class name is a constant binding and cannot be reassigned.
 
 ```
 def Person {
@@ -586,6 +586,10 @@ sizeof arr == 6
 
 ## Standard Library
 
+Imports are constant. The name from `import sys as sys`, `import math as math`, `import sys as {console}`, or `import "./file.ally" as Foo` cannot be reassigned, and the imported object cannot be written: adding a key, removing a key, or reassigning a property is a compile error, including through an alias such as `var m = math`.
+
+A function declaration `fun name ...` and a class `def Name ...` are constant bindings too. A lambda binding written with `=` can be reassigned: `fun name = () => {}`. When the compiler proves a name is never reassigned, it compiles that name as a constant: a call skips the identity check, an object keeps its literal shape, and a primitive is inlined. A name that is reassigned uses the general path from that write onward.
+
 ### Network
 
 ```
@@ -604,7 +608,7 @@ serve(fun handler, obj options)
 
 `fetch` is a runtime HTTP client for `http` and `https` URLs. It returns a promise and does not block the caller. After the program body finishes, the process stays alive until pending fetches and promise callbacks have run. `promise.then(onFulfilled)` and `promise.catch(onRejected)` each return a new promise. The fulfilled value is a plain object with `ok`, `status`, `url`, `body`, and `headers`. `ok` is true for status 200 through 299. An HTTP error status still fulfills with that object. A bad argument, a non-`http`/`https` URL, or a network failure rejects. The optional `init` object may set `method`, `headers`, and `body`. If a `then` callback returns a promise, the next callback waits for that promise. A rejection with no `catch` is thrown when the program would otherwise exit. Redirects are followed. TLS verification stays on. `fetch` uses `/usr/bin/curl`. Compile-time URL imports stay separate: a built program does not refetch imported modules.
 
-`await` unwraps a promise. A function whose body contains `await` returns a promise. Calling it starts the body and returns when the body finishes or reaches a pending `await`. Top-level `await` is allowed. `await` of a non-promise returns that value. A rejected promise throws, and `try`/`catch` can catch it. A function that also contains `yield` is a generator, and `await` runs when `for ... of` pulls the next value. `async` is reserved for later multithreaded concurrency. It does not mark a function yet, and `await` does not require it.
+`await` unwraps a promise. `await` of a non-promise returns that value. A function returns a promise only when a pending `await` suspends it. If every `await` finishes without suspending, the call returns the function's result, even when the body contains `await`. Calling it starts the body and returns when the body finishes or reaches a pending `await`. Top-level `await` is allowed. A rejected promise throws, and `try`/`catch` can catch it. A function that also contains `yield` is a generator, and `await` runs when `for ... of` pulls the next value. `async` is reserved for later multithreaded concurrency. It does not mark a function yet, and `await` does not require it.
 
 ```
 import sys as {console}
@@ -657,6 +661,17 @@ date.now() dec
 ```
 
 `date.now()` returns the current time as whole milliseconds since the Unix epoch (1970-01-01T00:00:00Z).
+
+### Performance
+
+```
+import performance as performance
+// or: import performance as {now}
+
+performance.now() dec
+```
+
+`performance.now()` returns monotonic milliseconds since the `performance` module was first loaded. The value is a `dec` with sub-millisecond resolution, so it is the clock to use when timing work. It does not follow wall-clock adjustments.
 
 ### Math
 

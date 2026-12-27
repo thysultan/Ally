@@ -1,2 +1,2 @@
 exit 1
-ally: URL import graph is too deep
+http://127.0.0.1:18780/deep/15.ally:1:26: ally: URL import graph is too deep

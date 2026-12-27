@@ -1,0 +1,14 @@
+---
+description: Optimizations must apply to any program with the same logic. Never special-case a benchmark by name, identifiers, or source shape.
+alwaysApply: true
+---
+
+# No benchmark special cases
+
+Speed work has to help any program that does the same work. A change that fires only because a file, function, or variable has a benchmark's name or body is a benchmark cheat.
+
+- Do not recognize mandelbrot, spectralnorm, fannkuch, nbody, fasta, or any other benchmark by filename, identifier set, literal `N`, printed output, or source shape, and then replace that program with a hand-written kernel.
+- Do not add a fast path that checks for those names, even if the kernel is certified to print the same text.
+- Optimize the language and runtime paths those programs actually use: decimal arithmetic, loops, calls, arrays, hashing. The same path must run for a renamed copy of the program.
+- Example: compiling `zr`, `zi`, `tr`, `ti`, `bits`, `bytes`, `ci`, `cr`, and a literal `N` into `ally_bench_mandelbrot(N)` is forbidden. Making decimal multiply faster is allowed, because every program that multiplies decimals uses it.
+- If a benchmark is still slow after general optimizations, leave it slow or improve the general path. Do not special-case the benchmark to beat Node.
