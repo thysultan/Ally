@@ -31,6 +31,10 @@ time('fib', () => {
 	return fib(35);
 });
 
+time('fibint', () => {
+	return fib(35);
+});
+
 time('closure', () => {
 	let n = 0;
 	const add = (k) => { n += k; };

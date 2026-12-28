@@ -38,6 +38,26 @@ typedef jmp_buf j64;
 // try/throw skips the signal mask. setjmp and longjmp restore it, which dominates the cost on macOS.
 #define ally_setjmp(buf) _setjmp(buf)
 #define ally_longjmp(buf, val) _longjmp(buf, val)
+// clang turns a tail call into a jump. tcc accepts the attribute and still grows the stack, so tcc
+// returns through ally_enter instead.
+#if defined(__clang__) && !defined(__TINYC__)
+#define ally_musttail __attribute__((musttail))
+#else
+#define ally_musttail
+#endif
+#define ALLY_TAIL_CAP 64
+// Argument area for the next tail call. The runtime owns it, so a tcc program does not touch thread-local symbols.
+p64 ally_tail_buf (void);
+// Record the next tail call. The current body then returns, and ally_enter runs that call.
+void ally_tail_start (i64 arc, p64 art, i64 (*fn)(i64, p64, p64));
+// The next tail target is a public wrapper. The wrapper runs the body and leaves the loop to ally_enter.
+void ally_tail_via (void);
+// True when this wrapper was reached from a tail call. Clears the flag.
+int ally_tail_body (void);
+// Run a function body and keep applying a pending tail call in the same frame.
+i64 ally_enter (i64 (*body)(i64, p64, p64), i64 arc, p64 arv, p64 art);
+// Finish a tail chain the body left pending, and return the final value. clang jumps instead, so a body calls this on tcc.
+i64 ally_tail_finish (i64 result);
 typedef i64 (*x64)(i64, p64, p64);
 
 // tcc, which ally --tcc builds with, has no overflow builtins; these are the ones generated code uses
@@ -152,11 +172,13 @@ int any_is_gen (i64 v);
 #define false var_to_any(0)
 
 // heap: bump allocation from 64 MB chunks, with a dedicated chunk for any block too large to share one,
-// and a conservative mark-sweep collector that turns unreachable blocks back into room to bump through
-// (runtime.c). Every block starts zeroed, header included: one taken below heap_dirty, where freed blocks
-// were, is zeroed as it is made. Each block is preceded by a 16-byte header: [0] its usable size in bytes
-// and [1] how many of those bytes a string buffer has handed out, so appends can extend it in place. Each
-// block also sets its bit in the chunk's bitmap of block starts (heap_bits, from heap_base)
+// and a conservative generational mark-sweep collector that turns unreachable blocks back into room to
+// bump through (runtime.c). A block taken below heap_dirty, where freed blocks were, is zeroed as it is
+// made. Each block is preceded by a 16-byte header: [0] its usable size in bytes and [1] how many of
+// those bytes a string buffer has handed out, so appends can extend it in place. Each block also sets
+// its bit in the chunk's bitmap of block starts (heap_bits, from heap_base). Objects, arrays, and
+// strings keep their slots in the same block: six words hold the object and an inline memory header,
+// and mem points at the slots, so mem[-2] is still the slot capacity.
 #define ALLY_CHUNK_BYTES (64LL << 20)
 extern p08 heap_top, heap_end, heap_base, heap_dirty;
 extern u64 *heap_bits;
@@ -184,61 +206,57 @@ static inline p64 new_to_get (i64 count, i64 size) {
 	return block;
 }
 
-// an object of n entries with its memory, taken with one bump as two blocks; its entries are all
-// written as it is built, so only the words they leave are zeroed
-static inline p64 sub_lit_new (i64 n, p64 *mem) {
-	i64 bytes = n < 2 ? 32 : n * 16;
-	i64 need = 48 + 16 + bytes;
-	p64 obj, m;
+// one block holding a 4-word object and slot_bytes of slots behind an inline memory header.
+// zero clears the whole block when it came from reused heap, and always clears the slots when asked.
+static inline p64 boxed_new (i64 slot_bytes, p64 *mem, int zero) {
+	if (slot_bytes < 32) slot_bytes = 32;
+	slot_bytes = (slot_bytes + 15) & ~15LL;
+	i64 bytes = 48 + slot_bytes;
+	i64 need = bytes + 16;
+	p08 at;
 	if (__builtin_expect(heap_end - heap_top >= need && need <= ALLY_CHUNK_BYTES / 4, 1)) {
-		p08 at = heap_top;
+		at = heap_top;
 		heap_top += need;
 		u64 i = (u64)(at + 16 - heap_base) >> 4;
 		heap_bits[i >> 6] |= 1ULL << (i & 63);
-		i += 3;
-		heap_bits[i >> 6] |= 1ULL << (i & 63);
-		obj = (p64)(at + 16);
-		m = (p64)(at + 64);
-		obj[-2] = 32;
-		obj[-1] = 0;
-		fun_to_set(obj, 0);
-		m[-2] = bytes;
-		m[-1] = 0;
-		if (n < 2) m[0] = m[1] = m[2] = m[3] = 0;
 	} else {
-		obj = new_to_get(0, 8);
-		m = new_to_get(n * 2, 8);
+		at = heap_alloc_slow(need);
 	}
+	if (__builtin_expect(at < heap_dirty || zero, 0)) memset(at, 0, (size_t)need);
+	p64 obj = (p64)(at + 16);
+	p64 m = obj + 6;
+	obj[-2] = bytes;
+	obj[-1] = 0;
+	m[-2] = slot_bytes;
+	m[-1] = 0;
 	mem_to_set(obj, m);
-	len_to_set(obj, n);
 	*mem = m;
+	return obj;
+}
+
+// an object of n entries with its memory in the same block; its entries are all written as it is
+// built, so only the words they leave are zeroed
+static inline p64 sub_lit_new (i64 n, p64 *mem) {
+	i64 bytes = n < 2 ? 32 : n * 16;
+	p64 obj = boxed_new(bytes, mem, 0);
+	fun_to_set(obj, 0);
+	len_to_set(obj, n);
+	if (n < 2) (*mem)[0] = (*mem)[1] = (*mem)[2] = (*mem)[3] = 0;
 	return obj;
 }
 
 // an object of n entries with room for cap entries; every entry starts zeroed
 static inline p64 sub_cap_new (i64 n, i64 cap, p64 *mem) {
 	i64 bytes = cap < 2 ? 32 : cap * 16;
-	i64 need = 48 + 16 + bytes;
-	p64 obj, m;
-	if (__builtin_expect(heap_end - heap_top >= need && need <= ALLY_CHUNK_BYTES / 4, 1)) {
-		p08 at = heap_top;
-		heap_top += need;
-		u64 i = (u64)(at + 16 - heap_base) >> 4;
-		heap_bits[i >> 6] |= 1ULL << (i & 63);
-		i += 3;
-		heap_bits[i >> 6] |= 1ULL << (i & 63);
-		obj = (p64)(at + 16);
-		m = (p64)(at + 64);
-		if (__builtin_expect(at < heap_dirty, 0)) memset(at, 0, (size_t)need);
-		obj[-2] = 32;
-		m[-2] = bytes;
-	} else {
-		obj = new_to_get(0, 8);
-		m = new_to_get(cap * 2, 8);
-	}
-	mem_to_set(obj, m);
+	p64 obj = boxed_new(bytes, mem, 0);
 	len_to_set(obj, n);
-	*mem = m;
+	return obj;
+}
+
+// an array of n slots in the same block as its object; slots start zeroed
+static inline p64 arr_lit_new (i64 n, p64 *mem) {
+	p64 obj = boxed_new(n * (i64)sizeof(i64), mem, 0);
+	len_to_set(obj, n);
 	return obj;
 }
 

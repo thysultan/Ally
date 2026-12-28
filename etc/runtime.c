@@ -21,6 +21,7 @@
 #include <pthread.h>          // pthread_get_stackaddr_np, the stack a collection scans
 #include <mach-o/dyld.h>      // _dyld_get_image_header
 #include <mach-o/getsect.h>   // getsegmentdata, the static data a collection scans
+#include <sys/mman.h>         // mmap chunks, mprotect of old-only pages
 // fibers switch with a register save. swapcontext also restores the signal mask, which dominates the cost on macOS.
 
 // registers shared with generated code
@@ -49,10 +50,20 @@ u64 *heap_bits = 0;
 p08 heap_dirty = 0;
 // the end of the _rs register stack, so a collection scans only the part of it in use
 p64 ars_end = 0;
-// fresh: past it, the chunk has never been handed out and is still zero from calloc. starts and marks:
-// a bit per 16 bytes, at a block's payload; summary: a bit per word of starts that has any, built by
-// each collection. A large chunk holds one block and marks it in its header
-typedef struct { p08 start, end, fresh; u64 *starts, *marks, *summary; int large; } heap_chunk_t;
+typedef struct { p08 start, end; } heap_hole;
+// fresh: past it, the chunk has never been handed out and is still zero from mmap. starts, marks,
+// olds, and ages: a bit per 16 bytes, at a block's payload; summary: a bit per word of starts that has
+// any, built by each collection. dirty: a bit per page written since the page was protected. A large
+// chunk holds one block and marks it in its header. young means the chunk received allocation since
+// the last collection, so a minor collection has to sweep it. live is the bytes kept by the last sweep.
+typedef struct {
+	p08 start, end, fresh;
+	u64 *starts, *marks, *olds, *ages, *summary, *dirty, *sticky;
+	u08 *tally;
+	heap_hole *holes;
+	i64 pages, live, holes_n, holes_cap;
+	int large, old, young, aged, ro;
+} heap_chunk_t;
 static heap_chunk_t *heap_chunks = 0;
 static i64 heap_count = 0;
 static p08 span_end = 0;
@@ -62,12 +73,18 @@ static heap_span *spans = 0;
 static i64 span_count = 0, span_next = 0, span_cap = 0;
 #define GC_MARK 1
 #define GC_FREE 2
+#define GC_OLD 4
 #define GC_FLOOR (16LL << 20)
+#define GC_NURSERY (1LL << 30)
+#define GC_MAJOR (2LL << 30)
+#define GC_TENURE 5
 #define GC_GRANT (1LL << 20)
 #define GC_STRESS_GRANT 65536
 // bytes handed to the bump pointer since the last collection, which runs once they pass the threshold
-static i64 gc_granted = 0, gc_threshold = GC_FLOOR;
-static int gc_stress = -1;
+static i64 gc_granted = 0, gc_threshold = GC_FLOOR, gc_since_major = 0, gc_major_threshold = GC_MAJOR;
+static int gc_stress = -1, gc_minor = 0, gc_barrier = 0, gc_force_major = 0;
+static i64 gc_promoted = 0;
+static i64 gc_pagesz = 0;
 // Mark live heap blocks and sweep the rest; runs when granted bytes pass the threshold.
 static void gc_collect (void);
 // Marks promises, queued reactions, fetch jobs, and an unhandled rejection so collection keeps them.
@@ -84,24 +101,49 @@ static void ally_fail (const char *msg) {
 	exit(1);
 }
 
+// Forward declarations used by the allocator and the write-barrier fault handler.
+static void gc_barrier_init (void);
+static void gc_unprotect_all (void);
+static void gc_protect_old (void);
+static void gc_restrict_spans (void);
+static void gc_pages_mark (u08 *mix, i64 pages, p08 start, p08 lo, p08 hi);
+
 // Allocates a zeroed heap chunk of bytes; large chunks hold one block and skip the starts bitmap.
 static i64 heap_chunk (i64 bytes, int large) {
-	p08 start = calloc(1, bytes);
-	if (!start) ally_fail("out of memory");
+	if (!gc_pagesz) gc_pagesz = sysconf(_SC_PAGESIZE);
+	i64 map = (bytes + gc_pagesz - 1) & ~(gc_pagesz - 1);
+	p08 start = mmap(0, (size_t)map, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	if (start == MAP_FAILED) ally_fail("out of memory");
 	if ((heap_count & (heap_count - 1)) == 0) {
 		heap_chunks = realloc(heap_chunks, (heap_count ? heap_count * 2 : 1) * sizeof *heap_chunks);
 		if (!heap_chunks) ally_fail("out of memory");
 	}
-	heap_chunk_t c = {start, start + bytes, large ? start + bytes : start, 0, 0, 0, large};
+	heap_chunk_t c = {start, start + map, large ? start + map : start, 0, 0, 0, 0, 0, 0, 0, 0, 0, map / gc_pagesz, 0, -1, 0, large, 0, 1, 0, 0};
 	if (!large) {
-		size_t words = (size_t)(bytes >> 10), summary = (words + 63) / 64;
-		c.starts = calloc(words * 2 + summary, sizeof(u64));
+		size_t words = (size_t)(map >> 10), summary = (words + 63) / 64;
+		c.starts = calloc(words * 4 + summary, sizeof(u64));
 		if (!c.starts) ally_fail("out of memory");
 		c.marks = c.starts + words;
-		c.summary = c.marks + words;
+		c.olds = c.marks + words;
+		c.ages = c.olds + words;
+		c.summary = c.ages + words;
+		c.tally = calloc((size_t)(map >> 4), 1);
+		if (!c.tally) ally_fail("out of memory");
 	}
 	heap_chunks[heap_count] = c;
+	gc_barrier_init();
 	return heap_count++;
+}
+
+// Releases a chunk mapping and its bitmaps.
+static void heap_drop (heap_chunk_t *c) {
+	if (c->ro) mprotect(c->start, (size_t)(c->end - c->start), PROT_READ | PROT_WRITE);
+	munmap(c->start, (size_t)(c->end - c->start));
+	free(c->starts);
+	free(c->dirty);
+	free(c->sticky);
+	free(c->tally);
+	free(c->holes);
 }
 
 // the bit of the 16 bytes at p in a chunk's bitmap
@@ -145,6 +187,7 @@ static void heap_enter_span (i64 chunk, p08 start, p08 end, p08 dirty) {
 	span_chunk = chunk;
 	heap_base = heap_chunks[chunk].start;
 	heap_bits = heap_chunks[chunk].starts;
+	heap_chunks[chunk].young = 1;
 }
 
 // starts bumping through the next free span with room for need bytes
@@ -169,7 +212,9 @@ p08 heap_alloc_slow (i64 need) {
 	if (gc_granted >= gc_threshold) gc_collect();
 	if (need > ALLY_CHUNK_BYTES / 4) {
 		gc_granted += need;
-		return heap_chunks[heap_chunk(need, 1)].start;
+		i64 c = heap_chunk(need, 1);
+		heap_chunks[c].young = 1;
+		return heap_chunks[c].start;
 	}
 	for (;;) {
 		if (span_chunk >= 0 && span_end - heap_top >= need) {
@@ -195,11 +240,11 @@ p08 heap_alloc_slow (i64 need) {
 static i64 heap_size (const void *p) {
 	static i64 last = 0;
 	if (!p) return 0;
-	if (last < heap_count && (p08)p > heap_chunks[last].start && (p08)p < heap_chunks[last].end) return ((p64)p)[-2];
+	if (last < heap_count && (p08)p > heap_chunks[last].start && (p08)p < heap_chunks[last].end) return ((p64)p)[-2] & ~15LL;
 	for (i64 i = heap_count - 1; i >= 0; i--) {
 		if ((p08)p > heap_chunks[i].start && (p08)p < heap_chunks[i].end) {
 			last = i;
-			return ((p64)p)[-2];
+			return ((p64)p)[-2] & ~15LL;
 		}
 	}
 	return 0;
@@ -239,21 +284,21 @@ p64 frame_to_heap (p64 frame) {
 		if (mem_to_get(frame, p64)) mem_to_get(frame, p64)[-1] |= 1;
 		return frame;
 	}
-	p64 obj = new_to_get(4, sizeof(i64));
 	i64 n = len_to_get(frame, i64);
+	p64 mem = mem_to_get(frame, p64);
+	p64 moved = 0;
+	p64 obj = mem ? sub_cap_new(n, sub_cap(frame), &moved) : new_to_get(4, sizeof(i64));
 	obj[0] = frame[0];
 	len_to_set(obj, n);
 	fun_to_set(obj, fun_to_get(frame, i64));
-	p64 mem = mem_to_get(frame, p64);
 	if (mem) {
 		i64 cap = sub_cap(frame);
-		p64 moved = new_to_get(cap * 2, sizeof(i64)), keys = sub_keys(mem), mkeys = sub_keys(moved);
+		p64 keys = sub_keys(mem), mkeys = sub_keys(moved);
 		for (i64 i = 0; i < cap; i++) {
 			moved[i] = mem[i];
 			mkeys[i] = keys[i];
 		}
 		moved[-1] = 1;
-		mem_to_set(obj, moved);
 	}
 	return obj;
 }
@@ -326,29 +371,16 @@ i64 fun_of_sub (i64 arc, p64 arv, p64 are) { return IS_NIL; }
 
 // string from characters: new object, copies the characters without first clearing the bytes it overwrites
 static i64 mkstr (const c32 *chars, i64 len) {
-	p64 obj = new_to_get(4, sizeof(i64));
 	i64 bytes = (len + 1) * (i64)sizeof(c32);
-	if (bytes < 32) bytes = 32;
-	bytes = (bytes + 15) & ~15LL;
-	i64 need = bytes + 16;
-	p08 at;
-	if (__builtin_expect(heap_end - heap_top >= need && need <= ALLY_CHUNK_BYTES / 4, 1)) {
-		at = heap_top;
-		heap_top += need;
-		u64 i = (u64)(at + 16 - heap_base) >> 4;
-		heap_bits[i >> 6] |= 1ULL << (i & 63);
-	} else {
-		at = heap_alloc_slow(need);
-	}
-	p64 block = (p64)(at + 16);
-	s32 mem = (s32)block;
-	block[-2] = bytes;
-	block[-1] = len * (i64)sizeof(c32);
-	if (len) memcpy(mem, chars, (size_t)len * sizeof(c32));
-	if (__builtin_expect(at < heap_dirty, 0)) memset(mem + len, 0, (size_t)(bytes - len * (i64)sizeof(c32)));
-	else mem[len] = 0;
+	p64 mem;
+	p64 obj = boxed_new(bytes, &mem, 0);
+	s32 chars_at = (s32)mem;
+	if (len) memcpy(chars_at, chars, (size_t)len * sizeof(c32));
+	i64 slot = mem[-2];
+	if (__builtin_expect((p08)obj - 16 < heap_dirty, 0)) memset(chars_at + len, 0, (size_t)(slot - len * (i64)sizeof(c32)));
+	else chars_at[len] = 0;
+	mem[-1] = len * (i64)sizeof(c32);
 	len_to_set(obj, len);
-	mem_to_set(obj, mem);
 	fun_to_set(obj, &fun_of_str);
 	return str_to_any(obj);
 }
@@ -356,13 +388,13 @@ static i64 mkstr (const c32 *chars, i64 len) {
 // String value copied from a C string of bytes.
 static i64 mkcstr (const char *s) {
 	i64 len = (i64)strlen(s);
-	p64 obj = new_to_get(4, sizeof(i64));
-	s32 mem = (s32)new_to_get(len + 1, sizeof(c32));
+	p64 raw;
+	p64 obj = boxed_new((len + 1) * (i64)sizeof(c32), &raw, 1);
+	s32 mem = (s32)raw;
 	for (i64 i = 0; i < len; i++) mem[i] = (c32)(unsigned char)s[i];
 	mem[len] = 0;
-	((p64)mem)[-1] = len * (i64)sizeof(c32);
+	raw[-1] = len * (i64)sizeof(c32);
 	len_to_set(obj, len);
-	mem_to_set(obj, mem);
 	fun_to_set(obj, &fun_of_str);
 	return str_to_any(obj);
 }
@@ -426,10 +458,8 @@ static i64 const_str (const char *s) {
 
 // array: new object holding n slots, filled with null
 static p64 mkarr_obj (i64 n) {
-	p64 obj = new_to_get(4, sizeof(i64));
-	p64 mem = new_to_get(n, sizeof(i64));
-	len_to_set(obj, n);
-	mem_to_set(obj, mem);
+	p64 mem;
+	p64 obj = arr_lit_new(n, &mem);
 	fun_to_set(obj, &fun_of_mem);
 	return obj;
 }
@@ -1688,11 +1718,20 @@ static i64 str_cat (i64 a, i64 b) {
 	if (!size || ((p64)am)[-1] != an * (i64)sizeof(c32) || (total + 1) * (i64)sizeof(c32) > size) {
 		i64 cap = total * 2 + 1;
 		if (cap < 16) cap = 16;
-		mem = (s32)new_to_get(cap, sizeof(c32));
-		if (an) memcpy(mem, am, an * sizeof(c32));
+		p64 raw;
+		p64 grown = boxed_new(cap * (i64)sizeof(c32), &raw, 0);
+		mem = (s32)raw;
+		if (an) memcpy(mem, am, (size_t)an * sizeof(c32));
+		if (bn == 1) mem[an] = *bm;
+		else if (bn) memmove(mem + an, bm, (size_t)bn * sizeof(c32));
+		mem[total] = 0;
+		raw[-1] = total * (i64)sizeof(c32);
+		len_to_set(grown, total);
+		fun_to_set(grown, &fun_of_str);
+		return str_to_any(grown);
 	}
 	if (bn == 1) mem[an] = *bm;
-	else if (bn) memmove(mem + an, bm, bn * sizeof(c32));
+	else if (bn) memmove(mem + an, bm, (size_t)bn * sizeof(c32));
 	mem[total] = 0;
 	((p64)mem)[-1] = total * (i64)sizeof(c32);
 	p64 obj = new_to_get(4, sizeof(i64));
@@ -1925,11 +1964,10 @@ static p64 rex_data (i64 v) {
 
 // object for a value; primitives are boxed in a one-slot object
 p64 any_to_box (i64 v, i64 kind) {
-	p64 obj = new_to_get(4, sizeof(i64));
-	p64 mem = new_to_get(1, sizeof(i64));
+	p64 mem;
+	p64 obj = boxed_new((i64)sizeof(i64), &mem, 1);
 	mem[0] = v;
 	len_to_set(obj, 1);
-	mem_to_set(obj, mem);
 	fun_to_set(obj, kind == IS_STR ? (i64)&fun_of_str : (i64)&fun_of_num);
 	return obj;
 }
@@ -2498,6 +2536,7 @@ i64 fast_link_fill (i64 v, i64 key, p64 site) {
 // shifted left 12, or tagged in bit 0 like a shape) keeps that block. Free runs become the spans the
 // bump pointer moves through next
 static heap_chunk_t **gc_sorted;
+static heap_chunk_t *gc_hint;
 static p08 gc_lo, gc_hi;
 static p64 *gc_stack;
 static i64 gc_sp, gc_cap, gc_live;
@@ -2506,7 +2545,8 @@ static i64 gc_sp, gc_cap, gc_live;
 static p64 gc_block (u64 p, heap_chunk_t **in) {
 	if (p < (u64)gc_lo || p >= (u64)gc_hi) return 0;
 	heap_chunk_t *c = 0;
-	for (i64 lo = 0, hi = heap_count - 1; lo <= hi;) {
+	if (gc_hint && p >= (u64)gc_hint->start && p < (u64)gc_hint->end) c = gc_hint;
+	else for (i64 lo = 0, hi = heap_count - 1; lo <= hi;) {
 		i64 mid = (lo + hi) / 2;
 		heap_chunk_t *m = gc_sorted[mid];
 		if (p < (u64)m->start) hi = mid - 1;
@@ -2517,6 +2557,7 @@ static p64 gc_block (u64 p, heap_chunk_t **in) {
 		}
 	}
 	if (!c) return 0;
+	gc_hint = c;
 	p64 b;
 	if (c->large) {
 		b = (p64)(c->start + 16);
@@ -2548,16 +2589,20 @@ static p64 gc_block (u64 p, heap_chunk_t **in) {
 	return b;
 }
 
-// marks the block p points into, if any, and queues it to be traced
+// marks the block p points into, if any, and queues it to be traced. A minor collection leaves old
+// blocks unmarked: they stay live until the next major collection, and their pages are scanned only
+// when a write may have stored a young pointer in them
 static void gc_push (u64 p) {
 	heap_chunk_t *c;
 	p64 b = gc_block(p, &c);
 	if (!b) return;
 	if (c->large) {
 		if (b[-2] & GC_MARK) return;
+		if (gc_minor && (b[-2] & GC_OLD)) return;
 		b[-2] |= GC_MARK;
 	} else {
 		u64 i = heap_bit(c, b), m = 1ULL << (i & 63);
+		if (gc_minor && (c->olds[i >> 6] & m)) return;
 		if (c->marks[i >> 6] & m) return;
 		c->marks[i >> 6] |= m;
 	}
@@ -2580,7 +2625,7 @@ static inline void gc_mark (i64 w) {
 }
 
 // Marks every aligned word in lo..hi that looks like a heap pointer.
-static void gc_scan (const void *lo, const void *hi) {
+static __attribute__((noinline)) void gc_scan (const void *lo, const void *hi) {
 	for (const i64 *p = (const i64 *)(((u64)lo + 7) & ~7ULL); (const void *)(p + 1) <= hi; p++) {
 		if (!((u64)p & 63) && (const void *)(p + 8) <= hi && !(p[0] | p[1] | p[2] | p[3] | p[4] | p[5] | p[6] | p[7])) {
 			p += 7;
@@ -2638,7 +2683,7 @@ static void gc_scan_data (void) {
 }
 
 // traces the blocks marked so far: their payloads and header word [-1], which can hold an object's index
-static void gc_drain (void) {
+static __attribute__((noinline)) void gc_drain (void) {
 	while (gc_sp) {
 		p64 b = gc_stack[--gc_sp];
 		i64 n = (b[-2] & ~15LL) / 8;
@@ -2667,45 +2712,240 @@ static void gc_add_span (p08 start, p08 end, i64 chunk) {
 // makes at..end of chunk c a free block and a span: the starts of the blocks it held go
 static void gc_free (heap_chunk_t *c, p08 at, p08 end, i64 chunk) {
 	heap_bits_clear(c->starts, heap_bit(c, at + 16), heap_bit(c, end));
+	if (c->olds) heap_bits_clear(c->olds, heap_bit(c, at + 16), heap_bit(c, end));
+	if (c->ages) heap_bits_clear(c->ages, heap_bit(c, at + 16), heap_bit(c, end));
+	if (c->tally && end > at + 16) memset(c->tally + heap_bit(c, at + 16), 0, (size_t)((end - at - 16) >> 4));
 	heap_free_run(c, at, end);
 	gc_add_span(at, end, chunk);
 }
 
-// Frees unmarked blocks, drops empty large chunks, and rebuilds the free-span list.
-static void gc_sweep (void) {
+// True when the block at payload b is old.
+static int gc_is_old (heap_chunk_t *c, p64 b) {
+	if (c->large) return (b[-2] & GC_OLD) != 0;
+	u64 i = heap_bit(c, b);
+	return (c->olds[i >> 6] & (1ULL << (i & 63))) != 0;
+}
+
+// How many collections this young block has survived.
+static int gc_aged (heap_chunk_t *c, p64 b) {
+	if (c->large) return c->aged;
+	return c->tally[heap_bit(c, b)];
+}
+
+// Records one more survival of a young block.
+static void gc_age (heap_chunk_t *c, p64 b) {
+	if (c->large) {
+		if (c->aged < 255) c->aged++;
+	} else {
+		u64 i = heap_bit(c, b);
+		if (c->tally[i] < 255) c->tally[i]++;
+		c->ages[i >> 6] |= 1ULL << (i & 63);
+	}
+}
+
+// Promotes a surviving young block to old.
+static void gc_promote (heap_chunk_t *c, p64 b) {
+	if (c->large) {
+		b[-2] |= GC_OLD;
+		c->aged = 0;
+	}
+	else {
+		u64 i = heap_bit(c, b);
+		c->olds[i >> 6] |= 1ULL << (i & 63);
+		c->ages[i >> 6] &= ~(1ULL << (i & 63));
+		c->tally[i] = 0;
+	}
+}
+
+// Pages of a block promoted while it may still point at young blocks. The next minor collection
+// scans them even if nothing wrote the page after the promotion.
+static void gc_stick (heap_chunk_t *c, p08 lo, p08 hi) {
+	i64 words = (c->pages + 63) / 64;
+	if (!c->sticky) {
+		c->sticky = calloc((size_t)words, sizeof(u64));
+		if (!c->sticky) ally_fail("out of memory");
+	}
+	if (hi <= lo) return;
+	i64 a = (i64)(lo - c->start) / gc_pagesz, b = (i64)(hi - 1 - c->start) / gc_pagesz;
+	if (a < 0) a = 0;
+	if (b >= c->pages) b = c->pages - 1;
+	for (; a <= b; a++) c->sticky[a >> 6] |= 1ULL << (a & 63);
+}
+
+// Ages a young survivor, or promotes it once it has survived GC_TENURE collections. Promotion
+// records the block's pages so a later minor collection still sees pointers stored before the
+// block became old.
+static int gc_tenure (heap_chunk_t *c, p64 b) {
+	if (gc_is_old(c, b)) return 0;
+	if (!gc_stress && gc_aged(c, b) + 1 < GC_TENURE) {
+		gc_age(c, b);
+		return 1;
+	}
+	gc_promote(c, b);
+	p08 lo = (p08)b - 16, hi = (p08)b + (b[-2] & ~15LL);
+	gc_stick(c, lo, hi);
+	return 0;
+}
+
+// Remembers the free spans sweep just recorded for this chunk, so the next minor collection can
+// reuse them without walking the chunk.
+static void gc_save_holes (heap_chunk_t *c, i64 from) {
+	i64 n = span_count - from;
+	if (n > c->holes_cap) {
+		c->holes_cap = n;
+		c->holes = realloc(c->holes, (size_t)n * sizeof *c->holes);
+		if (!c->holes) ally_fail("out of memory");
+	}
+	for (i64 i = 0; i < n; i++) c->holes[i] = (heap_hole){spans[from + i].start, spans[from + i].end};
+	c->holes_n = n;
+}
+
+// Frees unmarked blocks, drops empty large chunks, and rebuilds the free-span list. A minor collection
+// keeps every old block and only reclaims young ones; survivors of either collection become old.
+static __attribute__((noinline)) void gc_sweep (void) {
 	gc_live = 0;
 	span_count = span_next = 0;
 	i64 kept = 0;
 	for (i64 i = 0; i < heap_count; i++) {
 		heap_chunk_t c = heap_chunks[i];
+		i64 span_mark = span_count;
+		if (c.ro) {
+			mprotect(c.start, (size_t)(c.end - c.start), PROT_READ | PROT_WRITE);
+			c.ro = 0;
+		}
 		if (c.large) {
 			p64 b = (p64)(c.start + 16);
-			if (!(b[-2] & GC_MARK)) {
-				free(c.start);
+			int marked = (b[-2] & GC_MARK) != 0;
+			int live = marked || (gc_minor && (b[-2] & GC_OLD));
+			if (!live) {
+				heap_drop(&c);
 				continue;
 			}
 			b[-2] &= ~GC_MARK;
-			gc_live += c.end - c.start;
+			c.young = gc_tenure(&c, b);
+			c.old = (b[-2] & GC_OLD) != 0;
+			c.live = c.end - c.start;
+			gc_live += c.live;
 			heap_chunks[kept++] = c;
 			continue;
 		}
-		/* the marked blocks in address order; the runs between them are free, without visiting the
-		   blocks in them */
+		/* An old chunk that received no allocation and holds no young survivors has no young
+		   garbage. Keep its blocks and reuse the free spans recorded by the last sweep. */
+		if (gc_minor && c.old && !c.young) {
+			if (c.holes_n >= 0) {
+				for (i64 h = 0; h < c.holes_n; h++) gc_add_span(c.holes[h].start, c.holes[h].end, kept);
+			} else {
+				u64 words = (u64)(c.fresh - c.start + 1023) >> 10;
+				for (u64 w = 0; w < words; w++) {
+					for (u64 bits = c.starts[w]; bits; bits &= bits - 1) {
+						p64 b = (p64)(c.start + (w * 64 + (u64)__builtin_ctzll(bits)) * 16);
+						if (!(b[-2] & GC_FREE)) continue;
+						gc_add_span((p08)b - 16, (p08)b + (b[-2] & ~15LL), kept);
+					}
+				}
+			}
+			gc_live += c.live;
+			heap_chunks[kept++] = c;
+			continue;
+		}
+		/* live blocks in address order: marked blocks, and on a minor collection old blocks even
+		   when they were not marked. A young survivor stays young for one collection, then becomes
+		   old. Old blocks that a major collection did not mark are freed. */
 		p08 prev = c.start;
+		int any_old = 0, any_young = 0;
+		i64 live = 0;
 		u64 words = (u64)(c.fresh - c.start + 1023) >> 10;
+		i64 span_from = span_count;
 		for (u64 w = 0; w < words; w++) {
-			for (u64 bits = c.marks[w]; bits; bits &= bits - 1) {
-				p64 b = (p64)(c.start + (w * 64 + (u64)__builtin_ctzll(bits)) * 16);
+			u64 bits = gc_minor ? (c.marks[w] | c.olds[w]) : c.marks[w];
+			for (; bits; bits &= bits - 1) {
+				u64 bi = w * 64 + (u64)__builtin_ctzll(bits);
+				p64 b = (p64)(c.start + bi * 16);
+				if (b[-2] & GC_FREE) continue;
+				int marked = (c.marks[w] & (1ULL << (bi & 63))) != 0;
+				int old = (c.olds[w] & (1ULL << (bi & 63))) != 0;
+				if (!marked && !(gc_minor && old)) continue;
 				if ((p08)b - 16 > prev) gc_free(&c, prev, (p08)b - 16, kept);
-				prev = (p08)b + b[-2];
-				gc_live += prev - ((p08)b - 16);
+				prev = (p08)b + (b[-2] & ~15LL);
+				live += prev - ((p08)b - 16);
+				if (old) any_old = 1;
+				else if (gc_tenure(&c, b)) any_young = 1;
+				else any_old = 1;
 			}
 			c.marks[w] = 0;
 		}
 		if (prev < c.end) gc_free(&c, prev, c.end, kept);
+		c.old = any_old;
+		c.young = any_young;
+		c.aged = 0;
+		c.live = live;
+		gc_save_holes(&c, span_from);
+		gc_live += live;
 		heap_chunks[kept++] = c;
 	}
 	heap_count = kept;
+	gc_restrict_spans();
+}
+
+// Drops free spans that share a page with an old block. Young allocation then stays off old pages,
+// so those pages can be protected and a minor collection does not rescan the old objects on them.
+static void gc_restrict_spans (void) {
+	i64 orig = span_count, kept = 0;
+	heap_span *src = malloc((size_t)(orig ? orig : 1) * sizeof *src);
+	if (!src) ally_fail("out of memory");
+	memcpy(src, spans, (size_t)orig * sizeof *src);
+	span_count = 0;
+	u08 **masks = calloc((size_t)(heap_count ? heap_count : 1), sizeof *masks);
+	if (!masks) ally_fail("out of memory");
+	for (i64 s = 0; s < orig; s++) {
+		heap_span sp = src[s];
+		heap_chunk_t *c = &heap_chunks[sp.chunk];
+		if (!c->old || c->large) {
+			span_count = kept;
+			gc_add_span(sp.start, sp.end, sp.chunk);
+			kept = span_count;
+			continue;
+		}
+		u08 *oldp = masks[sp.chunk];
+		if (!oldp) {
+			oldp = calloc((size_t)c->pages, 1);
+			if (!oldp) ally_fail("out of memory");
+			u64 words = (u64)(c->fresh - c->start + 1023) >> 10;
+			for (u64 w = 0; w < words; w++) {
+				for (u64 bits = c->olds[w]; bits; bits &= bits - 1) {
+					p64 b = (p64)(c->start + (w * 64 + (u64)__builtin_ctzll(bits)) * 16);
+					if (b[-2] & GC_FREE) continue;
+					gc_pages_mark(oldp, c->pages, c->start, (p08)b - 16, (p08)b + (b[-2] & ~15LL));
+				}
+			}
+			masks[sp.chunk] = oldp;
+		}
+		p08 at = sp.start;
+		while (at < sp.end) {
+			i64 page = (i64)(at - c->start) / gc_pagesz;
+			p08 page_end = c->start + (page + 1) * gc_pagesz;
+			if (page_end > sp.end) page_end = sp.end;
+			if (!(page >= 0 && page < c->pages && !oldp[page])) {
+				at = page_end;
+				continue;
+			}
+			p08 run = at;
+			at = page_end;
+			while (at < sp.end) {
+				i64 next = (i64)(at - c->start) / gc_pagesz;
+				if (next < 0 || next >= c->pages || oldp[next]) break;
+				at += gc_pagesz;
+				if (at > sp.end) at = sp.end;
+			}
+			span_count = kept;
+			gc_add_span(run, at, sp.chunk);
+			kept = span_count;
+		}
+	}
+	span_count = kept;
+	for (i64 i = 0; i < heap_count; i++) free(masks[i]);
+	free(masks);
+	free(src);
 }
 
 // Monotonic time in milliseconds, for GC debug timings.
@@ -2715,7 +2955,172 @@ static double gc_now (void) {
 	return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
 }
 
+// Makes every heap page writable so collection and sweeping can touch headers.
+static __attribute__((noinline)) void gc_unprotect_all (void) {
+	for (i64 i = 0; i < heap_count; i++) {
+		heap_chunk_t *c = &heap_chunks[i];
+		if (!c->ro) continue;
+		mprotect(c->start, (size_t)(c->end - c->start), PROT_READ | PROT_WRITE);
+		c->ro = 0;
+	}
+}
+
+// Marks pages overlapping lo..hi.
+static void gc_pages_mark (u08 *mix, i64 pages, p08 start, p08 lo, p08 hi) {
+	if (hi <= lo) return;
+	i64 a = (i64)(lo - start) / gc_pagesz, b = (i64)(hi - 1 - start) / gc_pagesz;
+	if (a < 0) a = 0;
+	if (b >= pages) b = pages - 1;
+	for (; a <= b; a++) mix[a] = 1;
+}
+
+// Protects pages that hold only old live blocks. Pages with young blocks stay writable so the bump
+// allocator can reuse them; the next minor collection scans those pages for young pointers.
+static __attribute__((noinline)) void gc_protect_old (void) {
+	if (gc_stress) return;
+	for (i64 i = 0; i < heap_count; i++) {
+		heap_chunk_t *c = &heap_chunks[i];
+		c->ro = 0;
+		if (!c->old) continue;
+		i64 words = (c->pages + 63) / 64;
+		if (!c->dirty) {
+			c->dirty = calloc((size_t)words, sizeof(u64));
+			if (!c->dirty) ally_fail("out of memory");
+		} else memset(c->dirty, 0, (size_t)words * sizeof(u64));
+		if (c->large) {
+			int sticky = 0;
+			if (c->sticky) for (i64 p = 0; p < words; p++) if (c->sticky[p]) sticky = 1;
+			if (sticky) {
+				memset(c->dirty, 0xff, (size_t)words * sizeof(u64));
+				memset(c->sticky, 0, (size_t)words * sizeof(u64));
+			} else if (mprotect(c->start, (size_t)(c->end - c->start), PROT_READ) == 0) c->ro = 1;
+			continue;
+		}
+		u08 *mix = calloc((size_t)c->pages, 1);
+		if (!mix) ally_fail("out of memory");
+		if (c->young) {
+			u64 nwords = (u64)(c->fresh - c->start + 1023) >> 10;
+			for (u64 w = 0; w < nwords; w++) {
+				for (u64 bits = c->starts[w]; bits; bits &= bits - 1) {
+					p64 b = (p64)(c->start + (w * 64 + (u64)__builtin_ctzll(bits)) * 16);
+					p08 lo = (p08)b - 16, hi = (p08)b + (b[-2] & ~15LL);
+					if (!(b[-2] & GC_FREE) && !gc_is_old(c, b)) gc_pages_mark(mix, c->pages, c->start, lo, hi);
+				}
+			}
+		}
+		if (c->fresh < c->end) gc_pages_mark(mix, c->pages, c->start, c->fresh, c->end);
+		for (i64 s = 0; s < span_count; s++) if (spans[s].chunk == i)
+			gc_pages_mark(mix, c->pages, c->start, spans[s].start, spans[s].end);
+		i64 run = -1;
+		for (i64 p = 0; p <= c->pages; p++) {
+			int hold = p < c->pages && (mix[p] || (c->sticky && (c->sticky[p >> 6] & (1ULL << (p & 63)))));
+			if (hold) {
+				c->dirty[p >> 6] |= 1ULL << (p & 63);
+				if (run >= 0) {
+					if (mprotect(c->start + run * gc_pagesz, (size_t)((p - run) * gc_pagesz), PROT_READ) == 0) c->ro = 1;
+					run = -1;
+				}
+			} else if (p < c->pages && run < 0) run = p;
+			else if (p == c->pages && run >= 0) {
+				if (mprotect(c->start + run * gc_pagesz, (size_t)((p - run) * gc_pagesz), PROT_READ) == 0) c->ro = 1;
+			}
+		}
+		if (c->sticky) memset(c->sticky, 0, (size_t)words * sizeof(u64));
+		free(mix);
+	}
+}
+
+// Write-barrier fault: a store into an old chunk dirties that page and makes it writable again.
+static void gc_fault (int sig, siginfo_t *info, void *ctx) {
+	(void)ctx;
+	u64 addr = (u64)info->si_addr;
+	for (i64 i = 0; i < heap_count; i++) {
+		heap_chunk_t *c = &heap_chunks[i];
+		if (addr < (u64)c->start || addr >= (u64)c->end) continue;
+		i64 page = (i64)((addr - (u64)c->start) / (u64)gc_pagesz);
+		if (c->dirty) c->dirty[page >> 6] |= 1ULL << (page & 63);
+		mprotect(c->start + page * gc_pagesz, (size_t)gc_pagesz, PROT_READ | PROT_WRITE);
+		return;
+	}
+	signal(sig, SIG_DFL);
+	raise(sig);
+}
+
+// Installs the write-barrier handler once.
+static void gc_barrier_init (void) {
+	if (gc_barrier) return;
+	gc_barrier = 1;
+	if (!gc_pagesz) gc_pagesz = sysconf(_SC_PAGESIZE);
+	struct sigaction sa;
+	memset(&sa, 0, sizeof sa);
+	sa.sa_sigaction = gc_fault;
+	sa.sa_flags = SA_SIGINFO;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGBUS, &sa, 0);
+	sigaction(SIGSEGV, &sa, 0);
+}
+
+// True when any page overlapping lo..hi was written, or was left writable because it is mixed.
+static int gc_pages_dirty (heap_chunk_t *c, p08 lo, p08 hi) {
+	if (hi <= lo || !c->dirty) return 0;
+	i64 a = (i64)(lo - c->start) / gc_pagesz, b = (i64)(hi - 1 - c->start) / gc_pagesz;
+	if (a < 0) a = 0;
+	if (b >= c->pages) b = c->pages - 1;
+	for (; a <= b; a++) if (c->dirty[a >> 6] & (1ULL << (a & 63))) return 1;
+	return 0;
+}
+
+// Traces one old block. Minor collection cannot queue old blocks, so their fields are scanned here.
+static void gc_scan_block (p64 b) {
+	i64 n = (b[-2] & ~15LL) / 8;
+	gc_mark(b[-1] & ~1LL);
+	for (i64 i = 0; i < n; i++) gc_mark(b[i]);
+}
+
+// True when any page overlapping lo..hi is sticky, so a block promoted on the previous collection
+// is scanned even when those pages were not written again.
+static int gc_pages_sticky (heap_chunk_t *c, p08 lo, p08 hi) {
+	if (hi <= lo || !c->sticky) return 0;
+	i64 a = (i64)(lo - c->start) / gc_pagesz, b = (i64)(hi - 1 - c->start) / gc_pagesz;
+	if (a < 0) a = 0;
+	if (b >= c->pages) b = c->pages - 1;
+	for (; a <= b; a++) if (c->sticky[a >> 6] & (1ULL << (a & 63))) return 1;
+	return 0;
+}
+
+// Scans old blocks that sit on pages written since they were protected, and pages of blocks
+// promoted by the previous collection. Young blocks on those pages are left alone: leftover words
+// in them look like pointers, and a live young block is reached from the roots or from an old block.
+// Walking the old bits keeps the scan proportional to the old blocks, not to the nursery.
+static __attribute__((noinline)) void gc_scan_dirty (void) {
+	for (i64 i = 0; i < heap_count; i++) {
+		heap_chunk_t *c = &heap_chunks[i];
+		if (!c->old || (!c->dirty && !c->sticky)) continue;
+		if (c->large) {
+			p64 b = (p64)(c->start + 16);
+			int sticky = 0;
+			if (c->sticky) for (i64 p = 0; p < (c->pages + 63) / 64; p++) if (c->sticky[p]) sticky = 1;
+			if ((b[-2] & GC_OLD) && (gc_pages_dirty(c, c->start, c->end) || sticky)) gc_scan_block(b);
+			continue;
+		}
+		if (!c->olds) continue;
+		u64 words = (u64)(c->fresh - c->start + 1023) >> 10;
+		for (u64 w = 0; w < words; w++) {
+			for (u64 bits = c->olds[w]; bits; bits &= bits - 1) {
+				u64 bi = w * 64 + (u64)__builtin_ctzll(bits);
+				p64 b = (p64)(c->start + bi * 16);
+				if (b[-2] & GC_FREE) continue;
+				p08 lo = (p08)b - 16, hi = (p08)b + (b[-2] & ~15LL);
+				if (gc_pages_dirty(c, lo, hi) || gc_pages_sticky(c, lo, hi)) gc_scan_block(b);
+			}
+		}
+	}
+}
+
 // Collects: mark from stacks, static data, and runtime roots, then sweep and set the next threshold.
+// Most collections are minor: they trace young blocks and pages of old chunks that were written, and
+// leave the rest of the old heap alone. A major collection traces the whole heap.
+// Helpers stay out of line so they are not compiled inside this setjmp frame.
 static void gc_collect (void) {
 	jmp_buf regs;
 	__builtin_unwind_init();
@@ -2723,7 +3128,10 @@ static void gc_collect (void) {
 	static int debug = -1;
 	if (debug < 0) debug = getenv("ALLY_GC_DEBUG") != NULL;
 	double t0 = debug ? gc_now() : 0, t1 = 0, t2 = 0, t3 = 0;
+	gc_since_major += gc_granted;
+	gc_minor = !gc_stress && !gc_force_major && gc_since_major < gc_major_threshold;
 	heap_leave_span();
+	gc_unprotect_all();
 	gc_sorted = realloc(gc_sorted, (size_t)(heap_count ? heap_count : 1) * sizeof *gc_sorted);
 	if (!gc_sorted) ally_fail("out of memory");
 	gc_lo = gc_hi = 0;
@@ -2736,8 +3144,10 @@ static void gc_collect (void) {
 		u64 words = (u64)(c->fresh - c->start + 1023) >> 10;
 		memset(c->summary, 0, (size_t)((words + 63) / 64) * sizeof(u64));
 		for (u64 w = 0; w < words; w++) if (c->starts[w]) c->summary[w >> 6] |= 1ULL << (w & 63);
+		memset(c->marks, 0, (size_t)words * sizeof(u64));
 	}
 	qsort(gc_sorted, (size_t)heap_count, sizeof *gc_sorted, gc_by_start);
+	gc_hint = 0;
 	memset(pcache, 0, sizeof pcache);
 	if (debug) t1 = gc_now();
 	gc_scan_stack();
@@ -2748,16 +3158,32 @@ static void gc_collect (void) {
 	if (class_edges) gc_scan(class_edges, class_edges + class_edges_len);
 	promise_scan();
 	fiber_scan();
+	if (gc_minor) gc_scan_dirty();
 	if (debug) t2 = gc_now();
 	gc_drain();
 	if (debug) t3 = gc_now();
 	gc_sweep();
-	if (debug) fprintf(stderr, "gc: prepare %.2f roots %.2f mark %.2f sweep %.2f ms, live %lld KB, chunks %lld\n",
-		t1 - t0, t2 - t1, t3 - t2, gc_now() - t3, gc_live >> 10, heap_count);
+	gc_protect_old();
+	if (debug) fprintf(stderr, "gc: %s prepare %.2f roots %.2f mark %.2f sweep %.2f ms, live %lld KB, chunks %lld\n",
+		gc_minor ? "minor" : "major", t1 - t0, t2 - t1, t3 - t2, gc_now() - t3, gc_live >> 10, heap_count);
 	// stress collects every few grants, but no sooner than a quarter of live data, so the marking work stays linear in allocation
 	if (gc_stress) gc_threshold = gc_live / 4;
-	else gc_threshold = gc_live * 2 > GC_FLOOR ? gc_live * 2 : GC_FLOOR;
+	else {
+		i64 want = gc_live * 2;
+		if (want < (64LL << 20)) want = 64LL << 20;
+		if (want > GC_NURSERY) want = GC_NURSERY;
+		gc_threshold = want;
+	}
+	if (!gc_minor) {
+		gc_since_major = 0;
+		gc_force_major = 0;
+		gc_promoted = gc_live;
+		gc_major_threshold = gc_live * 8 > GC_MAJOR ? gc_live * 8 : GC_MAJOR;
+	} else if (gc_live > gc_promoted + GC_NURSERY) {
+		gc_force_major = 1;
+	}
 	gc_granted = 0;
+	gc_minor = 0;
 }
 
 // the shape of an object literal just built, interned once per literal by the code that builds it
@@ -9489,6 +9915,73 @@ i64 typ_num_toLocaleString (i64 arc, p64 arv) {
 	for (i64 i = dot; i < end; i++) sb_push(&b, raw.data[i]);
 	free(raw.data);
 	return typ_done(&b);
+}
+
+// Tail-call state. A body stores the next call here and returns; ally_enter runs it without growing the stack.
+static _Thread_local i64 ally_tail_args[ALLY_TAIL_CAP];
+static _Thread_local i64 ally_tail_arc;
+static _Thread_local p64 ally_tail_art;
+static _Thread_local i64 (*ally_tail_fn)(i64, p64, p64);
+static _Thread_local int ally_tail_via_wrapper;
+
+// Argument area the current thread fills before a tail call.
+p64 ally_tail_buf (void) {
+	return ally_tail_args;
+}
+
+// Record the function, argument count and environment of the next tail call.
+void ally_tail_start (i64 arc, p64 art, i64 (*fn)(i64, p64, p64)) {
+	ally_tail_arc = arc;
+	ally_tail_art = art;
+	ally_tail_fn = fn;
+}
+
+// Mark that the pending tail target is a public wrapper, not a body.
+void ally_tail_via (void) {
+	ally_tail_via_wrapper = 1;
+}
+
+// A wrapper uses this to run its body without starting a nested ally_enter.
+int ally_tail_body (void) {
+	if (!ally_tail_via_wrapper) return 0;
+	ally_tail_via_wrapper = 0;
+	return 1;
+}
+
+// Run body, then each tail call it left pending, and return the final value.
+i64 ally_enter (i64 (*body)(i64, p64, p64), i64 arc, p64 arv, p64 art) {
+	i64 (*saved_fn)(i64, p64, p64) = ally_tail_fn;
+	i64 saved_arc = ally_tail_arc;
+	p64 saved_art = ally_tail_art;
+	int saved_via = ally_tail_via_wrapper;
+	ally_tail_fn = 0;
+	ally_tail_via_wrapper = 0;
+	i64 r = body(arc, arv, art);
+	while (ally_tail_fn) {
+		i64 (*next)(i64, p64, p64) = ally_tail_fn;
+		int via = ally_tail_via_wrapper;
+		ally_tail_fn = 0;
+		r = next(ally_tail_arc, ally_tail_args, ally_tail_art);
+		/* a body may set via for the next hop; a wrapper or host must not leave it set */
+		if (via) ally_tail_via_wrapper = 0;
+	}
+	ally_tail_fn = saved_fn;
+	ally_tail_arc = saved_arc;
+	ally_tail_art = saved_art;
+	ally_tail_via_wrapper = saved_via;
+	return r;
+}
+
+// Run each tail call the body left pending. A direct body call uses this on tcc, where the body cannot jump.
+i64 ally_tail_finish (i64 result) {
+	while (ally_tail_fn) {
+		i64 (*next)(i64, p64, p64) = ally_tail_fn;
+		int via = ally_tail_via_wrapper;
+		ally_tail_fn = 0;
+		result = next(ally_tail_arc, ally_tail_args, ally_tail_art);
+		if (via) ally_tail_via_wrapper = 0;
+	}
+	return result;
 }
 
 // pure-call memo: one growable dense table per function id, keyed by whole-number arguments

@@ -1,0 +1,41 @@
+import sys as {console}
+
+fun down dec n {
+	if n < 1 { return n }
+	return down(n - 1)
+}
+console.print(down(200000))
+
+fun sumto dec n, dec acc {
+	if n < 1 { return acc }
+	return sumto(n - 1, acc + n)
+}
+console.print(sumto(10000, 0))
+
+fun even dec n {
+	if n == 0 { return 1 }
+	return odd(n - 1)
+}
+fun odd dec n {
+	if n == 0 { return 0 }
+	return even(n - 1)
+}
+console.print(even(200000), odd(200001))
+
+fun hop dec n {
+	if n < 1 { return n }
+	hop(n - 1)
+}
+console.print(hop(5000))
+
+fun fib dec n {
+	if n < 2 { return n }
+	return fib(n - 1) + fib(n - 2)
+}
+console.print(fib(10))
+
+fun pick dec n {
+	if n < 1 { return down(3) }
+	return pick(n - 1)
+}
+console.print(pick(20))

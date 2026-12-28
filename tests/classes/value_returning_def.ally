@@ -1,0 +1,32 @@
+import sys as {console}
+
+// a def that returns a value on every path is a pure function: the instance is not the result
+def fib (dec n) {
+	if n < 2 { return n }
+	return fib(n - 1) + fib(n - 2)
+}
+console.print(fib(10))
+
+def pick (dec n) {
+	if n > 0 { return n }
+	else { return 0 }
+}
+console.print(pick(4), pick(-1))
+
+// a constructor that can fall through still yields a fresh instance
+def Box (dec n) {}
+var a = Box(1)
+var b = Box(1)
+a.n = 2
+console.print(a.n, b.n)
+console.print(a == b)
+
+// a return inside a loop is not enough: the constructor can still yield an instance
+def maybe (dec n) {
+	while n > 0 { return n }
+}
+var c = maybe(0)
+var d = maybe(0)
+console.print(c == d)
+console.print(c.n, d.n)
+console.print(maybe(3))

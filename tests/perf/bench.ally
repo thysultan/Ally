@@ -8,9 +8,15 @@ def time (name, body) {
 	console.print(name, performance.now() - start, 'ms', result)
 }
 
-def fib (dec n) {
+fun fib (dec n) {
 	if n < 2 { return n }
 	return fib(n - 1) + fib(n - 2)
+}
+
+// raw int arguments miss the whole-number memo table, so this stays a naive recursion
+fun fibint int n {
+	if n < 2 { return n }
+	return fibint(n - 1) + fibint(n - 2)
 }
 
 time('loop', () {
@@ -33,6 +39,10 @@ time('decimal03', () {
 
 time('fib', () {
 	return fib(35)
+})
+
+time('fibint', () {
+	return fibint(35)
 })
 
 time('closure', () {

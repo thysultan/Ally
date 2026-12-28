@@ -296,6 +296,18 @@ static Node *inline_fn;
 static int64_t inline_slot, inline_label = -1;
 static Node *inline_active[16];
 static int inline_depth;
+/* Tail-call compilation. tail_fn is the function whose body is being emitted, tail_label is the
+   restart point after its parameters are bound, and tail_here means the current node is in tail
+   position. tail_done means that node already returned or restarted. */
+static Node *tail_fn;
+static int64_t tail_label = -1, tail_serial;
+static int tail_here, tail_done, tail_self_ok, tail_direct;
+#define FUN_MAX 2048
+/* 1 when a tail call from one function to another sits on a call cycle, so the chain can grow without bound. */
+static int fun_tail_cycle (int64_t from, int64_t to);
+static int tail_position_node (Node *child);
+static int tail_self_restart (Node *fn);
+static Text *compile_tail_call (Node *callee, Node *args, Node *frame, int64_t stack, int64_t index);
 /* Whether a function can take a raw entry: plain parameters, some of them flt or int. */
 static int direct_ok (Node *fn);
 /* Convert an argument to the raw bits or integer a parameter of that kind would store. */
@@ -414,27 +426,50 @@ Text *compile_program (int64_t value, Node *child, Node *frame, int64_t stack, i
 	return compile_assemble(body);
 }
 
+/* Whether a node can stay in tail position, so a call under it may replace the current call. */
+static int tail_position_node (Node *child) {
+	if (!child || inline_label >= 0 || !tail_fn) return 0;
+	if (child->token == token_subroutine) return 1;
+	if (child->token == token_statement && (child->value == token_if || child->value == token_else || child->value == token_return)) return 1;
+	if (child->token == token_expression && child->value == token_operator && child->props == token_expression) return 1;
+	if (child->token == token_expression && child->value == token_operator && child->props == token_logical_if) return 1;
+	return 0;
+}
+
 /* Compile one AST node by its token, or empty text when the node is missing. */
 static Text *compile_dispatch (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	if (!child) return text_ascii("");
+	int saved_tail = tail_here;
+	if (tail_here && !tail_position_node(child)) tail_here = 0;
+	Text *out = NULL;
 	switch (child->token) {
 		case token_literal:
-			return compile_literal(child->value, child, frame, stack, index);
+			out = compile_literal(child->value, child, frame, stack, index);
+			break;
 		case token_operator:
-			return compile_literal(child->props, child, frame, stack, index);
+			out = compile_literal(child->props, child, frame, stack, index);
+			break;
 		case token_statement:
-			return compile_statement(child->value, nodes_req(child), child, stack, index);
+			out = compile_statement(child->value, nodes_req(child), child, stack, index);
+			break;
 		case token_subroutine:
-			return compile_subroutine(child->token, child, frame, stack, index);
+			out = compile_subroutine(child->token, child, frame, stack, index);
+			break;
 		case token_membership:
-			return compile_membership(child->token, child, frame, stack, index);
+			out = compile_membership(child->token, child, frame, stack, index);
+			break;
 		case token_expression:
-			return compile_expression(child->value, child, frame, stack, index);
+			out = compile_expression(child->value, child, frame, stack, index);
+			break;
 		case token_identifier:
-			return compile_identifier(value, child, frame, stack, child->index);
+			out = compile_identifier(value, child, frame, stack, child->index);
+			break;
 		default:
-			return text_ascii("");
+			out = text_ascii("");
+			break;
 	}
+	tail_here = saved_tail;
+	return out;
 }
 
 /* How many function bodies and loops enclose the code being compiled. Code outside both is the top
@@ -583,6 +618,12 @@ static Text *compile_identifier_prologue (int64_t value, Node *child, Node *fram
 			put_i64(&buf, target->frame_name);
 			put(&buf, "[");
 			put_i64(&buf, 6 + index);
+			put(&buf, "];");
+			return finish(&buf);
+		}
+		if (target == lit_seal) {
+			put(&buf, "pax=&rsp[");
+			put_i64(&buf, index);
 			put(&buf, "];");
 			return finish(&buf);
 		}
@@ -1014,6 +1055,15 @@ static Text *compile_function_iterator (int64_t value, Node *child, Node *frame,
 	state_try_depth = 0;
 	state_function_depth++;
 	loop_nest = 0;
+	Node *outer_tail_fn = tail_fn;
+	int64_t outer_tail_label = tail_label;
+	int outer_tail_here = tail_here, outer_tail_done = tail_done, outer_tail_self = tail_self_ok, outer_tail_direct = tail_direct;
+	tail_fn = child;
+	tail_here = 0;
+	tail_done = 0;
+	tail_self_ok = tail_self_restart(child);
+	tail_direct = direct;
+	tail_label = tail_self_ok ? ++tail_serial : -1;
 	Buf buf = buf_new();
 	if (value == token_subroutine && child->superclass) {
 		put(&buf, "{");
@@ -1033,7 +1083,10 @@ static Text *compile_function_iterator (int64_t value, Node *child, Node *frame,
 			put(&buf, ");");
 		}
 	}
-	put(&buf, "}while(0);return rax;}");
+	/* clang turns a recursive tail call into a jump, so the body returns its own value.
+	   tcc leaves the next call pending, and the body finishes that chain before it returns. */
+	if (node_yields(child) || node_suspends(child)) put(&buf, "}while(0);return rax;}");
+	else put(&buf, "}while(0);\n#if defined(__clang__) && !defined(__TINYC__)\nreturn rax;\n#else\nreturn ally_tail_finish(rax);\n#endif\n}");
 	state_function_depth--;
 	Buf head = buf_new();
 	if (direct) {
@@ -1043,7 +1096,7 @@ static Text *compile_function_iterator (int64_t value, Node *child, Node *frame,
 	} else {
 		put(&head, "static i64 fun");
 		put_i64(&head, name);
-		put(&head, "(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);");
+		put(&head, "_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);");
 	}
 	if (!state_try) put(&head, local_registers);
 	put(&head, "do{");
@@ -1068,22 +1121,56 @@ static Text *compile_function_iterator (int64_t value, Node *child, Node *frame,
 			put(&wrap, one);
 		}
 		head = wrap;
-	}
-	if (direct) {
-		const char *entry[2] = {"", "_r"};
-		for (int raw = 0; raw < 2; raw++) {
+	} else {
+		put(&head, "static i64 fun");
+		put_i64(&head, name);
+		put(&head, "_i(i64,p64,p64);\n");
+		if (direct) {
 			put(&head, "static i64 fun");
 			put_i64(&head, name);
-			put(&head, entry[raw]);
-			put(&head, "(i64 arc,p64 arv,p64 art){return fun");
+			put(&head, "_i(i64 arc,p64 arv,p64 art){return fun");
 			put_i64(&head, name);
-			put(&head, raw ? "_b(arc,arv,art,1);}" : "_b(arc,arv,art,0);}");
+			put(&head, "_b(arc,arv,art,0);}\nstatic i64 fun");
+			put_i64(&head, name);
+			put(&head, "_ri(i64 arc,p64 arv,p64 art){return fun");
+			put_i64(&head, name);
+			put(&head, "_b(arc,arv,art,1);}\n");
+		}
+		put(&head, "static i64 fun");
+		put_i64(&head, name);
+		put(&head, "(i64 arc,p64 arv,p64 art){if(ally_tail_body()){");
+		put(&head, "\n#if defined(__clang__) && !defined(__TINYC__)\nally_musttail ");
+		put(&head, "return fun");
+		put_i64(&head, name);
+		put(&head, "_i(arc,arv,art);\n#else\nreturn fun");
+		put_i64(&head, name);
+		put(&head, "_i(arc,arv,art);\n#endif\n}return ally_enter(fun");
+		put_i64(&head, name);
+		put(&head, "_i,arc,arv,art);}\n");
+		if (direct) {
+			put(&head, "static i64 fun");
+			put_i64(&head, name);
+			put(&head, "_r(i64 arc,p64 arv,p64 art){if(ally_tail_body()){");
+			put(&head, "\n#if defined(__clang__) && !defined(__TINYC__)\nally_musttail ");
+			put(&head, "return fun");
+			put_i64(&head, name);
+			put(&head, "_ri(arc,arv,art);\n#else\nreturn fun");
+			put_i64(&head, name);
+			put(&head, "_ri(arc,arv,art);\n#endif\n}return ally_enter(fun");
+			put_i64(&head, name);
+			put(&head, "_ri,arc,arv,art);}\n");
 		}
 	}
 	direct_params = outer_params;
 	state_try |= outer_try;
 	state_try_depth = outer_depth;
 	loop_nest = outer_nest;
+	tail_fn = outer_tail_fn;
+	tail_label = outer_tail_label;
+	tail_here = outer_tail_here;
+	tail_done = outer_tail_done;
+	tail_self_ok = outer_tail_self;
+	tail_direct = outer_tail_direct;
 	return finish(&head);
 }
 
@@ -1275,7 +1362,7 @@ static Text *compile_children_epilogue (int64_t value, Node *child) {
 					put(&buf, ";mem_to_set(rbp,rbp+6);");
 				}
 				put(&buf, "len_to_set(rbp,");
-				put_i64(&buf, child->frame_keys);
+				put_i64(&buf, child->count);
 				put(&buf, ");env_to_set(rbp,art);rbp=frame_to_heap(rbp);rax=sub_to_any(rbp);");
 				return finish(&buf);
 			}
@@ -1425,11 +1512,25 @@ static Text *compile_children_iterator (int64_t value, Node *child, int64_t stac
 		}
 		int partial = child == cp_partial_program;
 		if (partial && i == cp_partial_start) put(&buf, "{if(!cf_try()){");
+		int saved_tail = tail_here;
+		int last = i + 1 == entries->length;
+		/* the body of the function being compiled, and the last statement of a tail block, stay in tail position */
+		if (tail_fn && child == tail_fn && tail_fn->child.nodes && i + 1 == tail_fn->child.nodes->length
+				&& inline_label < 0 && !state_try_depth) {
+			if (tail_label >= 0) {
+				put(&buf, "_ts");
+				put_i64(&buf, tail_label);
+				put(&buf, ":;");
+			}
+			tail_here = 1;
+		} else if (saved_tail && last) tail_here = 1;
+		else tail_here = 0;
 		if (value == token_subroutine) {
 			size_t span = cf_region(&buf, entries, i, child, value, stack, in_loop);
 			if (span) {
 				i += span - 1;
 				if (partial && i == cp_partial_end) put(&buf, "}}");
+				tail_here = saved_tail;
 				continue;
 			}
 		}
@@ -1440,6 +1541,7 @@ static Text *compile_children_iterator (int64_t value, Node *child, int64_t stac
 		put_text(&buf, compile_children_dispatch(value, entry, child, stack, (int64_t)i));
 		put(&buf, "}");
 		vl_exit = -1;
+		tail_here = saved_tail;
 		if (partial && i == cp_partial_end) put(&buf, "}}");
 	}
 	put(&buf, "}");
@@ -1697,25 +1799,27 @@ static Text *compile_children_allocate (int64_t value, Node *child, int64_t inde
 				}
 			}
 			if (on_stack && value == token_subroutine) {
-				/* every constructor result is a heap object, so build it there */
-				child->heap_frame = 1;
-				if (cap) {
-					put(&buf, ";p64 rsp;p64 rbp=sub_cap_new(rdi,");
-					put_i64(&buf, cap);
-					put(&buf, ",&rsp);rsp[-1]=1;");
-				} else {
-					put(&buf, ";p64 rbp=new_to_get(0,8);p64 rsp=0;");
-				}
+				/* a constructor frame that nothing keeps stays on the C stack; a call that returns
+				   the instance copies it to the heap in the epilogue (frame_to_heap) */
+				int64_t keys = cap < 2 ? 2 : cap;
+				int64_t slots = keys * 2;
+				int64_t name = ++state_frames;
+				put(&buf, ";i64 f");
+				put_i64(&buf, name);
+				put(&buf, "[");
+				put_i64(&buf, 6 + slots);
+				put(&buf, "]={0};p64 rbp=f");
+				put_i64(&buf, name);
+				put(&buf, ";");
 				if (frame_direct(child)) {
-					int64_t name = ++state_frames;
 					child->frame_name = name;
-					child->frame_keys = cap < 2 ? 2 : cap;
-					put(&buf, "p64 f");
-					put_i64(&buf, name);
-					put(&buf, "=rsp?(p64)((uintptr_t)rsp-6*sizeof(i64)):0;");
+					child->frame_keys = keys;
+					put(&buf, "p64 rsp=rbp+6;");
 					return finish(&buf);
 				}
-				put(&buf, "env_to_set(rbp,art);p64 art=rbp;");
+				put(&buf, "rbp[4]=");
+				put_i64(&buf, slots * 8);
+				put(&buf, ";p64 rsp=rbp+6;mem_to_set(rbp,rsp);len_to_set(rbp,rdi);env_to_set(rbp,art);p64 art=rbp;");
 				return finish(&buf);
 			}
 			if (on_stack) {
@@ -1746,9 +1850,8 @@ static Text *compile_children_allocate (int64_t value, Node *child, int64_t inde
 					put_i64(&buf, cap);
 					put(&buf, ",&rsp);");
 				} else {
-					put(&buf, ";p64 rbp=new_to_get(0,8);");
-					if (index) put(&buf, "p64 rsp=new_to_get(rdi*1,8);mem_to_set(rbp,rsp);");
-					else put(&buf, "p64 rsp=0;");
+					if (index) put(&buf, ";p64 rsp;p64 rbp=arr_lit_new(rdi,&rsp);");
+					else put(&buf, ";p64 rbp=new_to_get(0,8);p64 rsp=0;");
 				}
 			}
 			put(&buf, "len_to_set(rbp,rdi);env_to_set(rbp,art);p64 art=rbp;");
@@ -1764,8 +1867,8 @@ static Text *compile_children_allocate (int64_t value, Node *child, int64_t inde
 				put_i64(&buf, index);
 				put(&buf, "]={0};p64 rbp=_dpo;p64 rsp=_dpm;mem_to_set(rbp,rsp);");
 			} else {
-				put(&buf, ";p64 rbp=new_to_get(0,8);");
-				put(&buf, index ? "p64 rsp=new_to_get(rdi*1,8);mem_to_set(rbp,rsp);" : "p64 rsp=0;");
+				if (index) put(&buf, ";p64 rsp;p64 rbp=arr_lit_new(rdi,&rsp);");
+				else put(&buf, ";p64 rbp=new_to_get(0,8);p64 rsp=0;");
 			}
 			put(&buf, "len_to_set(rbp,rdi);");
 			return finish(&buf);
@@ -6632,7 +6735,8 @@ static Node *fun_nodes[FUN_MAX];
 static int fun_n;
 static Node *ready_id[READY_MAX];
 static int ready_n;
-static int inline_ok_fn[FUN_MAX], inline_pure_fn[FUN_MAX];
+static int inline_ok_fn[FUN_MAX], inline_pure_fn[FUN_MAX], memo_need_fn[FUN_MAX];
+static void memo_classify (Node *program);
 
 /* Drop expression wrappers that only hold one child. */
 static Node *bind_unwrap (Node *n) {
@@ -6682,6 +6786,51 @@ static void fun_reserve (Node *n) {
 	if (n->child_kind == CHILD_NODES && n->child.nodes) {
 		for (size_t i = 0; i < n->child.nodes->length; i++) fun_reserve(n->child.nodes->items[i]);
 	}
+}
+
+static unsigned char fun_edge[FUN_MAX][FUN_MAX];
+static unsigned char fun_reach[FUN_MAX][FUN_MAX];
+
+/* Record a known call from one function to another. Nested function literals keep their own calls. */
+static void fun_edge_walk (Node *n, int from) {
+	if (!n) return;
+	if (n->token == token_literal && n->value == token_function && fun_lookup(n) != from) return;
+	if (n->token == token_expression && n->value == token_operator && n->props == token_expression
+			&& n->child_kind == CHILD_NODES && n->child.nodes) {
+		int64_t to = fun_lookup(known_callee(n->child.nodes->items[0]));
+		if (to >= 0 && to < FUN_MAX) fun_edge[from][to] = 1;
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) fun_edge_walk(n->child.nodes->items[i], from);
+	}
+	if (n->superclass) fun_edge_walk(n->superclass, from);
+}
+
+/* Mark every function that `from` can reach through known calls. */
+static void fun_reach_walk (int from, int at) {
+	for (int to = 0; to < fun_n; to++) {
+		if (!fun_edge[at][to] || fun_reach[from][to]) continue;
+		fun_reach[from][to] = 1;
+		fun_reach_walk(from, to);
+	}
+}
+
+/* Build the call graph once bindings are known, so a tail call can tell whether it is recursive. */
+static void fun_cycle_analyze (void) {
+	memset(fun_edge, 0, sizeof fun_edge);
+	memset(fun_reach, 0, sizeof fun_reach);
+	for (int i = 0; i < fun_n; i++) {
+		Node *fn = fun_nodes[i];
+		if (!fn || !fn->child.nodes || fn->child.nodes->length < 2) continue;
+		fun_edge_walk(fn->child.nodes->items[1], i);
+	}
+	for (int i = 0; i < fun_n; i++) fun_reach_walk(i, i);
+}
+
+/* A tail call is recursive when the callee can call back into the caller, including a self call. */
+static int fun_tail_cycle (int64_t from, int64_t to) {
+	if (from < 0 || to < 0 || from >= fun_n || to >= fun_n) return 0;
+	return fun_reach[to][from];
 }
 
 /* Whether an operator writes its left operand. */
@@ -7066,24 +7215,70 @@ static void bind_note_init (Node *n, int at) {
 	}
 }
 
-/* Mark calls whose stable callee was stored before the first top-level call. */
-static void bind_late_ready (Node *n, int first_call) {
+static int bind_enter_at[BIND_MAX];
+
+/* Remember the earliest top-level statement that can enter this function. */
+static void bind_enter_note (int b, int at) {
+	if (b >= 0 && b < bind_n && bind_fn[b] && at < bind_enter_at[b]) bind_enter_at[b] = at;
+}
+
+/* Record reads of function names. A store's left side is not a read. bodies=0 skips function literals. */
+static void bind_use_walk (Node *n, int at, int bodies) {
 	if (!n) return;
+	if (!bodies && n->token == token_literal && n->value == token_function) return;
+	if (n->token == token_identifier) {
+		int b = bind_of(n, 0);
+		/* property keys reuse bind_of through a frame slot, so only a real name read counts */
+		if (b >= 0 && bind_frame[b] == NULL && n->global && n->value == bind_slot[b]) bind_enter_note(b, at);
+		else if (b >= 0 && bind_frame[b] && (n->target ? n->target : n->frame) == bind_frame[b] && n->index == bind_slot[b])
+			bind_enter_note(b, at);
+		return;
+	}
+	if (n->token == token_expression && n->value == token_operator
+			&& (n->props == token_initialize || n->props == token_assignment)
+			&& n->child_kind == CHILD_NODES && n->child.nodes && n->child.nodes->length > 1) {
+		Node *lhs = bind_unwrap(n->child.nodes->items[0]);
+		bind_use_walk(n->child.nodes->items[1], at, bodies);
+		if (!(lhs && lhs->token == token_identifier)) bind_use_walk(n->child.nodes->items[0], at, bodies);
+		return;
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) bind_use_walk(n->child.nodes->items[i], at, bodies);
+	}
+	if (n->superclass) bind_use_walk(n->superclass, at, bodies);
+}
+
+/* Mark calls inside a function that cannot start until the callee has been stored. */
+static void bind_late_ready (Node *n, int owner) {
+	if (!n) return;
+	if (owner < 0 && n->token == token_expression && n->value == token_operator
+			&& (n->props == token_initialize || n->props == token_assignment)
+			&& n->child_kind == CHILD_NODES && n->child.nodes && n->child.nodes->length > 1) {
+		Node *lhs = bind_unwrap(n->child.nodes->items[0]);
+		Node *rhs = bind_unwrap(n->child.nodes->items[1]);
+		if (lhs && lhs->token == token_identifier && rhs && rhs->token == token_literal && rhs->value == token_function) {
+			bind_late_ready(rhs, bind_of(lhs, 0));
+			return;
+		}
+	}
 	if (n->token == token_literal && n->value == token_function) {
 		if (n->child_kind == CHILD_NODES && n->child.nodes) {
-			for (size_t i = 0; i < n->child.nodes->length; i++) bind_late_ready(n->child.nodes->items[i], first_call);
+			for (size_t i = 0; i < n->child.nodes->length; i++) bind_late_ready(n->child.nodes->items[i], owner);
 		}
 		return;
 	}
-	if (n->token == token_expression && n->value == token_operator && n->props == token_expression
+	if (owner >= 0 && n->token == token_expression && n->value == token_operator && n->props == token_expression
 			&& n->child_kind == CHILD_NODES && n->child.nodes) {
 		Node *callee = bind_unwrap(n->child.nodes->items[0]);
 		int b = callee && callee->token == token_identifier ? bind_of(callee, 0) : -1;
-		if (b >= 0 && bind_stable[b] && bind_init_at[b] >= 0 && bind_init_at[b] < first_call) ready_mark(callee);
+		if (b >= 0 && bind_stable[b] && bind_init_at[b] >= 0 && bind_enter_at[owner] < 1000000000
+				&& bind_enter_at[owner] > bind_init_at[b])
+			ready_mark(callee);
 	}
 	if (n->child_kind == CHILD_NODES && n->child.nodes) {
-		for (size_t i = 0; i < n->child.nodes->length; i++) bind_late_ready(n->child.nodes->items[i], first_call);
+		for (size_t i = 0; i < n->child.nodes->length; i++) bind_late_ready(n->child.nodes->items[i], owner);
 	}
+	if (n->superclass) bind_late_ready(n->superclass, owner);
 }
 
 /* Share escape and property writes between a name and the binding it aliases. */
@@ -7270,16 +7465,48 @@ static int inline_active_has (Node *fn) {
 	return 0;
 }
 
+/* Whether every path through a statement returns or throws, so a constructor never yields its instance. */
+static int stmt_always_returns (Node *n) {
+	if (!n) return 0;
+	if (n->token == token_statement && (n->value == token_return || n->value == token_throw)) return 1;
+	if (n->token == token_statement && n->value == token_if) {
+		if (!n->child.nodes || n->child.nodes->length < 3) return 0;
+		Node *other = n->child.nodes->items[2];
+		return stmt_always_returns(n->child.nodes->items[1]) && stmt_always_returns(other);
+	}
+	if (n->token == token_statement && n->value == token_else) {
+		return n->child.nodes && n->child.nodes->length ? stmt_always_returns(n->child.nodes->items[0]) : 0;
+	}
+	/* a return inside a loop, switch or try may be skipped, so those statements do not always return */
+	if (n->token == token_statement && (n->value == token_while || n->value == token_for || n->value == token_do
+			|| n->value == token_switch || n->value == token_try || n->value == token_catch || n->value == token_finally)) return 0;
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) {
+			if (stmt_always_returns(n->child.nodes->items[i])) return 1;
+		}
+	}
+	return 0;
+}
+
+/* A def whose every path returns a value: the instance is never the call result, so the body can
+   be treated as a pure function for inlining and memoization. */
+static int constructor_value_only (Node *fn) {
+	if (!fn || fn->types != token_subroutine || !fn->child.nodes || fn->child.nodes->length < 2) return 0;
+	return stmt_always_returns(fn->child.nodes->items[1]);
+}
+
 /* Classify which functions are pure and which calls can be inlined. */
 static void inline_classify (void) {
 	for (int i = 0; i < fun_n; i++) {
 		Node *fn = fun_nodes[i];
 		inline_ok_fn[i] = 0;
 		inline_pure_fn[i] = 0;
-		if (!fn || fn->superclass || fn->types == token_subroutine || node_suspends(fn) || node_yields(fn)) continue;
+		if (!fn || fn->superclass || node_suspends(fn) || node_yields(fn)) continue;
+		if (fn->types == token_subroutine && !constructor_value_only(fn)) continue;
 		if (frame_has(fn, token_try) || !inline_params_ok(fn)) continue;
 		Node *body = fn->child.nodes->items[1];
-		if (!body || body->types || body->child_kind != CHILD_NODES || !body->child.nodes) continue;
+		/* a def body is stamped token_subroutine; it is still the statement list to classify */
+		if (!body || (body->types && fn->types != token_subroutine) || body->child_kind != CHILD_NODES || !body->child.nodes) continue;
 		int pure = 1;
 		for (size_t s = 0; s < body->child.nodes->length; s++) if (!inline_pure(body->child.nodes->items[s], fn)) pure = 0;
 		inline_pure_fn[i] = pure;
@@ -7324,11 +7551,25 @@ static void bind_analyze (Node *program) {
 	init_walk(program, ready);
 	if (program && program->child_kind == CHILD_NODES && program->child.nodes) {
 		int first = -1;
+		for (int b = 0; b < bind_n; b++) bind_enter_at[b] = 1000000000;
 		for (size_t i = 0; i < program->child.nodes->length; i++) {
 			bind_note_init(program->child.nodes->items[i], (int)i);
+			bind_use_walk(program->child.nodes->items[i], (int)i, 0);
 			if (first < 0 && hold_has_call(program->child.nodes->items[i])) first = (int)i;
 		}
-		if (first >= 0) bind_late_ready(program, first);
+		/* a function entered from another function can run no earlier than its caller */
+		for (int pass = 0; pass < bind_n; pass++) {
+			int changed = 0;
+			for (int b = 0; b < bind_n; b++) {
+				if (!bind_fn[b] || bind_enter_at[b] >= 1000000000) continue;
+				int before[BIND_MAX];
+				memcpy(before, bind_enter_at, (size_t)bind_n * sizeof before[0]);
+				bind_use_walk(bind_fn[b], bind_enter_at[b], 1);
+				if (memcmp(before, bind_enter_at, (size_t)bind_n * sizeof before[0])) changed = 1;
+			}
+			if (!changed) break;
+		}
+		bind_late_ready(program, -1);
 		/* a global that is never reassigned, and is set before any call can run, is the same
 		   value for every later read, including reads inside functions compiled before it */
 		for (int b = 0; b < bind_n; b++) {
@@ -7341,8 +7582,10 @@ static void bind_analyze (Node *program) {
 		}
 	}
 	flow_walk(program);
+	fun_cycle_analyze();
 	shape_analyze(program);
 	inline_classify();
+	memo_classify(program);
 }
 
 static Node *bind_shape[BIND_MAX], *bind_elem[BIND_MAX];
@@ -7435,7 +7678,8 @@ static void shape_scan (Node *n) {
 			if (b >= 0) {
 				Node *got = shape_of(rhs);
 				if (got) bind_shape[b] = shape_merge(bind_shape[b], got);
-				else if (bind_shape[b]) bind_shape[b] = &shape_bad;
+				/* a later read of a known shape still checks the key, so a store of null or another
+				   shapeless value does not have to erase the shape this binding held */
 				if (rhs && rhs->token == token_membership && rhs->child.nodes) {
 					Node *elem = NULL;
 					int ok = rhs->child.nodes->length > 0;
@@ -7709,10 +7953,206 @@ static int args_plain (Node *args, size_t count) {
 
 /* Whether a call of this function with these arguments can be inlined. */
 static int inline_call_ok (Node *fn, Node *args) {
+	if (tail_here) return 0;
 	if (!inline_fn_ok(fn) || !inline_params_ok(fn)) return 0;
 	if (inline_depth >= 16 || inline_active_has(fn)) return 0;
 	Node *params = fn->child.nodes->items[0];
 	return args_plain(args, params->child.nodes->length);
+}
+
+/* Whether a self call can restart this function after its parameters are bound. */
+static int tail_self_restart (Node *fn) {
+	if (!fn || fn->superclass || fn->types == token_subroutine || frame_has(fn, token_try)) return 0;
+	if (node_suspends(fn) || node_yields(fn) || frame_escapes_inside(fn)) return 0;
+	if (!fn->child.nodes || !fn->child.nodes->items[0] || !fn->child.nodes->items[0]->child.nodes) return 0;
+	NodeList *params = fn->child.nodes->items[0]->child.nodes;
+		if (params->length > 64) return 0;
+	for (size_t i = 0; i < params->length; i++) {
+		Node *p = params->items[i];
+		if (!p || p->token != token_identifier || p->props == token_iterable) return 0;
+	}
+	return 1;
+}
+
+/* Store rax into one parameter slot, converting an int or flt parameter the way the binding does. */
+static void put_param_store (Buf *buf, Node *param, Node *fn, int64_t stack) {
+	if (param->declared == token_integer && !flt_in_object(param, fn)) put(buf, "rax=any_to_int(rax);");
+	else if (param->declared == token_float && !flt_in_object(param, fn)) put(buf, "rax=f64_to_bits(any_to_f64(rax));");
+	put_text(buf, compile_identifier_prologue(0, param, fn, stack, param->index));
+	put(buf, "*pax=rax;");
+}
+
+/* A tail call: restart this function, or replace the current call with the callee. NULL when the
+   call is not a plain tail call and the ordinary call path should run. */
+static Text *compile_tail_call (Node *callee, Node *args, Node *frame, int64_t stack, int64_t index) {
+	if (!tail_here || !tail_fn || inline_label >= 0 || state_try_depth) return NULL;
+	if (!args_plain(args, args && args->child_kind == CHILD_NODES && args->child.nodes ? args->child.nodes->length : 0)
+			&& !(args && args->child_kind == CHILD_NODES && args->child.nodes && args->child.nodes->length == 0)) return NULL;
+	size_t count = args && args->child_kind == CHILD_NODES && args->child.nodes ? args->child.nodes->length : 0;
+	if (count > 64) return NULL;
+	if (args && args->child_kind == CHILD_NODES && args->child.nodes) {
+		for (size_t i = 0; i < count; i++) {
+			Node *a = args->child.nodes->items[i];
+			if (!a || a->props == token_iterable) return NULL;
+		}
+	}
+	Node *stable = known_callee(callee);
+	if (stable && (node_yields(stable) || node_suspends(stable) || stable->superclass)) return NULL;
+	/* tail-call optimization is only for a recursive cycle, where the chain can grow without bound */
+	if (!stable || !fun_tail_cycle(fun_lookup(tail_fn), fun_lookup(stable))) return NULL;
+	int self = stable && stable == tail_fn && tail_self_ok && tail_label >= 0
+		&& tail_fn->child.nodes && tail_fn->child.nodes->items[0] && tail_fn->child.nodes->items[0]->child.nodes
+		&& tail_fn->child.nodes->items[0]->child.nodes->length == count;
+	int saved = tail_here;
+	tail_here = 0;
+	int64_t slot = ++call_tmp;
+	Buf buf = buf_new();
+	put(&buf, "{");
+	if (count) {
+		put(&buf, "i64 _tt");
+		put_i64(&buf, slot);
+		put(&buf, "[");
+		put_i64(&buf, (int64_t)count);
+		put(&buf, "];");
+	}
+	for (size_t i = 0; i < count; i++) {
+		/* each argument may declare rsi, so it gets its own block */
+		put(&buf, "{");
+		put_text(&buf, compile_dispatch(token_expression, args->child.nodes->items[i], frame, stack, index));
+		put(&buf, "_tt");
+		put_i64(&buf, slot);
+		put(&buf, "[");
+		put_i64(&buf, (int64_t)i);
+		put(&buf, "]=rax;}");
+	}
+	if (self) {
+		NodeList *params = tail_fn->child.nodes->items[0]->child.nodes;
+		for (size_t i = 0; i < count; i++) {
+			put(&buf, "rax=_tt");
+			put_i64(&buf, slot);
+			put(&buf, "[");
+			put_i64(&buf, (int64_t)i);
+			put(&buf, "];");
+			put_param_store(&buf, params->items[i], tail_fn, stack);
+		}
+		put(&buf, "goto _ts");
+		put_i64(&buf, tail_label);
+		put(&buf, ";}");
+		tail_here = saved;
+		tail_done = 1;
+		return finish(&buf);
+	}
+	/* the callee object carries the environment the next frame reads */
+	put_text(&buf, compile_dispatch(token_expression, callee, frame, stack, index));
+	put(&buf, "i64 _tc");
+	put_i64(&buf, slot);
+	put(&buf, "=rax;p64 _tp");
+	put_i64(&buf, slot);
+	put(&buf, "=any_to_obj(_tc");
+	put_i64(&buf, slot);
+	put(&buf, ",1);");
+	put(&buf, "{p64 _tb");
+	put_i64(&buf, slot);
+	put(&buf, "=ally_tail_buf();");
+	for (size_t i = 0; i < count; i++) {
+		put(&buf, "_tb");
+		put_i64(&buf, slot);
+		put(&buf, "[");
+		put_i64(&buf, (int64_t)i);
+		put(&buf, "]=_tt");
+		put_i64(&buf, slot);
+		put(&buf, "[");
+		put_i64(&buf, (int64_t)i);
+		put(&buf, "];");
+	}
+	int64_t name = stable ? fun_lookup(stable) : -1;
+	int raw = 0;
+	if (name >= 0 && stable && direct_ok(stable) && stable->child.nodes->items[0]->child.nodes
+			&& stable->child.nodes->items[0]->child.nodes->length == count) {
+		raw = 1;
+		NodeList *params = stable->child.nodes->items[0]->child.nodes;
+		for (size_t i = 0; i < count; i++) {
+			Node *p = params->items[i];
+			if (p->declared == token_integer) {
+				put(&buf, "_tb");
+				put_i64(&buf, slot);
+				put(&buf, "[");
+				put_i64(&buf, (int64_t)i);
+				put(&buf, "]=any_to_int(_tb");
+				put_i64(&buf, slot);
+				put(&buf, "[");
+				put_i64(&buf, (int64_t)i);
+				put(&buf, "]);");
+			} else if (p->declared == token_float) {
+				put(&buf, "_tb");
+				put_i64(&buf, slot);
+				put(&buf, "[");
+				put_i64(&buf, (int64_t)i);
+				put(&buf, "]=f64_to_bits(any_to_f64(_tb");
+				put_i64(&buf, slot);
+				put(&buf, "[");
+				put_i64(&buf, (int64_t)i);
+				put(&buf, "]));");
+			}
+		}
+	}
+	/* a direct body has an extra raw flag, so its tail call returns through ally_enter */
+	put(&buf, "\n#if defined(__clang__) && !defined(__TINYC__)\n");
+	if (!tail_direct && name >= 0) {
+		put(&buf, "ally_musttail return fun");
+		put_i64(&buf, name);
+		put(&buf, raw ? "_ri(" : "_i(");
+		put_i64(&buf, (int64_t)count);
+		put(&buf, ",_tb");
+		put_i64(&buf, slot);
+		put(&buf, ",_tp");
+		put_i64(&buf, slot);
+		put(&buf, ");");
+	} else if (!tail_direct) {
+		put(&buf, "ally_tail_via();ally_musttail return fun_to_get(_tp");
+		put_i64(&buf, slot);
+		put(&buf, ",x64)(");
+		put_i64(&buf, (int64_t)count);
+		put(&buf, ",_tb");
+		put_i64(&buf, slot);
+		put(&buf, ",_tp");
+		put_i64(&buf, slot);
+		put(&buf, ");");
+	} else {
+		put(&buf, "ally_tail_start(");
+		put_i64(&buf, (int64_t)count);
+		put(&buf, ",_tp");
+		put_i64(&buf, slot);
+		put(&buf, ",");
+		if (name >= 0) {
+			put(&buf, "fun");
+			put_i64(&buf, name);
+			put(&buf, raw ? "_ri);" : "_i);");
+		} else {
+			put(&buf, "fun_to_get(_tp");
+			put_i64(&buf, slot);
+			put(&buf, ",x64));ally_tail_via();");
+		}
+		put(&buf, "return 0;");
+	}
+	put(&buf, "\n#else\nally_tail_start(");
+	put_i64(&buf, (int64_t)count);
+	put(&buf, ",_tp");
+	put_i64(&buf, slot);
+	put(&buf, ",");
+	if (name >= 0) {
+		put(&buf, "fun");
+		put_i64(&buf, name);
+		put(&buf, raw ? "_ri);" : "_i);");
+	} else {
+		put(&buf, "fun_to_get(_tp");
+		put_i64(&buf, slot);
+		put(&buf, ",x64));ally_tail_via();");
+	}
+	put(&buf, "return 0;\n#endif\n}}");
+	tail_here = saved;
+	tail_done = 1;
+	return finish(&buf);
 }
 
 /* Call a known function directly, using its raw entry when every typed argument converted. */
@@ -7747,7 +8187,8 @@ static Text *compile_stable_call (Node *callee, Node *args, Node *fn, Node *fram
 	else put_text(&buf, compile_dispatch(token_expression, args, frame, stack, index));
 	put(&buf, "pbx=any_to_obj(rbx,1);rax=fun");
 	put_i64(&buf, name);
-	put(&buf, raw ? "_r(rdi,rsp,pbx);}}" : "(rdi,rsp,pbx);}}");
+	int body = !node_yields(fn) && !node_suspends(fn);
+	put(&buf, raw ? (body ? "_ri(rdi,rsp,pbx);\n#if !defined(__clang__) || defined(__TINYC__)\nrax=ally_tail_finish(rax);\n#endif\n}}" : "_r(rdi,rsp,pbx);}}") : (body ? "_i(rdi,rsp,pbx);\n#if !defined(__clang__) || defined(__TINYC__)\nrax=ally_tail_finish(rax);\n#endif\n}}" : "(rdi,rsp,pbx);}}"));
 	return finish(&buf);
 }
 
@@ -7855,13 +8296,203 @@ static Text *compile_inline_call (Node *fn, Node *args, Node *frame, int64_t sta
 	return finish(&buf);
 }
 
-/* The memo arity of a pure function: 1 or 2, or 0 when it is not memoized. */
+/* Record binding indexes written anywhere under n. */
+static void memo_writes (Node *n, int *wrote, int cap) {
+	if (!n) return;
+	if (n->token == token_expression && n->value == token_operator && n->child_kind == CHILD_NODES && n->child.nodes
+			&& assign_op(n->props)) {
+		Node *lhs = bind_unwrap(n->child.nodes->items[0]);
+		if (lhs && lhs->token == token_identifier) {
+			int b = bind_of(lhs, 0);
+			if (b >= 0 && b < cap) wrote[b] = 1;
+		}
+	}
+	if ((n->token == token_statement || n->token == token_expression)
+			&& (n->value == token_for || n->props == token_for_in || n->props == token_for_of
+				|| n->value == token_for_in || n->value == token_for_of)
+			&& n->child_kind == CHILD_NODES && n->child.nodes && n->child.nodes->length) {
+		Node *lhs = bind_unwrap(n->child.nodes->items[0]);
+		if (lhs && lhs->token == token_identifier) {
+			int b = bind_of(lhs, 0);
+			if (b >= 0 && b < cap) wrote[b] = 1;
+		}
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) memo_writes(n->child.nodes->items[i], wrote, cap);
+	}
+}
+
+/* Whether every identifier in n is outside the names a surrounding loop writes, and n makes no call. */
+static int memo_invariant (Node *n, int *wrote, int cap) {
+	if (!n) return 1;
+	if (n->token == token_expression && n->value == token_operator && n->props == token_expression) return 0;
+	if (n->token == token_identifier) {
+		int b = bind_of(n, 0);
+		if (b < 0 || b >= cap || wrote[b]) return 0;
+		return 1;
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) if (!memo_invariant(n->child.nodes->items[i], wrote, cap)) return 0;
+	}
+	return 1;
+}
+
+/* Mark a callee memo-worthy when a loop calls it with arguments the loop does not change. */
+static void memo_loop_calls (Node *n, int in_loop, int *wrote, int cap) {
+	if (!n) return;
+	int loop = n->token == token_statement && (n->value == token_while || n->value == token_for
+			|| n->value == token_for_in || n->value == token_for_of || n->props == token_for_in || n->props == token_for_of);
+	if (n->token == token_expression && n->value == token_operator && n->props == token_expression
+			&& n->child_kind == CHILD_NODES && n->child.nodes && n->child.nodes->length > 1 && in_loop) {
+		Node *fn = known_callee(n->child.nodes->items[0]);
+		int64_t name = fun_lookup(fn);
+		Node *args = n->child.nodes->items[1];
+		if (name >= 0 && name < FUN_MAX && memo_invariant(args, wrote, cap)) memo_need_fn[name] |= 2;
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) memo_loop_calls(n->child.nodes->items[i], in_loop || loop, wrote, cap);
+	}
+}
+
+/* Whether the body contains a call or a loop, so repeating it can cost more than a table lookup. */
+static int memo_costly (Node *n) {
+	if (!n) return 0;
+	if (n->token == token_expression && n->value == token_operator && n->props == token_expression) return 1;
+	if (n->token == token_statement && (n->value == token_while || n->value == token_for
+			|| n->value == token_for_in || n->value == token_for_of || n->props == token_for_in || n->props == token_for_of)) return 1;
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) if (memo_costly(n->child.nodes->items[i])) return 1;
+	}
+	return 0;
+}
+
+/* Cycle calls that both run in one invocation. Branches take the larger side; sequences add. */
+static int memo_cycle_calls (Node *n, int self, unsigned char *cycle) {
+	if (!n) return 0;
+	if (n->token == token_expression && n->value == token_operator && n->props == token_expression
+			&& n->child_kind == CHILD_NODES && n->child.nodes) {
+		Node *fn = known_callee(n->child.nodes->items[0]);
+		int64_t name = fun_lookup(fn);
+		int here = name >= 0 && name < FUN_MAX && cycle[name] ? 1 : 0;
+		int args = 0;
+		if (n->child.nodes->length > 1) args = memo_cycle_calls(n->child.nodes->items[1], self, cycle);
+		return here + args;
+	}
+	if (n->token == token_statement && (n->value == token_if || n->value == token_else)
+			&& n->child_kind == CHILD_NODES && n->child.nodes) {
+		int best = 0;
+		for (size_t i = 0; i < n->child.nodes->length; i++) {
+			int part = memo_cycle_calls(n->child.nodes->items[i], self, cycle);
+			if (part > best) best = part;
+		}
+		return best;
+	}
+	int sum = 0;
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) sum += memo_cycle_calls(n->child.nodes->items[i], self, cycle);
+	}
+	return sum;
+}
+
+static unsigned char memo_edge[FUN_MAX][FUN_MAX];
+static unsigned char memo_reach[FUN_MAX];
+
+static void memo_walk_edges (Node *n, int from) {
+	if (!n) return;
+	if (n->token == token_literal && n->value == token_function) return;
+	if (n->token == token_expression && n->value == token_operator && n->props == token_expression
+			&& n->child_kind == CHILD_NODES && n->child.nodes) {
+		int64_t to = fun_lookup(known_callee(n->child.nodes->items[0]));
+		if (to >= 0 && to < FUN_MAX) memo_edge[from][to] = 1;
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) memo_walk_edges(n->child.nodes->items[i], from);
+	}
+}
+
+static void memo_dfs (int at) {
+	for (int to = 0; to < fun_n; to++) {
+		if (!memo_edge[at][to] || memo_reach[to]) continue;
+		memo_reach[to] = 1;
+		memo_dfs(to);
+	}
+}
+
+/* A loop call counts only when the same arguments can repeat. Recompute writes for each loop. */
+static void memo_scan_loops (Node *n, int cap) {
+	if (!n) return;
+	int loop = n->token == token_statement && (n->value == token_while || n->value == token_for
+			|| n->value == token_for_in || n->value == token_for_of || n->props == token_for_in || n->props == token_for_of);
+	if (loop) {
+		int *wrote = calloc((size_t)cap, sizeof(int));
+		if (!wrote) return;
+		memo_writes(n, wrote, cap);
+		memo_loop_calls(n, 1, wrote, cap);
+		free(wrote);
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) memo_scan_loops(n->child.nodes->items[i], cap);
+	}
+}
+
+/* Memo only a pure decimal function whose results are reused and whose body is not a trivial expression.
+   Reuse is overlapping recursion, or a loop call whose arguments the loop leaves unchanged. */
+static void memo_classify (Node *program) {
+	for (int i = 0; i < FUN_MAX; i++) memo_need_fn[i] = 0;
+	memset(memo_edge, 0, sizeof memo_edge);
+	for (int i = 0; i < fun_n; i++) {
+		Node *fn = fun_nodes[i];
+		if (!fn || !fn->child.nodes || fn->child.nodes->length < 2) continue;
+		memo_walk_edges(fn->child.nodes->items[1], i);
+	}
+	unsigned char cycle[FUN_MAX];
+	unsigned char overlap[FUN_MAX];
+	memset(cycle, 0, sizeof cycle);
+	memset(overlap, 0, sizeof overlap);
+	for (int i = 0; i < fun_n; i++) {
+		memset(memo_reach, 0, (size_t)fun_n);
+		memo_dfs(i);
+		if (memo_reach[i]) cycle[i] = 1;
+	}
+	for (int i = 0; i < fun_n; i++) {
+		if (!cycle[i] || !fun_nodes[i] || !fun_nodes[i]->child.nodes || fun_nodes[i]->child.nodes->length < 2) continue;
+		if (memo_cycle_calls(fun_nodes[i]->child.nodes->items[1], i, cycle) >= 2) overlap[i] = 1;
+	}
+	for (int i = 0; i < fun_n; i++) {
+		if (!cycle[i]) continue;
+		/* one overlapping member means the cycle can recompute the same arguments */
+		int hot = 0;
+		memset(memo_reach, 0, (size_t)fun_n);
+		memo_dfs(i);
+		memo_reach[i] = 1;
+		for (int j = 0; j < fun_n; j++) if (memo_reach[j] && overlap[j]) hot = 1;
+		if (hot) memo_need_fn[i] |= 1;
+	}
+	memo_scan_loops(program, BIND_MAX);
+	for (int i = 0; i < fun_n; i++) {
+		Node *fn = fun_nodes[i];
+		Node *body = fn && fn->child.nodes && fn->child.nodes->length > 1 ? fn->child.nodes->items[1] : NULL;
+		if (!memo_need_fn[i] || !memo_costly(body)) memo_need_fn[i] = 0;
+		else memo_need_fn[i] = 1;
+	}
+}
+
+/* The memo arity of a pure function: 1 or 2, or 0 when it is not memoized.
+   Memo keys are whole-number decimals. An int or flt parameter is a raw machine
+   number, so those calls stay uncached and recurse in full. A function is memoized
+   only when reuse is proven and the body contains a call or a loop. */
 static int memo_arity (Node *fn) {
 	int64_t name = fun_lookup(fn);
-	if (name < 0 || name >= FUN_MAX || !inline_pure_fn[name]) return 0;
+	if (name < 0 || name >= FUN_MAX || !inline_pure_fn[name] || !memo_need_fn[name]) return 0;
 	if (!fn->child.nodes || !fn->child.nodes->items[0] || !fn->child.nodes->items[0]->child.nodes) return 0;
-	size_t n = fn->child.nodes->items[0]->child.nodes->length;
-	return n == 1 || n == 2 ? (int)n : 0;
+	NodeList *params = fn->child.nodes->items[0]->child.nodes;
+	size_t n = params->length;
+	if (n != 1 && n != 2) return 0;
+	for (size_t i = 0; i < n; i++) {
+		Node *p = params->items[i];
+		if (p && (p->declared == token_integer || p->declared == token_float)) return 0;
+	}
+	return (int)n;
 }
 
 /* Whether a function can take a raw entry: plain parameters, some of them flt or int. */
@@ -8303,6 +8934,10 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 			return finish(&buf);
 		}
 	}
+	if (value == token_expression && tail_here) {
+		Text *tail = compile_tail_call(lhs, rhs, frame, stack, index);
+		if (tail) return tail;
+	}
 	int d = value == token_expression ? direct_call(lhs, rhs, frame) : -1;
 	Node *named = NULL;
 	if (value == token_expression && lhs && lhs->token == token_expression && lhs->value == token_operator
@@ -8492,7 +9127,8 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 		put_text(&buf, args);
 		put(&buf, "pbx=any_to_obj(rbx,1);rax=fun");
 		put_i64(&buf, direct_name[d]);
-		put(&buf, "_r(rdi,rsp,pbx);}}");
+		int body = !node_yields(direct_node[d]) && !node_suspends(direct_node[d]);
+		put(&buf, body ? "_ri(rdi,rsp,pbx);\n#if !defined(__clang__) || defined(__TINYC__)\nrax=ally_tail_finish(rax);\n#endif\n}}" : "_r(rdi,rsp,pbx);}}");
 		return finish(&buf);
 	}
 	if (d >= 0) {
@@ -8502,7 +9138,8 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 		put_text(&buf, args);
 		put(&buf, "pbx=any_to_obj(rbx,1);rax=fun");
 		put_i64(&buf, direct_name[d]);
-		put(&buf, "_r(rdi,rsp,pbx);}else{");
+		int body = !node_yields(direct_node[d]) && !node_suspends(direct_node[d]);
+		put(&buf, body ? "_ri(rdi,rsp,pbx);\n#if !defined(__clang__) || defined(__TINYC__)\nrax=ally_tail_finish(rax);\n#endif\n}else{" : "_r(rdi,rsp,pbx);}else{");
 		put_text(&buf, compile_operator_epilogue(value, nodes_get(child, 1), frame, stack, index));
 		put(&buf, "}}}");
 		return finish(&buf);
@@ -8761,7 +9398,10 @@ static Text *compile_else (int64_t value, Node *child, Node *frame, int64_t stac
 /* Compile an if, setting zfg from the condition and running the else when it is false. */
 static Text *compile_if (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
+	int saved = tail_here;
+	tail_here = 0;
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 0), frame, stack, index));
+	tail_here = saved;
 	put(&buf, "i64 zfg=any_to_bit(rax,i64);if(zfg){");
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 1), frame, stack, index));
 	put(&buf, "}");
@@ -9330,7 +9970,15 @@ static Text *compile_continue (int64_t value, NodeList *child, Node *frame, int6
 /* Compile a return value and return it, or jump to the inline-call exit. */
 static Text *compile_return (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
+	int saved = tail_here;
+	tail_done = 0;
+	if (inline_label < 0 && !state_try_depth && tail_fn) tail_here = 1;
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 0), frame, stack, index));
+	tail_here = saved;
+	if (tail_done) {
+		tail_done = 0;
+		return finish(&buf);
+	}
 	if (inline_label >= 0) {
 		put(&buf, "goto _ie");
 		put_i64(&buf, inline_label);
@@ -9662,31 +10310,31 @@ Text *compile_part (size_t part, size_t parts) {
 	for (size_t i = 0; i < state_stack->length; i++) {
 		put(&buf, "i64 fun");
 		put_i64(&buf, (int64_t)i);
-		put(&buf, "(i64,p64,p64);");
+		put(&buf, "(i64,p64,p64);i64 fun");
+		put_i64(&buf, (int64_t)i);
+		put(&buf, "_i(i64,p64,p64);");
+	}
+	for (int d = 0; d < direct_count; d++) {
+		put(&buf, "i64 fun");
+		put_i64(&buf, direct_name[d]);
+		put(&buf, "_ri(i64,p64,p64);");
 	}
 	put(&buf, "\n");
 	for (size_t i = 0; i < state_stack->length; i++) {
 		if (part_of_function(i, parts) != part) continue;
 		Text *body = state_stack->items[i];
-		/* the entry "static i64 funN(" becomes external so other parts can call it */
+		/* "static i64 funN" entries become external so other parts can call the wrapper and the tail body */
 		Buf exported = buf_new();
-		char needle[32];
-		snprintf(needle, sizeof needle, "static i64 fun%lld(", (long long)i);
-		size_t nlen = strlen(needle), at = body->length;
-		for (size_t k = 0; k + nlen <= body->length; k++) {
-			size_t m = 0;
-			while (m < nlen && body->units[k + m] == (unsigned char)needle[m]) m++;
-			if (m == nlen) { at = k; break; }
+		for (size_t k = 0; k < body->length; k++) {
+			if (k + 14 <= body->length && body->units[k] == 's' && body->units[k + 1] == 't' && body->units[k + 2] == 'a'
+					&& body->units[k + 3] == 't' && body->units[k + 4] == 'i' && body->units[k + 5] == 'c'
+					&& body->units[k + 6] == ' ' && body->units[k + 7] == 'i' && body->units[k + 8] == '6'
+					&& body->units[k + 9] == '4' && body->units[k + 10] == ' ' && body->units[k + 11] == 'f'
+					&& body->units[k + 12] == 'u' && body->units[k + 13] == 'n') k += 7;
+			char one[2] = {(char)body->units[k], 0};
+			put(&exported, one);
 		}
-		if (at < body->length) {
-			for (size_t k = 0; k < body->length; k++) {
-				if (k == at) k += 7;
-				char one[2] = {(char)body->units[k], 0};
-				put(&exported, one);
-			}
-			put_text(&buf, finish(&exported));
-		} else if (body->length >= 7) put_text(&buf, &(Text){body->units + 7, body->length - 7});
-		else put_text(&buf, body);
+		put_text(&buf, finish(&exported));
 	}
 	if (part == 0) put_main(&buf, state_body);
 	return finish(&buf);
@@ -9703,12 +10351,16 @@ static Text *compile_assemble (Text *body) {
 	for (size_t i = 0; i < state_stack->length; i++) {
 		put(&buf, "static i64 fun");
 		put_i64(&buf, (int64_t)i);
-		put(&buf, "(i64,p64,p64);");
+		put(&buf, "(i64,p64,p64);static i64 fun");
+		put_i64(&buf, (int64_t)i);
+		put(&buf, "_i(i64,p64,p64);");
 	}
 	for (int d = 0; d < direct_count; d++) {
 		put(&buf, "static i64 fun");
 		put_i64(&buf, direct_name[d]);
-		put(&buf, "_r(i64,p64,p64);");
+		put(&buf, "_r(i64,p64,p64);static i64 fun");
+		put_i64(&buf, direct_name[d]);
+		put(&buf, "_ri(i64,p64,p64);");
 	}
 	put_text(&buf, finish(&fast_statics));
 	put_shape_decls(&buf, "static ");
