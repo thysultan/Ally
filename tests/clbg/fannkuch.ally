@@ -1,4 +1,7 @@
 import sys as {console}
+import performance as performance
+
+dec benchStart = performance.now()
 
 dec N = 10
 
@@ -59,3 +62,5 @@ while running {
 }
 console.print(checksum)
 console.print('Pfannkuchen(' + N + ') = ' + maxFlips)
+
+console.print('clbg-elapsed-ms', performance.now() - benchStart)

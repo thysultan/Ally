@@ -1,0 +1,2 @@
+exit 1
+tests/parity/errors/regex_newline.ally:1:5: ally: line terminator in regular expression

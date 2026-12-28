@@ -1,4 +1,4 @@
-// Undoes cold.h: generated code includes this before a loop at the top level, so the loop keeps the
+// Undoes runtime-noinline.h: generated code includes this before a loop at the top level, so the loop keeps the
 // inlined fast paths. It has no include guard, since it is included repeatedly.
 #undef num_add
 #undef num_cmp

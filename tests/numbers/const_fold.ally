@@ -1,0 +1,21 @@
+import sys as {console}
+
+// constants that meet fold to the same printed decimal result
+console.print(1.25 + 1.5)
+console.print(1.25 - 1.5)
+console.print(1.25 * 1.5)
+console.print(1.25 / 1.5)
+console.print(1e2 + 5)
+console.print(0.5 + 0.5)
+console.print(1.25 < 1.5)
+console.print(1e2 == 100)
+console.print(-(1.25 + 1.5))
+
+dec left = 1.25
+dec right = 1.5
+console.print(left + right)
+
+dec scale = 1e2
+dec count = 0
+while count < scale { count++ }
+console.print(count)

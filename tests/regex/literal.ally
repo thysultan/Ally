@@ -1,0 +1,7 @@
+import sys as {console}
+
+console.print(typeof #/ell/)
+console.print(#0366d6)
+console.print(#/a\/b/)
+console.print(#/a/i)
+console.print(#/ell/)

@@ -1,0 +1,12 @@
+literal 22000000
+anchored 200000
+search 13500000
+miss 0
+ignorecase 6750000
+alternation 900000
+digits 13521000
+backref 1807200
+replace 4800000
+split 205000
+backtrack 0
+lookbehind 222000

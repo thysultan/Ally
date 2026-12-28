@@ -1,0 +1,39 @@
+import sys as {console}
+
+fun run () {
+  var d = {}
+  str a = str.repeat('a', 2)
+  str b = str.repeat('a', 1) + 'a'
+  d[a] = 1
+  d[b] = 2
+  d.aa = 3
+  d['x'] = 4
+  d[str.repeat('x', 1)] = 5
+  d[1] = 6
+  d[1.0] = 7
+  d[null] = 8
+  console.print(d)
+
+  var e = {aa: 1}
+  e[b] = 9
+  e.bb = 10
+  console.print(e)
+
+  var f = {a: 0}
+  for int i = 0, i < 12, i++ {
+    f['k' + str(i)] = i
+  }
+  f.a = 20
+  console.print(f)
+
+  var g = {}
+  console.print(g)
+  g.z = 1
+  console.print(g)
+
+  var arr = [1, 2]
+  arr[1] = 3
+  arr[2] = 4
+  console.print(arr)
+}
+run()

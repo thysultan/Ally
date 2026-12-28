@@ -1,0 +1,23 @@
+""
+"a"
+"ab"
+"abc"
+"abcd"
+"abcde"
+"abcdefgh"
+"ab\"cd"
+"abcd\\efgh"
+"line\nnext\tend"
+[{"id":0,"name":"record","nested":{"id":1,"name":"inner"}},{"id":1,"name":"record","nested":{"id":2,"name":"inner"}},{"id":2,"name":"record","nested":{"id":3,"name":"inner"}},{"id":3,"name":"record","nested":{"id":4,"name":"inner"}}]
+[{"id":0,"name":"record","nested":{"id":1,"name":"inner"}},{"id":1,"name":"record","nested":{"id":2,"name":"inner"}},{"id":2,"name":"record","nested":{"id":3,"name":"inner"}},{"id":3,"name":"record","nested":{"id":4,"name":"inner"}}]
+[{"id":0,"name":"record","nested":{"id":1,"name":"inner"}},{"id":1,"name":"record","nested":{"id":2,"name":"inner"},"extra":true},{"id":2,"name":"record","skip":"shown","nested":{"id":3,"name":"inner"}},{"id":3,"name":"record","nested":{"id":4,"name":"inner"}}]
+[{"id":0,"name":"record","nested":{"id":1,"name":"inner"}},{"id":1,"name":"record","nested":{"id":2,"name":"inner"},"extra":true},{"id":2,"name":"record","skip":"shown","nested":{"id":3,"name":"inner"}},{"id":3,"name":"record","nested":{"id":4,"name":"inner"}}]
+[-20000,-7655,4690,17035,29380]
+[-20000,-7655,4690,17035,29380,"changed"]
+[null,null]
+{"x":null,"y":2}
+{"x":null,"y":2}
+[0,-12,1.23,0.00001,1234567890123456,1e30,-1e-30]
+{"1":"one","null":"none"}
+{"a":"first"} [1,2,3]
+{"a":"first"}!

@@ -1,0 +1,30 @@
+import sys as {console}
+
+// counted decimal array add and subtract, including mixed exponents, a scalar, and a short destination
+var xs = []
+var ys = []
+var zs = []
+for dec i = 0, i < 9, i++ {
+	xs[i] = 1.25 + i * 0.01
+	ys[i] = 2.25 - i * 0.01
+}
+for dec i = 0, i < 9, i++ { zs[i] = xs[i] + ys[i] }
+console.print(zs[0], zs[1], zs[8])
+for dec i = 0, i < 9, i++ { zs[i] = xs[i] - ys[i] }
+console.print(zs[0], zs[8])
+for dec i = 0, i < 9, i++ { ys[i] = 0.5 + i * 0.1 }
+for dec i = 0, i < 9, i++ { zs[i] = xs[i] + ys[i] }
+console.print(zs[0], zs[4], zs[8])
+for dec i = 0, i < 9, i++ { zs[i] = xs[i] + 0.25 }
+console.print(zs[0], zs[8])
+for dec i = 0, i < 9, i++ { zs[i] = 1.00 - xs[i] }
+console.print(zs[0], zs[8])
+for dec i = 0, i < 9, i++ { xs[i] = xs[i] + ys[i] }
+console.print(xs[0], xs[8])
+var short = []
+short[0] = 0
+for dec i = 0, i < 3, i++ { short[i] = xs[i] + ys[i] }
+console.print(short[0], short[1], short[2])
+xs[2] = null
+for dec i = 0, i < 4, i++ { zs[i] = xs[i] + ys[i] }
+console.print(zs[0], zs[2], zs[3])

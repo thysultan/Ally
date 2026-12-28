@@ -1,3 +1,5 @@
+const benchStart = performance.now()
+
 const N = 250000
 const WIDTH = 60
 const IM = 139968, IA = 3877, IC = 29573
@@ -63,3 +65,5 @@ randomFasta(iubChars, iubProbs, 3 * N)
 print('>THREE Homo sapiens frequency')
 randomFasta(sapChars, sapProbs, 5 * N)
 process.stdout.write(out.join('\n') + '\n')
+
+console.log('clbg-elapsed-ms', performance.now() - benchStart)

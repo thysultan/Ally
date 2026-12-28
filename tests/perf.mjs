@@ -1,6 +1,7 @@
 // Builds and runs every tests/perf/*.ally benchmark against the sibling Node program.
 // Each program prints lines of `name <ms> ms result`; the timings are reported, Ally names and
 // results are checked against the sibling .out file, and Node results are compared with Ally.
+// An unfiltered run then runs the property-access suite in tests/props.
 import {readFileSync, readdirSync, existsSync} from 'node:fs'
 import {join, dirname, basename} from 'node:path'
 import {spawnSync} from 'node:child_process'
@@ -60,28 +61,37 @@ for (const entry of readdirSync(here).filter(name => name.endsWith('.ally')).sor
 	const nodeRows = parse(nodeRun.stdout)
 	const results = []
 	console.log(name)
-	console.log(`  ${'name'.padEnd(12)} ${'ally'.padStart(10)} ${'node'.padStart(10)} ${'ratio'.padStart(7)}`)
+	console.log(`  ${'name'.padEnd(12)} ${'ally'.padStart(10)} ${'node'.padStart(10)} ${'ally/node'.padStart(9)}`)
 	for (let i = 0; i < allyRows.length; i++) {
 		const row = allyRows[i]
 		const node = nodeRows[i]
 		const allyMs = Number(row.ms)
 		const nodeMs = node ? Number(node.ms) : NaN
 		const ratio = nodeMs > 0 ? `${(allyMs / nodeMs).toFixed(2)}x` : 'n/a'
-		console.log(`  ${row.label.padEnd(12)} ${String(row.ms).padStart(10)} ${String(node ? node.ms : '?').padStart(10)} ${ratio.padStart(7)}`)
+		console.log(`  ${row.label.padEnd(12)} ${String(row.ms).padStart(10)} ${String(node ? node.ms : '?').padStart(10)} ${ratio.padStart(9)}`)
 		results.push(`${row.label} ${row.result}`)
 		if (!node || node.label !== row.label) {
 			console.log(`FAIL ${name} (node labels differ)`)
 			failed = true
 		} else if (node.result !== row.result) {
-			console.log(`  note ${row.label} result ally=${row.result} node=${node.result}`)
+			if (name === 'regex') {
+				console.log(`FAIL ${name} ${row.label} result ally=${row.result} node=${node.result}`)
+				failed = true
+			} else {
+				console.log(`  note ${row.label} result ally=${row.result} node=${node.result}`)
+			}
 		}
 	}
-	console.log(`  ${'total'.padEnd(12)} ${allyRun.wall.toFixed(0).padStart(10)} ${nodeRun.wall.toFixed(0).padStart(10)} ${(allyRun.wall / nodeRun.wall).toFixed(2).padStart(6)}x  (wall, process included)`)
+	console.log(`  ${'total'.padEnd(12)} ${allyRun.wall.toFixed(0).padStart(10)} ${nodeRun.wall.toFixed(0).padStart(10)} ${(allyRun.wall / nodeRun.wall).toFixed(2).padStart(8)}x  (wall, process included)`)
 	const expectedPath = join(here, `${name}.out`)
 	const expected = existsSync(expectedPath) ? readFileSync(expectedPath, 'utf8').trim() : null
 	if (expected !== results.join('\n')) {
 		console.log(`FAIL ${name} (results differ)\n--- expected\n${expected}\n--- actual\n${results.join('\n')}`)
 		failed = true
 	}
+}
+if (!filter) {
+	const props = spawnSync(process.execPath, [join(here, '..', 'props.mjs')], {stdio: 'inherit'})
+	if (props.status !== 0) failed = true
 }
 process.exit(failed ? 1 : 0)

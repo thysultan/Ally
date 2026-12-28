@@ -4,7 +4,7 @@
 //   node tests/parity/check.mjs --golden     compare generated C with the goldens
 //   node tests/parity/check.mjs --errors     compare error output with the goldens
 //
-// Without a flag every mode runs. Build builds/ally first (make -C src). Regenerate the goldens only
+// Without a flag every mode runs. Build builds/ally first (make). Regenerate the goldens only
 // after checking that every difference is an intended change.
 import {readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync, statSync} from 'node:fs'
 import {join, relative, dirname, sep} from 'node:path'

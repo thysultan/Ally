@@ -1,6 +1,9 @@
 // the same program with the per-point coordinates and iteration state as flt (64-bit floats) and the counters and bits
 // as int (64-bit integers); the scaling is written 2.0 * x since an int divided by an int truncates, as in C
 import sys as {console}
+import performance as performance
+
+dec benchStart = performance.now()
 
 int N = 1000
 
@@ -36,3 +39,5 @@ for int y = 0, y < N, y++ {
 	}
 }
 console.print(bytes, sum)
+
+console.print('clbg-elapsed-ms', performance.now() - benchStart)

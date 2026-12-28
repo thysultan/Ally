@@ -1,4 +1,7 @@
 import sys as {console}
+import performance as performance
+
+dec benchStart = performance.now()
 
 dec N = 250000
 dec WIDTH = 60
@@ -65,3 +68,5 @@ console.print('>TWO IUB ambiguity codes')
 randomFasta(iubChars, iubProbs, 3 * N)
 console.print('>THREE Homo sapiens frequency')
 randomFasta(sapChars, sapProbs, 5 * N)
+
+console.print('clbg-elapsed-ms', performance.now() - benchStart)

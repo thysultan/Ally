@@ -45,6 +45,8 @@
 #define token_number token_decimal
 #define token_nil TOKEN_H3('n','i','l')
 #define token_string TOKEN_H3('s','t','r')
+#define token_regex TOKEN_H5('r','e','g','e','x')
+#define token_rex TOKEN_H3('r','e','x')
 #define token_object TOKEN_H3('o','b','j')
 #define token_definite TOKEN_H3('d','e','f')
 #define token_function TOKEN_H3('f','u','n')
@@ -161,11 +163,15 @@ typedef struct Arena {
 	size_t chunk;
 } Arena;
 
+/* First arena chunk. */
 void arena_init (Arena *arena, size_t capacity);
+/* A full chunk is left in place, since earlier allocations still point into it, and a new zeroed
+ * chunk takes over. Allocations are zeroed because callers rely on calloc'd memory. */
 void *arena_alloc (Arena *arena, size_t bytes);
 
 /* Process-wide arena (set by ally_init). */
 extern Arena *ally_arena;
+/* Bind the process arena. */
 void ally_init (Arena *arena);
 
 /* Error exits: ally_error prints an explicit message (e.g. "ally: undefined variable");
@@ -174,12 +180,19 @@ void ally_init (Arena *arena);
  * ally_error / ally_fail use the lexer cursor, or the position set by ally_locate;
  * *_at uses the given 1-based line and column. */
 extern const char *ally_source_name;
+/* Pin the next error to a source position instead of the lexer cursor. */
 void ally_locate (long line, long column);
+/* Restore the cursor after a failed lookahead. */
 void lexer_restore_index (long index);
+/* User-facing error at the current error position. */
 void ally_error (const char *message);
+/* User-facing error at a source position. */
 void ally_error_at (const char *message, long line, long column);
+/* Syntax error at the current error position. */
 void ally_fail (void);
+/* Syntax error at a source position. */
 void ally_fail_at (long line, long column);
+/* Internal error: print the message and exit. */
 void ally_fatal (const char *message);
 
 /* Source text as UTF-16 code units (KTD4). */
@@ -188,20 +201,59 @@ typedef struct Text {
 	size_t length;
 } Text;
 
+/* Decode UTF-8 into UTF-16. Invalid sequences become U+FFFD. */
 Text text_from_utf8 (Arena *arena, const unsigned char *bytes, size_t count);
+/* Drop leading and trailing whitespace. */
 Text text_trim (Text text);
+/* Encode UTF-16 as UTF-8, combining a surrogate pair into one scalar. An unpaired surrogate is written as its own 3-byte sequence. */
 size_t text_to_utf8 (Arena *arena, Text text, unsigned char **out);
+/* Copy UTF-16 units into the arena. */
 Text *text_make (const uint16_t *units, size_t length);
+/* ASCII C string as Text. */
 Text *text_ascii (const char *s);
+/* Concatenate two texts. */
 Text *text_concat (Text *a, Text *b);
+/* Whether text equals an ASCII C string. */
 int text_eq (Text *s, const char *ascii);
+/* Whether two texts have the same units. */
 int text_equal (Text *a, Text *b);
+/* Shortest round-trip decimal formatting matching JavaScript Number::toString(10). */
 Text *num_text (double d);
+/* A plain decimal literal as DEC64. Digits are kept exactly and rounded once, half away from zero. */
 int lexer_exact_number (long start, long end, int64_t *coef, int64_t *exponent);
+/* Whether the number spelled from start to end is an integer that fits an i64, stored to *value. */
 int lexer_integer_number (long start, long end, int64_t *value);
+/* Pack a non-negative coefficient and exponent into DEC64 with one rounding, half away from zero. */
 int dec_literal_pack (__int128 c, int64_t e, int64_t *coef, int64_t *exponent);
+/* Pack the shortest round-trip digits of a double, times 10^scale, like dec_literal_pack. */
 int dec_double_pack (double d, int64_t scale, int64_t *coef, int64_t *exponent);
+/* Compile-time DEC64 helpers in src/compile-decimal.c. Each call uses the same runtime the generated program links. */
+/* Pack a coefficient and exponent as the DEC64 word any_to_dec would store. */
+int64_t dec_fold_word (int64_t coef, int64_t exp);
+/* Rewrite a finite word so a whole number sits at exponent 0 when that fits. */
+int64_t dec_fold_norm (int64_t word);
+/* Fold +, -, *, /, % through the runtime operators. Unknown ops become nan. */
+int64_t dec_fold_bin (int64_t op, int64_t a, int64_t b);
+/* Fold a comparison. Ops 10..15 are <, <=, >, >=, ==, !=. */
+int dec_fold_cmp (int64_t op, int64_t a, int64_t b);
+/* Fold a * b / c, rounding once. */
+int64_t dec_fold_mul_div (int64_t a, int64_t b, int64_t c);
+/* Fold a * b + c, rounding once. */
+int64_t dec_fold_mul_add (int64_t a, int64_t b, int64_t c);
+/* Fold a * b - c, rounding once. */
+int64_t dec_fold_mul_sub (int64_t a, int64_t b, int64_t c);
+/* Fold a - b * c, rounding once. */
+int64_t dec_fold_sub_mul (int64_t a, int64_t b, int64_t c);
+/* Unpack a finite word into coefficient and exponent. Returns 0 for nan. */
+int dec_fold_coef (int64_t word, int64_t *coef, int64_t *exp);
+/* JavaScript ToInt32. */
 int32_t to_int32 (double d);
+
+/* Compile-time regex pattern helper. Returns 1 and a malloc'd bytecode, or 0 and an error string.
+ * Does not throw and does not allocate on the Ally GC heap. */
+int rex_compile (const uint16_t *pattern, size_t pattern_len, const uint16_t *flags, size_t flags_len, int64_t **code, size_t *code_len, int64_t *ncaptures, int64_t *nquant, int64_t *flag_bits, const char **error);
+/* Rewrite compiled bytecode and return the analysis metadata the interpreter uses. Lives in runtime.c. */
+int64_t *rex_prepare (int64_t **code_io, size_t *len_io, int64_t ncap, int64_t nquant, int64_t flags, size_t *meta_len);
 
 /* AST nodes and typed lists. */
 typedef struct Node Node;
@@ -257,6 +309,8 @@ struct Node {
 	int64_t stack;
 	int64_t frame_name; /* n when this scope's frame is the C stack array fn with no header, else 0 */
 	int64_t frame_keys; /* for such a frame, where its keys start within its slots */
+	int64_t extra_cap; /* properties the compiler sees being added after this object is built */
+	int heap_frame; /* a constructor frame allocated directly on the heap */
 	Node *frame;
 	Node *scope;
 	Node *superclass;
@@ -271,29 +325,48 @@ struct Node {
 };
 
 /* Lists */
+/* Empty node list. */
 NodeList *nodes_new (void);
+/* Append a node. */
 void nodes_push (NodeList *list, Node *node);
+/* Insert a node at the front. */
 void nodes_unshift (NodeList *list, Node *node);
+/* Node at index, or NULL when out of range. */
 Node *nodes_get (NodeList *list, long index);
+/* Replace the node at index. */
 void nodes_set (NodeList *list, long index, Node *node);
 
+/* Empty text list. */
 TextList *texts_new (void);
+/* Append a text. */
 void texts_push (TextList *list, Text *text);
+/* Concatenate every text in the list. */
 Text *texts_join (TextList *list);
 
 /* Nodes */
+/* Zeroed node. */
 Node *node_new (void);
+/* Shallow copy of a node. */
 Node *node_copy (Node *node);
+/* Node, or a syntax error when it is missing. */
 Node *node_req (Node *node);
+/* Child node list, or a syntax error. */
 NodeList *nodes_req (Node *node);
+/* Child text list, or a syntax error. */
 TextList *strs_req (Node *node);
+/* Child node at index. */
 Node *node_at (Node *node, long index);
 
 /* Node constructors for each child kind. */
+/* Node with no child. */
 Node *lexer_node_none (int64_t token, int64_t value, int64_t props);
+/* Node whose child is a number. */
 Node *lexer_node_num (int64_t token, int64_t value, int64_t props, double num);
+/* Node whose child is a string. */
 Node *lexer_node_str (int64_t token, int64_t value, int64_t props, Text *str);
+/* Node whose child is a node list. */
 Node *lexer_node_nodes (int64_t token, int64_t value, int64_t props, NodeList *nodes);
+/* Node whose child is a text list. */
 Node *lexer_node_strs (int64_t token, int64_t value, int64_t props, TextList *strs);
 
 /* Lexer state, shared with the parser and compiler. */
@@ -320,49 +393,87 @@ extern Loaded (*state_loader) (Text *spec, Text *from);
 /* Type helper methods, i.e str.charCodeAt(s, i): the runtime C function for a type keyword and
  * method name, or NULL when the type has no such method. */
 const char *type_method (int64_t type, Text *name);
+/* Runtime C function for a type keyword and property name, or NULL when the type has no such property. */
 const char *type_property (int64_t type, Text *name);
+/* Source spelling of a type keyword, such as dec or str. */
 const char *type_name (int64_t type);
 
 /* Pipeline entry points. */
+/* Parse the file, verify scopes, then check constant bindings. */
 Node *parse_program (int64_t value, Node *child);
+/* Walk the parsed program and emit C source. */
 Text *compile_program (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
 /* After compile_program: part `part` of the same program as `parts` C files built separately. */
 Text *compile_part (size_t part, size_t parts);
 
 /* Lexer functions. */
+/* Move the cursor to an absolute index and keep line and column in step. */
 double lexer_jump (double value);
+/* Advance one unit. */
 double lexer_move (double value);
+/* Step back one unit. */
 double lexer_back (double value);
+/* Read the unit at value into state_token. Once a read passes the end, state_token stays 0. */
 double lexer_code (double value);
+/* Look ahead value units and store the result in state_token. */
 double lexer_char (double value);
+/* Last unit stored by lexer_char or lexer_code. */
 double lexer_scan (void);
+/* Unit at the cursor plus value, without moving. */
 double lexer_look (double value);
+/* Hash step, with ToInt32 for the << operands. */
 double lexer_hash (double value, double index);
+/* Source slice from value to index, swapping the ends if needed. */
 Text *lexer_subs (double value, double index);
+/* Decimal digit. */
 double lexer_numb (double value);
+/* Identifier unit: letter, underscore, or a unit above 127. */
 double lexer_word (double value);
+/* Operator punctuation. */
 double lexer_sign (double value);
+/* Node pushed back by the parser, or NULL. */
 Node *lexer_next_get (void);
+/* Push a node back for the next parse_peek. */
 Node *lexer_next_set (Node *value);
+/* Start lexing a source text. */
 void lexer_open (Text *value);
+/* Skip units at or below space. Returns 10 when a newline was skipped. */
 double lexer_whitespace (double value);
+/* Skip a line comment or a block comment. */
 double lexer_comment (double value);
+/* Number literal: decimal, hex, binary, or octal. */
 double lexer_number (double value);
+/* Octal digits. */
 double lexer_octal (double value);
+/* Binary digits after 0b. */
 double lexer_binary (double value, double index);
+/* Decimal digits, optional fraction, separators, and exponent. */
 double lexer_decimal (double value, double index);
+/* Hex digits after # or 0x. */
 double lexer_hexadecimal (double value);
+/* Scan `#/pattern/flags`. The cursor is on `#` and the next unit is `/`. */
+Text *lexer_regex (Text **flags);
+/* String or template body, collecting pieces and escape rewrites. */
 double lexer_template (double value, double index, TextList *props);
+/* Hash an identifier or keyword as it is scanned. */
 double lexer_identity (double value, double index, double props);
+/* Hash an operator, stopping at the longest token the table knows. */
 double lexer_operator (double value, double index, double props);
 
 /* Token classification functions. */
+/* Binding strength of a token. */
 double token_priority (int64_t value);
+/* Right associative operators: a = b = c is a = (b = c). */
 int token_rightward (int64_t value);
+/* Classify a hashed name as a type, literal, keyword, operator, or identifier. */
 int64_t token_identity (int64_t value);
+/* Map is, or, not, and and onto the operator they stand for. */
 int64_t token_identify (int64_t value);
+/* Whether value is . or ?. */
 int64_t token_property (int64_t value);
+/* Operator arity: 0 prefix, 1 postfix, 2 infix. */
 int64_t token_argument (int64_t value);
+/* Whether value is an assignment operator. */
 int token_assignee (int64_t value);
 
 #endif /* SHARED_H */

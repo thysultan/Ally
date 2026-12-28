@@ -1,6 +1,9 @@
 // the same program with the random values and cumulative probabilities as flt (64-bit floats) and the counters
 // and generator state as int (64-bit integers)
 import sys as {console}
+import performance as performance
+
+dec benchStart = performance.now()
 
 int N = 250000
 int WIDTH = 60
@@ -67,3 +70,5 @@ console.print('>TWO IUB ambiguity codes')
 randomFasta(iubChars, iubProbs, 3 * N)
 console.print('>THREE Homo sapiens frequency')
 randomFasta(sapChars, sapProbs, 5 * N)
+
+console.print('clbg-elapsed-ms', performance.now() - benchStart)

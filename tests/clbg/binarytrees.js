@@ -1,3 +1,5 @@
+const benchStart = performance.now()
+
 const N = 14
 
 function bottomUp (depth) {
@@ -21,3 +23,5 @@ for (let depth = 4; depth <= maxDepth; depth += 2) {
 	console.log(iterations + '\t trees of depth ' + depth + '\t check: ' + sum)
 }
 console.log('long lived tree of depth ' + maxDepth + '\t check: ' + check(longLived))
+
+console.log('clbg-elapsed-ms', performance.now() - benchStart)

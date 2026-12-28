@@ -5,7 +5,7 @@ Pronounced L-I, Ally is a static programming language with semi-optional types. 
 ## Reserved
 
 ```
-dec, int, flt, str, obj, def, fun, var, nil,
+dec, int, flt, str, rex, obj, def, fun, var, nil,
 true, false, null,
 import, export, as,
 continue, break, return, throw, keyof, typeof, sizeof, instanceof,
@@ -139,6 +139,61 @@ String concatenation uses `+`.
 
 ```
 str a = 'Hello' + ' ' + 'World'
+```
+
+## Regex
+
+A regex literal is `#/pattern/flag`. `#` followed by hex digits stays a hex number, and `/` stays division. An unescaped `/` closes the pattern only outside a character class. `\/` is a slash in the pattern, and a `/` inside `[...]` stays in the pattern. `#//` is an empty pattern.
+
+```
+import sys as {console}
+
+rex re = #/ell/i
+console.print(typeof #/ell/)           // 'object'
+console.print(#0366d6)                 // 222934
+console.print(#/a\/b/)                 // {source:a\/b,flags:}
+```
+
+The type keyword is `rex`. Each evaluation of a regex literal creates an object with the properties `source` and `flags`, and `typeof` returns `'object'`. A missing property returns `null`. `==` compares regex objects by identity, and `===` compares their properties deeply. Matching uses the pattern and flags compiled from the original literal. `rex` cannot be used as a name.
+
+```
+import sys as {console}
+
+console.print(#/ell/)                  // {source:ell,flags:}
+console.print(#/ell/i)                 // {source:ell,flags:i}
+console.print((#/ell/).source)         // ell
+console.print((#/a/i).flags)           // i
+console.print((#/ell/).missing)        // null
+```
+
+The pattern language follows ECMA-262 with Unicode mode off. Matching uses UTF-16 code units. The first-slice flags are `g`, `i`, `m`, and `s`. `i` folds case without Unicode mode. `m` changes `^` and `$`. `s` lets `.` match line terminators. `g` makes `str.replace` replace every match. `rex.test`, `str.search`, and `str.split` ignore `g`.
+
+```
+import sys as {console}
+
+console.print(rex.test(#/ell/, 'hello'))                 // true
+console.print(rex.test(#/z/, 'hello'))                   // false
+console.print(str.search('hello', #/l/))                 // 2
+console.print(str.search('hello', #/z/))                 // -1
+console.print(str.replace('a-b-c', #/-/g, '+'))          // a+b+c
+console.print(str.replace('a-b-c', #/-/, '+'))           // a+b-c
+console.print(str.split('a1b2', #/(\d)/))                // [a,1,b,2,]
+console.print(str.replace('ab', #/(a)/, '$1$&'))         // aab
+console.print(str.replace('a$b', '$', '-'))              // a-b
+```
+
+A regex replacement follows JavaScript `$`, `$&`, `` $` ``, `$'`, and `$n`. A string needle keeps `$` as a literal. `str.replaceAll` with a regex replaces every match whether or not the regex has `g`. Each call starts at the beginning of the subject. There is no `lastIndex`. A bad argument returns `null`. `str.split` with a missing separator still returns one piece.
+
+An unterminated literal, a line break in the pattern, an invalid pattern, an unknown or duplicate flag, a named group, `$<...>` in a string-literal regex replacement, and Annex B legacy octal are compile errors. A nested-quantifier match that exceeds 100000 backtrack steps or a backtrack stack of 16384 throws `regex match step limit exceeded`, which `try` / `catch` can catch.
+
+```
+import sys as {console}
+
+try {
+	console.print(rex.test(#/(a+)+b/, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'))
+} catch err {
+	console.print(err)                   // regex match step limit exceeded
+}
 ```
 
 ## Control
@@ -311,6 +366,7 @@ definition - types, denoted as 'def'
 function - functions, denoted as 'fun'
 object - objects, denoted as 'obj'
 array - arrays, also denoted as 'obj'
+regex - regular expressions, denoted as 'rex'
 ```
 
 In the form of examples this includes.
@@ -326,6 +382,7 @@ nil flag = true
 
 obj object = {dec len = 0, str text = ''}
 str string = 'hello'
+rex pattern = #/ell/i
 
 obj array = ['hello']
 obj array = ['hello', 'world']

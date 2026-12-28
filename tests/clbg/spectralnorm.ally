@@ -1,5 +1,8 @@
 import sys as {console}
 import math as math
+import performance as performance
+
+dec benchStart = performance.now()
 
 dec N = 1000
 
@@ -53,3 +56,5 @@ fun main {
 }
 
 main()
+
+console.print('clbg-elapsed-ms', performance.now() - benchStart)

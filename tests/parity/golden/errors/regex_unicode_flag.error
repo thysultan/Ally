@@ -1,0 +1,2 @@
+exit 1
+tests/parity/errors/regex_unicode_flag.ally:1:5: ally: invalid regular expression flag

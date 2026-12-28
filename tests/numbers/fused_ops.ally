@@ -1,0 +1,15 @@
+import sys as {console}
+
+// fused multiply-divide and multiply-add round once, matching the DEC64 reference
+dec maxint = 36028797018963967
+console.print(maxint * maxint / maxint)
+console.print(maxint * maxint + -12980742146337068e17)
+console.print(2 * 3 + 4)
+console.print(6 * 7 / 3)
+console.print(1.25 * 8 / 2)
+dec x = 10
+x += 1.25 * 8
+console.print(x)
+x -= 1.25 * 8
+console.print(x)
+console.print(10 - 1.25 * 8)

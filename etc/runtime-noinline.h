@@ -1,6 +1,6 @@
 // Generated code includes this before code that runs once, such as the top level of a program outside
 // its loops: the fast paths there become calls to their out-of-line copies, which cc compiles far faster
-// than the inlined code. hot.h switches back. It has no include guard, since it is included repeatedly.
+// than the inlined code. runtime-inline.h switches back. It has no include guard, since it is included repeatedly.
 #define num_add(a, b, sign) num_add_cold(a, b, sign)
 #define num_cmp(a, b) num_cmp_cold(a, b)
 #define val_order(a, b) val_order_cold(a, b)

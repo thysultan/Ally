@@ -1,3 +1,5 @@
+const benchStart = performance.now()
+
 const PI = Math.PI
 const SOLAR_MASS = 4 * PI * PI
 const DAYS_PER_YEAR = 365.24
@@ -65,3 +67,5 @@ offsetMomentum()
 console.log(energy().toFixed(9))
 for (let n = 0; n < N; n++) advance(0.01)
 console.log(energy().toFixed(9))
+
+console.log('clbg-elapsed-ms', performance.now() - benchStart)

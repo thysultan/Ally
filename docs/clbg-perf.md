@@ -2,6 +2,8 @@
 
 Measured 2026-12-27 on Apple M1 Pro, macOS, Apple clang 21.0.0, Node v26.11.1.
 
+These historical measurements include whole-process time. The current `tests/clbg.mjs` reports the time each program measures internally with `performance.now()`.
+
 Ally builds used the most aggressive driver setting: `ally -O3 --lto`. Each binary was launched once and that launch was discarded. The time below is the best wall time of the next three runs, in milliseconds. Node ran the matching `tests/clbg/<name>.js` with the same discard and best-of-three rule. A `_flt` or `_int` port is compared with the same Node program as the decimal port.
 
 Problem sizes are the ones in `tests/clbg`: binarytrees N=14, fannkuch N=10, fasta N=250000, mandelbrot N=1000, nbody N=1000000, spectralnorm N=1000.

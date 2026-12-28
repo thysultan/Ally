@@ -8,7 +8,7 @@ bits  7..0  exponent
 value       coefficient × 10^exponent
 ```
 
-Unpacking the coefficient is an arithmetic shift. The integer `7` is coefficient `7` and exponent `0`, so the stored word is `7 << 8`.
+Unpacking the coefficient is an arithmetic shift. The integer `7` is coefficient `7` and exponent `0`, so the stored word is `7 << 8`. A compile-time constant whose value is an integer that fits the coefficient is stored at exponent `0`, so `1e2` is coefficient `100`. When two compile-time constants meet, the compiler folds that operation to the result word.
 
 Equal-exponent arithmetic is the cheap DEC64 case: the two numbers already share the same `10^e` scale, so the CPU can treat the coefficients as ordinary integers.
 
@@ -76,6 +76,22 @@ While values stay whole numbers inside 56 bits, DEC64 arithmetic is integer arit
 Multiply of two fractions multiplies the coefficients, adds the exponents, then packs. Division almost always scales, divides, and rounds.
 
 The cheap path is same-scale integer work. The expensive path is different scales, powers of ten, and rounding.
+
+## Fused multiply-divide and multiply-add
+
+A multiply whose product is used immediately by a divide, add, or subtract can keep that product unrounded and round once. The compiler emits that form for `(a * b) / c`, `a * b + c`, `a * b - c`, `a - b * c`, and for `+=` or `-=` when the right side is a multiply. The runtime calls are `any_mul_div`, `any_mul_add`, `any_mul_sub`, and `any_sub_mul`.
+
+Separate multiply, divide, and add stay on the paths above. Those operations already match the GitHub separate results, and a lone multiply, divide, or add stays on the faster separate path.
+
+The fused value can differ from the separately rounded value, because the product is not packed before the next operation. With `maxint` equal to `36028797018963967`:
+
+```
+maxint * maxint / maxint
+```
+
+prints `36028797018963967` when the product stays unrounded, and `36028797018963966` when the product is packed first. Both results use the same tie rule: nearest value, ties away from zero.
+
+The fused multiply-add keeps an exact 128-bit sum when the aligned product and addend fit. A sum outside that range uses the GitHub alignment path, which drops digits with a sticky remainder and then rounds once. A fused call whose operand is not a decimal number uses the separate operations.
 
 ## Why mixed fractional kernels stay on the slow path
 

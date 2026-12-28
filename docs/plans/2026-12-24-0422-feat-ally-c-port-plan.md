@@ -106,7 +106,7 @@ These were identified while planning self-hosting. They are not part of this por
 - **KTD7. Memory is one arena.** A single allocation of a few hundred MB holds all nodes, strings, and arrays. Nothing is freed. The generated program has its own fixed 64 MB heap, which stays as it is. Governs R6.
 - **KTD8. Number output matches JavaScript's `String(number)`.** Wherever the compiler turns a number into text (`lexer_number`, literal emission, and any `String()` or `+` on a number), the C version must print the same digits. The gate includes fixtures with fractions, large values, and exponents. Governs R1.
 - **KTD9. `build/allyc` does the whole build.** `allyc` compiles and then calls `cc`, so it needs no Node process. `ally.mjs` stays as a Node convenience wrapper that calls `allyc`, and `tests/run.mjs` still imports `build` from it. Governs R4, R7.
-- **KTD10. The C source lives in `c/`.** The layout is `c/Makefile`, `c/ally.h` for shared types and the tagged value, `c/lexer.c`, `c/parser.c`, `c/compiler.c`, and `c/main.c`. Governs R5.
+- **KTD10. The C source lives in `c/`.** The layout is `c/Makefile`, `c/ally.h` for shared types and the tagged value, `c/lexer.c`, `c/parser.c`, `c/compile.c`, and `c/main.c`. Governs R5.
 - **KTD11. Errors exit through one handler.** The JavaScript reports errors by throwing: `parse_report` throws a `SyntaxError`, and malformed input can also raise a JavaScript `TypeError` (for example `var x =`), which `build()` reports as `ally: syntax error in <file>`. The C port uses `setjmp`/`longjmp` to a single handler in `main.c`. That handler prints `ally: <message>` for parser errors and `ally: syntax error in <file>` for any other failure, then exits 1. Field reads on nodes that may be null go through a checked accessor that takes the same path, so no input segfaults. Governs R9.
 
 ---
@@ -121,7 +121,7 @@ These were identified while planning self-hosting. They are not part of this por
 | U2 | C skeleton, build, and arena | `c/Makefile`, `c/ally.h`, `c/main.c` | U1 |
 | U3 | Lexer in C | `c/lexer.c`, `c/ally.h` | U2 |
 | U4 | Parser in C | `c/parser.c`, `c/ally.h` | U3 |
-| U5 | Compiler in C | `c/compiler.c` | U4 |
+| U5 | Compiler in C | `c/compile.c` | U4 |
 | U6 | Driver and error parity | `c/main.c`, `ally.mjs` | U5 |
 | U7 | Cutover and clean build | `package.json`, `ally.mjs`, `README.md` (not edited) | U6 |
 
@@ -190,7 +190,7 @@ These were identified while planning self-hosting. They are not part of this por
 - **Goal:** The C compiler writes byte-identical C output for every golden fixture.
 - **Requirements:** R1, R6.
 - **Dependencies:** U4.
-- **Files:** `c/compiler.c` (create).
+- **Files:** `c/compile.c` (create).
 - **Approach:** Port `Compiler.js`. Output is built with the growable string buffer. Number-to-text follows KTD8. The `compile_*` functions keep their JavaScript names and their order of output, since the golden file records that order. Known defects are ported unchanged (KTD6).
 - **Patterns to follow:** the emitted-string shape of `src/Compiler.js`, including the `i64` register and `sizeof` patterns.
 - **Test scenarios:**

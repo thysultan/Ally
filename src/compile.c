@@ -1,6 +1,7 @@
-#include <ctype.h>
-#include <stdlib.h>
 /* Code generator: walks the parsed AST and emits C source text. */
+#include <ctype.h>
+#include <stdarg.h>
+#include <stdlib.h>
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
@@ -17,6 +18,7 @@ typedef struct Buf {
 	size_t capacity;
 } Buf;
 
+/* Empty growable text buffer. */
 static Buf buf_new (void) {
 	Buf buf = {NULL, 0, 0};
 	return buf;
@@ -34,12 +36,14 @@ static void put_room (Buf *buf, size_t extra) {
 	buf->capacity = next;
 }
 
+/* Append ASCII C source to a buffer, widening each byte to a UTF-16 unit. */
 static void put (Buf *buf, const char *s) {
 	size_t count = strlen(s);
 	put_room(buf, count);
 	for (size_t i = 0; i < count; i++) buf->units[buf->length++] = (unsigned char)s[i];
 }
 
+/* Append UTF-16 text to a buffer. */
 static void put_text (Buf *buf, Text *text) {
 	if (!text || !text->length) return;
 	put_room(buf, text->length);
@@ -47,12 +51,14 @@ static void put_text (Buf *buf, Text *text) {
 	buf->length += text->length;
 }
 
+/* Append a signed 64-bit integer in decimal. */
 static void put_i64 (Buf *buf, int64_t n) {
 	char s[32];
 	snprintf(s, sizeof s, "%" PRId64, n);
 	put(buf, s);
 }
 
+/* Turn a finished buffer into an arena Text, shrinking unused capacity. */
 static Text *finish (Buf *buf) {
 	Text *text = arena_alloc(ally_arena, sizeof(Text));
 	if (!buf->units) {
@@ -67,6 +73,7 @@ static Text *finish (Buf *buf) {
 	return text;
 }
 
+/* The larger of two 64-bit integers. */
 static int64_t max_i64 (int64_t a, int64_t b) {
 	return a > b ? a : b;
 }
@@ -81,77 +88,151 @@ static int64_t state_after = 0;
 
 /* ------------------------------------------------------------------ forward declarations */
 
+/* Compile one AST node by its token, or empty text when the node is missing. */
 static Text *compile_dispatch (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+/* Compile a statement by its kind: branches, loops, jumps, try, import and export. */
 static Text *compile_statement (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+/* Compile an expression: fold a constant, compile an operator, children, or a destructure. */
 static Text *compile_expression (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+/* Compile a subroutine node as its children. */
 static Text *compile_subroutine (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+/* Compile a membership node as its children, using the child count as the length. */
 static Text *compile_membership (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+/* Compile an identifier: load it, store it, or close a `self` value. */
 static Text *compile_identifier (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+/* Leave in pax the address of an identifier's slot. */
 static Text *compile_identifier_prologue (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+/* Store rax into that slot, or load the slot into rax. */
 static Text *compile_identifier_epilogue (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+/* Walk the frame chain until pax is the frame that holds the identifier. */
 static Text *compile_identifier_iterator (Node *child);
+/* Store rax into an iterable or rest slot of the identifier. */
 static Text *compile_identifier_iterable (Node *child, int64_t index);
+/* Write rax into the object field named by the identifier. */
 static Text *compile_identifier_property (Node *child, Node *target);
+/* Emit a number, string, regex, function, or constant into rax. */
 static Text *compile_literal (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+/* Pack a double as a decimal value in rax, or null when it cannot be packed. */
 static Text *compile_literal_number (int64_t value, double child);
+/* Load an interned string object into rax. */
 static Text *compile_literal_string (Text *child);
+/* Load an interned regex object into rax, with its source and flags. */
+static Text *compile_literal_regex (Node *child);
+/* Emit a property-key string into rax. */
 static Text *compile_key (Text *name);
+/* Build a function object for a compiled body and leave it in rax. */
 static Text *compile_function (Node *child, int64_t index);
+/* Emit the C body of a function, wrapping generators, async functions and raw entries. */
 static Text *compile_function_iterator (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index, int64_t name);
+/* Compile a block, object, array or environment, sealing a fixed-shape literal when it can. */
 static Text *compile_children (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+/* Allocate or reuse a frame before compiling a node's children. */
 static Text *compile_children_prologue (int64_t value, Node *child, int64_t stack, int64_t index);
+/* Close a frame and leave its value in rax. */
 static Text *compile_children_epilogue (int64_t value, Node *child);
+/* Compile each child, taking a fast suffix when the block is a loop body. */
 static Text *compile_children_iterator (int64_t value, Node *child, int64_t stack);
+/* Compile one child as a parameter, array element, object entry, or ordinary node. */
 static Text *compile_children_dispatch (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+/* Whether a value cannot be a promise, so an await of it need not suspend. */
 static int never_promise (Node *node);
+/* Whether the tree awaits a value that may be a promise. Nested functions are skipped when asked. */
 static int suspends_in (Node *node, int skip_functions);
+/* Whether this function, or this tree, can suspend at an await. */
 static int node_suspends (Node *node);
+/* Record which functions suspend and which bindings may hold a promise. */
 static void await_analyze (Node *program);
+/* Whether the tree yields. Nested functions are skipped when asked. */
 static int yields_in (Node *node, int skip_functions);
+/* Whether this function yields. */
 static int node_yields (Node *node);
+/* Whether something in the tree may keep a pointer to an enclosing frame. */
 static int frame_escapes (Node *node);
+/* Whether this block or function can keep its frame on the C stack. */
 static int frame_on_stack (int64_t kind, Node *child);
+/* Allocate a frame on the C stack or the heap and point rbp and art at it. */
 static Text *compile_children_allocate (int64_t value, Node *child, int64_t index, int on_stack);
+/* Point rsp at an existing membership argument area instead of allocating one. */
 static Text *compile_children_relocate (int64_t value, int64_t stack, int64_t index);
+/* Compile an assignment or loop binding, including a destructuring pattern. */
 static Text *compile_destruct (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+/* Bind each name of a destructuring pattern from the object in rax. */
 static Text *compile_destruct_iterator (int64_t value, Node *child, int64_t stack);
+/* Bind one destructuring entry, including a rest name. */
 static Text *compile_destruct_dispatch (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+/* Compile an operator expression, taking a typed or fused path when it fits. */
 static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+/* Finish an operator: compile a remaining operand or property key when needed, then apply it. */
 static Text *compile_operator_epilogue (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+/* Apply an operator to the values already in rbx and rax, or leave a store address in pax. */
 static Text *compile_operator_dispatch (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+/* Spread a rest argument, object entries, or array elements into the current frame. */
 static Text *compile_operator_iterable (int64_t value, int64_t index);
+/* Build a range value, and in a case also test that range against the switch value. */
 static Text *compile_operator_generate (Node *frame);
+/* Emit the property name of an access into rax, or empty text when the key is computed. */
 static Text *compile_operator_property (Node *child);
+/* Run an else branch when the matching if did not run. */
 static Text *compile_else (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+/* Compile an if, setting zfg from the condition and running the else when it is false. */
 static Text *compile_if (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+/* Compile a switch: evaluate the value, then the cases, and leave null if none matched. */
 static Text *compile_switch (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+/* Match one case, run its body when it matches, then the following case. */
 static Text *compile_case (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+/* Walk a generated range and mark the switch matched when an element equals the switch value. */
 static Text *compile_range (void);
+/* Compile a do loop, nesting it so an outer versioned loop does not jump back into its fast copy. */
 static Text *compile_do (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+/* Compile a while loop, with a fast copy and a versioned copy when each fits. */
 static Text *compile_while (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+/* Compile a for loop, with a fast copy and a versioned copy when each fits. */
 static Text *compile_for (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+/* Declare loop registers and run a C-style for header's initializers. */
 static Text *compile_for_prologue (int64_t value, Node *child, Node *frame, int64_t stack);
+/* Run one for iteration: the condition, the body, and the step. */
 static Text *compile_for_epilogue (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+/* Evaluate a for condition and break when it is false. */
 static Text *compile_for_condition (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+/* Compile the step of a C-style for, if the head has one. */
 static Text *compile_for_iteration (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+/* Compile an optional break value, then break. */
 static Text *compile_break (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+/* Compile an optional continue value, then continue. */
 static Text *compile_continue (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+/* Compile a return value and return it, or jump to the inline-call exit. */
 static Text *compile_return (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+/* Compile a throw value and raise it. */
 static Text *compile_throw (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+/* Compile a try with setjmp, then its catch or finally, and rethrow or return as needed. */
 static Text *compile_try (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+/* Bind the thrown value when the try failed, then run the catch body. */
 static Text *compile_catch (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+/* Store the thrown value in the catch binding, using a default when the throw is null. */
 static Text *compile_catch_binding (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+/* Run a catch body, or only when its guard is true, and clear the throw flag. */
 static Text *compile_catch_body (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
+/* Compile the two parts of a finally clause. */
 static Text *compile_finally (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+/* Load a module and bind the imported names. */
 static Text *compile_imports (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+/* Bind one imported name, or each named import, from the module in pbx. */
 static Text *compile_imports_binding (int64_t value, Node *child, Node *frame, int64_t stack);
+/* Evaluate an export and store it when pbx names a slot. */
 static Text *compile_export (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
+/* Assemble one C file: runtime, strings, regexes, functions and main. */
 static Text *compile_assemble (Text *body);
+/* Whether token appears anywhere in the tree. */
 static int frame_has (Node *node, int64_t token);
+/* Whether a flt variable is a field of an object frame, so it holds a boxed value. */
 static int flt_in_object (Node *child, Node *frame);
+/* Whether an expression is a flt value: a flt name, a cast, sqrt, or arithmetic that includes one. */
 static int is_flt_expr (Node *n);
+/* Compile the trailing statements of a block as a guarded fast copy in front of the general copy. */
 static Text *compile_fast_block (int64_t value, NodeList *entries, size_t start, Node *frame, int64_t stack);
+/* The first of the trailing statements a fast block takes, or the count when none are worth it. */
 static size_t fast_suffix (NodeList *entries, Node *frame);
+/* Whether a statement is x = a[i] with x a local, a another variable, and i an int. */
 static int vl_prefix (Node *n);
 /* while generating the fast copy of a versioned loop where its iteration has written nothing yet, the
    label number that restarts the iteration in the general copy; else -1 */
@@ -160,7 +241,12 @@ static int64_t vl_exit = -1;
 static Buf vl_loads;
 static Node *vl_body, *vl_loop;
 static int64_t vl_body_exit = -1;
+/* Whether the loop being versioned never assigns this variable. */
 static int vl_invariant (Node *n);
+/* while generating the copy of a versioned loop that takes every cached shape */
+static int vl_poly, vl_poly_arrays, vl_npoly_arrays;
+static Text *vl_poly_array[16];
+static Buf vl_poly_ready;
 
 /* functions whose parameters are all flt and whose body is one return of arithmetic on them get a typed
    C twin, funN_f, taking and returning double; calls to the global they are bound to use it directly */
@@ -182,9 +268,15 @@ static Node *lit_seal;
 static int64_t lit_cap;
 /* how many loops of the function being compiled enclose the code being compiled */
 static int loop_nest;
+/* dictionary entry whose temporary pair array can live on the C stack */
+static Node *dict_pair_node;
+/* Whether an object literal always has the same keys, so its shape can be interned once. */
 static int lit_sealable (Node *lit);
+/* The name of an object-literal entry `name: value`, or NULL for any other entry. */
 static Text *lit_entry_name (Node *e);
+/* Whether a sealed literal's entry holds its value as raw f64 bits. */
 static int lit_raw_entry (NodeList *operands);
+/* Whether this block or function can keep its frame on the C stack. */
 static int frame_on_stack (int64_t kind, Node *child);
 
 /* A function whose parameters are plain names, some of them flt or int, gets a second entry, funN_r,
@@ -204,30 +296,48 @@ static Node *inline_fn;
 static int64_t inline_slot, inline_label = -1;
 static Node *inline_active[16];
 static int inline_depth;
+/* Whether a function can take a raw entry: plain parameters, some of them flt or int. */
 static int direct_ok (Node *fn);
+/* Convert an argument to the raw bits or integer a parameter of that kind would store. */
 static Text *direct_arg (int64_t value, Node *arg, int64_t kind, Node *frame, int64_t stack, int64_t index);
+/* Analyze bindings, shapes and which functions can be inlined. */
 static void bind_analyze (Node *program);
+/* The reserved index of a function literal, or -1 when it has none. */
 static int64_t fun_lookup (Node *fn);
+/* Whether an identifier is a local of the function currently being inlined. */
 static int inline_local (Node *id);
+/* The function a stable name holds, or NULL. */
 static Node *stable_callee (Node *callee);
+/* The function this call holds: a stable name, or a top-level name before its next store. */
 static Node *known_callee (Node *callee);
+/* Whether this call site is known to run after the callee's store. */
 static int call_ready (Node *id);
+/* Whether a method read on this receiver still holds the function from its object literal. */
 static int method_fixed (Node *recv, Node *key);
+/* Fold a constant expression to C text, or NULL when it is not constant. */
 static Text *prim_fold (Node *n);
+/* The field index of a key on an object of known shape, or -1. */
 static int shape_index (Node *obj, Text *key);
+/* Mark a binding as already stored, so later reads of a constant can fold. */
 static void prim_mark (Node *id);
+/* Record the object shape each binding and array element still holds. */
 static void shape_analyze (Node *program);
+/* Whether a call of this function with these arguments can be inlined. */
 static int inline_call_ok (Node *fn, Node *args);
+/* How many argument-area slots the inlined body needs. */
 static int64_t inline_stack_need (Node *n, int64_t need);
 /* the operands of an operator whose value is discarded (a statement other than the last of its block,
    or any statement of a loop body, whose value the loop does not produce), and the loop body compiling */
 static NodeList *discarded_op;
 static Node *loop_body;
 
+/* Remember an operator whose value is discarded, so its assignment need not produce rax. */
 static void discard (Node *n) {
 	if (n && n->token == token_expression && n->value == token_operator && n->child_kind == CHILD_NODES) discarded_op = n->child.nodes;
 }
+/* The returned expression when a function qualifies for a typed twin, else NULL. */
 static Node *typed_body (Node *fn);
+/* Emit funN_f, the double twin of a typed function. */
 static Text *compile_typed (Node *fn, Node *expr, int64_t name);
 
 /* ------------------------------------------------------------------ program and dispatch */
@@ -242,6 +352,7 @@ static Text *predict_name[PREDICT_KEYS];
 static int64_t predict_pos[PREDICT_KEYS];
 static int predict_n;
 
+/* Record each object-literal key's field index, or -1 when literals disagree. */
 static void predict_collect (Node *n) {
 	if (!n) return;
 	if (n->token == token_subroutine && n->types == token_subroutine && !n->frame_name && n->child_kind == CHILD_NODES && n->child.nodes) {
@@ -263,16 +374,23 @@ static void predict_collect (Node *n) {
 	if (n->child_kind == CHILD_NODES && n->child.nodes) for (size_t i = 0; i < n->child.nodes->length; i++) predict_collect(n->child.nodes->items[i]);
 }
 
+/* The predicted field index of a key, or -1 when there is none. */
 static int64_t predict_key (Text *name) {
 	for (int k = 0; k < predict_n; k++) if (text_equal(predict_name[k], name)) return predict_pos[k];
 	return -1;
 }
 
 static int cf_plain_fallback;
+static Node *cp_partial_program;
+static size_t cp_partial_start, cp_partial_end;
+/* 1 when the whole program can take the certified float path. A partial region may still be recorded. */
 static int cf_program_ready (Node *program);
+/* If a certified while starts here, emit it and the ifs that consume its results, and return how many entries were taken, or 0. */
 static size_t cf_region (Buf *buf, NodeList *entries, size_t at, Node *block, int64_t value, int64_t stack, int in_loop);
+/* Whether a while uses ordered number comparisons and only updates decimal locals. */
 static int cf_while_ok (Node *n);
 
+/* Analyze the program, compile its body, wrap it when the certified path fits, and assemble the C file. */
 Text *compile_program (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	(void)frame;
 	predict_collect(child);
@@ -296,6 +414,7 @@ Text *compile_program (int64_t value, Node *child, Node *frame, int64_t stack, i
 	return compile_assemble(body);
 }
 
+/* Compile one AST node by its token, or empty text when the node is missing. */
 static Text *compile_dispatch (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	if (!child) return text_ascii("");
 	switch (child->token) {
@@ -319,13 +438,13 @@ static Text *compile_dispatch (int64_t value, Node *child, Node *frame, int64_t 
 }
 
 /* How many function bodies and loops enclose the code being compiled. Code outside both is the top
-   level of the program, which runs once, so main compiles it with the fast paths as calls (cold.h). */
+   level of the program, which runs once, so main compiles it with the fast paths as calls (runtime-noinline.h). */
 static int64_t state_function_depth;
 static int64_t state_loop_depth;
 
 typedef Text *(*LoopCompiler) (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
 
-/* A loop at the top level runs many times, so it switches back to the inlined fast paths (hot.h) */
+/* A loop at the top level runs many times, so it switches back to the inlined fast paths (runtime-inline.h) */
 static Text *compile_loop (LoopCompiler loop, int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	int top = !state_function_depth && !state_loop_depth;
 	state_loop_depth++;
@@ -333,12 +452,13 @@ static Text *compile_loop (LoopCompiler loop, int64_t value, NodeList *child, No
 	state_loop_depth--;
 	if (!top) return text;
 	Buf buf = buf_new();
-	put(&buf, "\n#include \"hot.h\"\n");
+	put(&buf, "\n#include \"runtime-inline.h\"\n");
 	put_text(&buf, text);
-	put(&buf, "\n#include \"cold.h\"\n");
+	put(&buf, "\n#include \"runtime-noinline.h\"\n");
 	return finish(&buf);
 }
 
+/* Compile a statement by its kind: branches, loops, jumps, try, import and export. */
 static Text *compile_statement (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	switch (value) {
 		case token_else: return compile_else(value, nodes_get(child, 0), frame, stack, index);
@@ -361,6 +481,7 @@ static Text *compile_statement (int64_t value, NodeList *child, Node *frame, int
 	}
 }
 
+/* Compile an expression: fold a constant, compile an operator, children, or a destructure. */
 static Text *compile_expression (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	switch (value) {
 		case token_operator: {
@@ -385,11 +506,13 @@ static Text *compile_expression (int64_t value, Node *child, Node *frame, int64_
 	}
 }
 
+/* Compile a subroutine node as its children. */
 static Text *compile_subroutine (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	(void)index;
 	return compile_children(value, child, frame, stack, child->count);
 }
 
+/* Compile a membership node as its children, using the child count as the length. */
 static Text *compile_membership (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	(void)index;
 	int64_t length = (int64_t)nodes_req(child)->length;
@@ -399,6 +522,7 @@ static Text *compile_membership (int64_t value, Node *child, Node *frame, int64_
 
 /* ------------------------------------------------------------------ identifier */
 
+/* Compile an identifier: load it, store it, or close a `self` value. */
 static Text *compile_identifier (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	if (child->self) {
 		Buf buf = buf_new();
@@ -425,6 +549,7 @@ static Text *compile_identifier (int64_t value, Node *child, Node *frame, int64_
 	return finish(&buf);
 }
 
+/* Leave in pax the address of an identifier's slot. */
 static Text *compile_identifier_prologue (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	(void)value; (void)stack;
 	if (inline_local(child)) {
@@ -500,6 +625,7 @@ static int64_t ident_global_slot (Node *child, Node *frame) {
 	return child->value;
 }
 
+/* Store rax into that slot, or load the slot into rax. */
 static Text *compile_identifier_epilogue (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	(void)stack;
 	if (child->types) {
@@ -526,6 +652,7 @@ static Text *compile_identifier_epilogue (int64_t value, Node *child, Node *fram
 	return text_ascii("rax=*pax;");
 }
 
+/* Walk the frame chain until pax is the frame that holds the identifier. */
 static Text *compile_identifier_iterator (Node *child) {
 	int64_t hops = 0;
 	if (!child->types && child->target) {
@@ -542,6 +669,7 @@ static Text *compile_identifier_iterator (Node *child) {
 	return finish(&buf);
 }
 
+/* Store rax into an iterable or rest slot of the identifier. */
 static Text *compile_identifier_iterable (Node *child, int64_t index) {
 	Buf buf = buf_new();
 	put(&buf, "any_to_key(rax,IS_SUB,&pax,pax,&nop,0,rdi-rsi-");
@@ -551,6 +679,7 @@ static Text *compile_identifier_iterable (Node *child, int64_t index) {
 	return finish(&buf);
 }
 
+/* Write rax into the object field named by the identifier. */
 static Text *compile_identifier_property (Node *child, Node *target) {
 	Text *name = child->child_kind == CHILD_STR ? child->child.str : text_ascii("");
 	Buf buf = buf_new();
@@ -569,6 +698,7 @@ static Text *compile_identifier_property (Node *child, Node *target) {
 
 /* ------------------------------------------------------------------ literal */
 
+/* Emit a number, string, regex, function, or constant into rax. */
 static Text *compile_literal (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	(void)stack;
 	int64_t kind = value;
@@ -590,6 +720,8 @@ static Text *compile_literal (int64_t value, Node *child, Node *frame, int64_t s
 			return compile_literal_number(child->props, child->child.num);
 		case token_string:
 			return compile_literal_string(texts_join(strs_req(child)));
+		case token_regex:
+			return compile_literal_regex(child);
 		case token_function: {
 			int64_t name = fun_lookup(child);
 			if (name < 0 || name != (int64_t)state_stack->length) name = (int64_t)state_stack->length;
@@ -631,6 +763,7 @@ static Text *compile_literal (int64_t value, Node *child, Node *frame, int64_t s
 	}
 }
 
+/* Pack a double as a decimal value in rax, or null when it cannot be packed. */
 static Text *compile_literal_number (int64_t value, double child) {
 	int64_t coef, exponent;
 	if (dec_double_pack(child, value, &coef, &exponent) == 2) return text_ascii("rax=null;");
@@ -643,10 +776,12 @@ static Text *compile_literal_number (int64_t value, double child) {
 	return finish(&buf);
 }
 
+/* Emit a property-key string into rax. */
 static Text *compile_key (Text *name) {
 	return compile_literal_string(name);
 }
 
+/* The value of a hex digit, or -1 when the unit is not one. */
 static int hex_digit (uint16_t unit) {
 	if (unit >= '0' && unit <= '9') return unit - '0';
 	if (unit >= 'a' && unit <= 'f') return unit - 'a' + 10;
@@ -699,10 +834,22 @@ static void put_literal_units (Buf *buf, Text *text) {
 	put(buf, "0}");
 }
 
+/* Writes code units as they stand, ending in 0. Regex source keeps `\/` and other escapes. */
+static void put_raw_units (Buf *buf, Text *text) {
+	put(buf, "{");
+	size_t length = text ? text->length : 0;
+	for (size_t i = 0; i < length; i++) {
+		put_i64(buf, (int64_t)text->units[i]);
+		put(buf, ",");
+	}
+	put(buf, "0}");
+}
+
 /* String literals, each emitted once as a static string object _sN, so equal literals share one object
    (property keys then match by identity) and using one is a single assignment. */
 static TextList *state_strings;
 
+/* Intern a string literal and return its slot. Equal texts share one object. */
 static int64_t string_slot (Text *child) {
 	if (!state_strings) state_strings = texts_new();
 	size_t index = 0;
@@ -714,6 +861,7 @@ static int64_t string_slot (Text *child) {
 	return (int64_t)index;
 }
 
+/* Load an interned string object into rax. */
 static Text *compile_literal_string (Text *child) {
 	Buf buf = buf_new();
 	put(&buf, "rax=str_to_any(_s");
@@ -722,8 +870,110 @@ static Text *compile_literal_string (Text *child) {
 	return finish(&buf);
 }
 
+/* Regex literals, each emitted once as a static regex object _rN. Equal spellings share one slot.
+   Source is kept as written, so escapes are not decoded the way string literals are. */
+static TextList *state_regex_source;
+static TextList *state_regex_flags;
+static int64_t **state_regex_code;
+static size_t *state_regex_code_len;
+static int64_t *state_regex_ncap;
+static int64_t *state_regex_nquant;
+static int64_t *state_regex_bits;
+static int64_t **state_regex_meta;
+static size_t *state_regex_meta_len;
+static size_t state_regex_cap;
+
+/* Compile or reuse a regex and return its slot. A bad pattern is a compile error. */
+static int64_t regex_slot (Node *child, Text *source, Text *flags) {
+	if (!state_regex_source) {
+		state_regex_source = texts_new();
+		state_regex_flags = texts_new();
+	}
+	size_t index = 0;
+	for (; index < state_regex_source->length; index++) {
+		if (text_equal(state_regex_source->items[index], source) && text_equal(state_regex_flags->items[index], flags)) break;
+	}
+	if (index == state_regex_source->length) {
+		int64_t *code = NULL;
+		size_t code_len = 0;
+		int64_t ncaptures = 0, nquant = 0, flag_bits = 0;
+		const char *error = NULL;
+		if (!rex_compile(source ? source->units : NULL, source ? source->length : 0, flags ? flags->units : NULL, flags ? flags->length : 0, &code, &code_len, &ncaptures, &nquant, &flag_bits, &error)) {
+			char buffer[128];
+			snprintf(buffer, sizeof buffer, "ally: %s", error ? error : "invalid regular expression");
+			ally_error_at(buffer, child ? child->line : 1, child ? child->column : 1);
+		}
+		texts_push(state_regex_source, source);
+		texts_push(state_regex_flags, flags);
+		if (state_regex_source->length > state_regex_cap) {
+			size_t next = state_regex_cap ? state_regex_cap * 2 : 8;
+			state_regex_code = realloc(state_regex_code, next * sizeof(int64_t *));
+			state_regex_code_len = realloc(state_regex_code_len, next * sizeof(size_t));
+			state_regex_ncap = realloc(state_regex_ncap, next * sizeof(int64_t));
+			state_regex_nquant = realloc(state_regex_nquant, next * sizeof(int64_t));
+			state_regex_bits = realloc(state_regex_bits, next * sizeof(int64_t));
+			state_regex_meta = realloc(state_regex_meta, next * sizeof(int64_t *));
+			state_regex_meta_len = realloc(state_regex_meta_len, next * sizeof(size_t));
+			state_regex_cap = next;
+		}
+		state_regex_meta[index] = rex_prepare(&code, &code_len, ncaptures, nquant, flag_bits, &state_regex_meta_len[index]);
+		state_regex_code[index] = code;
+		state_regex_code_len[index] = code_len;
+		state_regex_ncap[index] = ncaptures;
+		state_regex_nquant[index] = nquant;
+		state_regex_bits[index] = flag_bits;
+	}
+	return (int64_t)index;
+}
+
+/* The slot of a regex literal node. */
+static int64_t regex_literal_slot (Node *child) {
+	TextList *parts = strs_req(child);
+	Text *source = parts->length ? parts->items[0] : text_ascii("");
+	Text *flags = parts->length > 1 && parts->items[1] ? parts->items[1] : text_ascii("");
+	return regex_slot(child, source, flags);
+}
+
+/* Intern regex source or flags as a string, doubling backslashes so the text keeps them. */
+static int64_t regex_string_slot (Text *text) {
+	size_t length = text ? text->length : 0, n = 0;
+	for (size_t i = 0; i < length; i++) n += text->units[i] == '\\' ? 2 : 1;
+	if (n == length) return string_slot(text ? text : text_ascii(""));
+	uint16_t *units = malloc(n * sizeof(uint16_t));
+	if (!units) ally_fail();
+	size_t at = 0;
+	for (size_t i = 0; i < length; i++) {
+		units[at++] = text->units[i];
+		if (text->units[i] == '\\') units[at++] = '\\';
+	}
+	Text *escaped = text_make(units, n);
+	free(units);
+	return string_slot(escaped);
+}
+
+/* Load an interned regex object into rax, with its source and flags. */
+static Text *compile_literal_regex (Node *child) {
+	Buf buf = buf_new();
+	int64_t slot = regex_literal_slot(child);
+	int64_t source = regex_string_slot(state_regex_source->items[slot]);
+	int64_t flags = regex_string_slot(state_regex_flags->items[slot]);
+	int64_t source_key = string_slot(text_ascii("source"));
+	int64_t flags_key = string_slot(text_ascii("flags"));
+	put(&buf, "rax=rex_lit(_r");
+	put_i64(&buf, slot);
+	int64_t strings[] = {source, flags, source_key, flags_key};
+	for (size_t i = 0; i < 4; i++) {
+		put(&buf, ",str_to_any(_s");
+		put_i64(&buf, strings[i]);
+		put(&buf, ")");
+	}
+	put(&buf, ");");
+	return finish(&buf);
+}
+
 /* ------------------------------------------------------------------ function */
 
+/* Build a function object for a compiled body and leave it in rax. */
 static Text *compile_function (Node *child, int64_t index) {
 	Node *first = node_at(child, 0);
 	int64_t param_count = (first && first->child_kind == CHILD_NODES && first->child.nodes)
@@ -751,6 +1001,7 @@ static int state_try;
 static int64_t state_try_depth;
 static const char *const local_registers = "i64 rax=0;p64 pax=0;i08 eax=0;";
 
+/* Emit the C body of a function, wrapping generators, async functions and raw entries. */
 static Text *compile_function_iterator (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index, int64_t name) {
 	int direct = direct_pending;
 	direct_pending = 0;
@@ -838,6 +1089,7 @@ static Text *compile_function_iterator (int64_t value, Node *child, Node *frame,
 
 /* ------------------------------------------------------------------ children */
 
+/* Compile a block, object, array or environment, sealing a fixed-shape literal when it can. */
 static Text *compile_children (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	(void)frame;
 	int64_t next = (value == token_membership && !child->types)
@@ -849,13 +1101,20 @@ static Text *compile_children (int64_t value, Node *child, Node *frame, int64_t 
 	if (seal) {
 		put(&buf, "i64 rsi=0;i64 rdi=");
 		put_i64(&buf, index);
-		put(&buf, ";p64 rsp;p64 rbp=sub_lit_new(rdi,&rsp);env_to_set(rbp,art);p64 art=rbp;");
+		if (child->extra_cap) {
+			put(&buf, ";p64 rsp;p64 rbp=sub_cap_new(rdi,");
+			put_i64(&buf, index + child->extra_cap);
+			put(&buf, ",&rsp);env_to_set(rbp,art);p64 art=rbp;");
+		} else {
+			put(&buf, ";p64 rsp;p64 rbp=sub_lit_new(rdi,&rsp);env_to_set(rbp,art);p64 art=rbp;");
+		}
 	} else {
 		put_text(&buf, compile_children_prologue(value, child, stack, index));
 	}
 	int64_t outer_cap = lit_cap;
 	lit_seal = seal;
 	lit_cap = index < 2 ? 2 : index;
+	if (seal && child->extra_cap) lit_cap = index + child->extra_cap;
 	put(&buf, "{");
 	put_text(&buf, compile_children_iterator(value, child, next));
 	if (lit_seal) {
@@ -864,7 +1123,13 @@ static Text *compile_children (int64_t value, Node *child, Node *frame, int64_t 
 		if (shape_count < 4096) shape_id[shape_count++] = k;
 		put(&shape_setup, "{i64 rdi=");
 		put_i64(&shape_setup, (int64_t)entries->length);
-		put(&shape_setup, ";p64 rsp;p64 rbp=sub_lit_new(rdi,&rsp);");
+		if (lit_seal->extra_cap) {
+			put(&shape_setup, ";p64 rsp;p64 rbp=sub_cap_new(rdi,");
+			put_i64(&shape_setup, lit_cap);
+			put(&shape_setup, ",&rsp);");
+		} else {
+			put(&shape_setup, ";p64 rsp;p64 rbp=sub_lit_new(rdi,&rsp);");
+		}
 		for (size_t i = 0; i < entries->length; i++) {
 			Text *name = lit_entry_name(entries->items[i]);
 			int raw = lit_raw_entry(entries->items[i]->child.nodes);
@@ -901,6 +1166,7 @@ static Text *lit_entry_name (Node *e) {
 	return l->child.str;
 }
 
+/* Whether the tree mentions an identifier with this name. */
 static int node_mentions (Node *n, Text *name) {
 	if (!n) return 0;
 	if (n->child_kind == CHILD_STR) return n->token == token_identifier && text_equal(n->child.str, name);
@@ -950,6 +1216,7 @@ static int frame_destructures (Node *node) {
 	return 0;
 }
 
+/* Allocate or reuse a frame before compiling a node's children. */
 static Text *compile_children_prologue (int64_t value, Node *child, int64_t stack, int64_t index) {
 	switch (value) {
 		case token_enviroment:
@@ -985,10 +1252,21 @@ static Text *compile_children_prologue (int64_t value, Node *child, int64_t stac
 	}
 }
 
+/* Close a frame and leave its value in rax. */
 static Text *compile_children_epilogue (int64_t value, Node *child) {
 	switch (value) {
 		case token_subroutine:
 			if (!child->types || child->types == token_enviroment) return text_ascii("");
+			if (child->heap_frame) {
+				if (child->frame_name) {
+					Buf buf = buf_new();
+					put(&buf, "len_to_set(rbp,");
+					put_i64(&buf, child->count);
+					put(&buf, ");env_to_set(rbp,art);rax=sub_to_any(rbp);");
+					return finish(&buf);
+				}
+				return text_ascii("sub_close(rbp);rax=sub_to_any(rbp);");
+			}
 			if (child->frame_name) {
 				Buf buf = buf_new();
 				if (child->frame_keys) {
@@ -1012,6 +1290,120 @@ static Text *compile_children_epilogue (int64_t value, Node *child) {
 	}
 }
 
+/* properties written to an object after it is created, collected to size its first allocation */
+#define CAP_KEYS 32
+typedef struct {
+	Node *var;
+	Node *obj;
+	Text *keys[CAP_KEYS];
+	int64_t count;
+	int stopped;
+} CapScan;
+
+/* Whether a node is an operator expression with at least two operands. */
+static int cap_is_op (Node *n) {
+	return n && n->token == token_expression && n->value == token_operator && n->child_kind == CHILD_NODES
+		&& n->child.nodes && n->child.nodes->length >= 2;
+}
+
+/* Whether two identifiers name the same variable, including the same global slot. */
+static int cap_same_var (Node *a, Node *b) {
+	if (!a || !b || a->token != token_identifier || b->token != token_identifier) return 0;
+	if (a->child_kind != CHILD_STR || b->child_kind != CHILD_STR || !text_equal(a->child.str, b->child.str)) return 0;
+	if (a->index != b->index) return 0;
+	Node *af = a->target ? a->target : a->frame;
+	Node *bf = b->target ? b->target : b->frame;
+	if (af == bf) return 1;
+	/* top-level variables live in global slots */
+	return (a->global || b->global) && a->value == b->value;
+}
+
+/* The text of a string-literal key, or NULL. */
+static Text *cap_literal_key (Node *k) {
+	if (!k) return NULL;
+	if (k->token == token_literal && k->value == token_string && k->child_kind == CHILD_STRS && k->child.strs && k->child.strs->length == 1)
+		return k->child.strs->items[0];
+	return NULL;
+}
+
+/* Record a property key for extra capacity, skipping a key already recorded. */
+static void cap_add (CapScan *c, Text *key) {
+	if (c->count >= CAP_KEYS) return;
+	if (key) {
+		for (int64_t i = 0; i < c->count; i++)
+			if (c->keys[i] && text_equal(c->keys[i], key)) return;
+	}
+	c->keys[c->count++] = key;
+}
+
+/* Whether an object literal already has this key. */
+static int cap_existing (Node *obj, Text *key) {
+	if (!obj || !key || obj->child_kind != CHILD_NODES || !obj->child.nodes) return 0;
+	for (size_t i = 0; i < obj->child.nodes->length; i++) {
+		Node *e = obj->child.nodes->items[i];
+		if (!e) continue;
+		if (e->token == token_identifier && e->child_kind == CHILD_STR && text_equal(e->child.str, key)) return 1;
+		if (e->child_kind != CHILD_NODES || !e->child.nodes || !e->child.nodes->length) continue;
+		Node *first = e->child.nodes->items[0];
+		if (e->token == token_membership) {
+			Text *k = cap_literal_key(first);
+			if (k && text_equal(k, key)) return 1;
+		} else if (e->token == token_expression && e->value == token_operator && e->props == token_initialize) {
+			if (first && first->token == token_identifier && first->child_kind == CHILD_STR && text_equal(first->child.str, key)) return 1;
+		} else if (e->token == token_expression && e->props == token_parameters) {
+			for (size_t j = 0; j < e->child.nodes->length; j++) {
+				Node *p = e->child.nodes->items[j];
+				if (p && p->token == token_identifier && p->child_kind == CHILD_STR && text_equal(p->child.str, key)) return 1;
+			}
+		}
+	}
+	return 0;
+}
+
+/* Collect later writes of new keys on the tracked object, stopping if its variable is reassigned. */
+static void cap_scan (CapScan *c, Node *n) {
+	if (!n || c->stopped || c->count >= CAP_KEYS) return;
+	if (cap_is_op(n)) {
+		Node *lhs = n->child.nodes->items[0];
+		if ((n->props == token_initialize || n->props == token_assignment || n->props == token_assignment_optional) && c->var) {
+			if (cap_same_var(lhs, c->var)) {
+				c->stopped = 1;
+				return;
+			}
+			if (lhs && lhs->token == token_expression && lhs->child_kind == CHILD_NODES && lhs->child.nodes && lhs->child.nodes->length == 2
+				&& (lhs->props == token_assignment_properties || lhs->props == token_assignment_properties_optional || lhs->props == token_assignment_membership)) {
+				Node *base = lhs->child.nodes->items[0];
+				int match = c->var == c->obj ? base && base->self && base->target == c->obj : cap_same_var(base, c->var);
+				if (match) {
+					Node *k = lhs->child.nodes->items[1];
+					Text *key = NULL;
+					if (lhs->props == token_assignment_membership) key = cap_literal_key(k);
+					else if (k && k->token == token_identifier && k->child_kind == CHILD_STR) key = k->child.str;
+					if (!cap_existing(c->obj, key)) cap_add(c, key);
+				}
+			}
+		}
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length && !c->stopped; i++) cap_scan(c, n->child.nodes->items[i]);
+	}
+}
+
+/* Size the extra capacity of an object assigned on this entry from later property writes. */
+static void cap_analyze (NodeList *entries, size_t i) {
+	Node *e = entries->items[i];
+	if (!cap_is_op(e) || (e->props != token_initialize && e->props != token_assignment)) return;
+	Node *var = e->child.nodes->items[0], *obj = e->child.nodes->items[1];
+	if (!var || var->token != token_identifier || !obj) return;
+	if (obj->token != token_subroutine || obj->types != token_subroutine) return;
+	CapScan c = {0};
+	c.var = var;
+	c.obj = obj;
+	for (size_t j = i + 1; j < entries->length && !c.stopped && c.count < CAP_KEYS; j++) cap_scan(&c, entries->items[j]);
+	obj->extra_cap = c.count;
+}
+
+/* Compile each child, taking a fast suffix when the block is a loop body. */
 static Text *compile_children_iterator (int64_t value, Node *child, int64_t stack) {
 	Buf buf = buf_new();
 	put(&buf, "{");
@@ -1020,6 +1412,9 @@ static Text *compile_children_iterator (int64_t value, Node *child, int64_t stac
 	size_t fast = in_loop && value != token_parameters && value != token_membership && child->types != token_subroutine
 		? fast_suffix(entries, child) : entries->length;
 	int64_t exit = in_loop && child == vl_body ? vl_body_exit : -1;
+	if (value != token_membership && value != token_parameters) {
+		for (size_t i = 0; i + 1 < entries->length; i++) cap_analyze(entries, i);
+	}
 	for (size_t i = 0; i < entries->length; i++) {
 		Node *entry = entries->items[i];
 		if (i == fast) {
@@ -1028,10 +1423,13 @@ static Text *compile_children_iterator (int64_t value, Node *child, int64_t stac
 			vl_exit = -1;
 			break;
 		}
+		int partial = child == cp_partial_program;
+		if (partial && i == cp_partial_start) put(&buf, "{if(!cf_try()){");
 		if (value == token_subroutine) {
 			size_t span = cf_region(&buf, entries, i, child, value, stack, in_loop);
 			if (span) {
 				i += span - 1;
+				if (partial && i == cp_partial_end) put(&buf, "}}");
 				continue;
 			}
 		}
@@ -1042,11 +1440,13 @@ static Text *compile_children_iterator (int64_t value, Node *child, int64_t stac
 		put_text(&buf, compile_children_dispatch(value, entry, child, stack, (int64_t)i));
 		put(&buf, "}");
 		vl_exit = -1;
+		if (partial && i == cp_partial_end) put(&buf, "}}");
 	}
 	put(&buf, "}");
 	return finish(&buf);
 }
 
+/* Compile one child as a parameter, array element, object entry, or ordinary node. */
 static Text *compile_children_dispatch (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	switch (value) {
 		case token_parameters: {
@@ -1118,9 +1518,32 @@ static Text *compile_children_dispatch (int64_t value, Node *child, Node *frame,
 			if (frame->types == token_subroutine && node_req(child)->token == token_membership) {
 				child->types = token_membership;
 				Buf buf = buf_new();
-				put(&buf, "{");
-				put_text(&buf, compile_dispatch(value, child, frame, stack, index));
-				put(&buf, "}rdi=any_to_dic(rbp,rax);");
+				Node *pair = node_req(child);
+				Node *outer = dict_pair_node;
+				dict_pair_node = pair;
+				Text *code = compile_dispatch(value, child, frame, stack, index);
+				int on_stack = dict_pair_node == NULL;
+				dict_pair_node = outer;
+				if (on_stack) {
+					int64_t id = ++flt_tmp;
+					put(&buf, "{i64 _dr");
+					put_i64(&buf, id);
+					put(&buf, ";{p64 _dp");
+					put_i64(&buf, id);
+					put(&buf, "=rbp;");
+					put_text(&buf, code);
+					put(&buf, "_dr");
+					put_i64(&buf, id);
+					put(&buf, "=any_to_dic(_dp");
+					put_i64(&buf, id);
+					put(&buf, ",rax);}rdi=_dr");
+					put_i64(&buf, id);
+					put(&buf, ";}");
+				} else {
+					put(&buf, "{");
+					put_text(&buf, code);
+					put(&buf, "}rdi=any_to_dic(rbp,rax);");
+				}
 				return finish(&buf);
 			}
 			return compile_dispatch(value, child, frame, stack, index);
@@ -1133,11 +1556,13 @@ static Text *compile_children_dispatch (int64_t value, Node *child, Node *frame,
    object literals capture the frame they are created in, `self` makes a frame a value, and imports,
    yield and await run code that may do either. A frame nothing can keep lives on the C stack. */
 static int frame_escapes (Node *node);
+/* Whether a stack frame can be a named array indexed by constants. */
 static int frame_direct (Node *child);
 
 /* cleared to ask whether a frame escapes other than through object literals */
 static int objects_escape = 1;
 
+/* Whether any child may keep a pointer to this frame. */
 static int frame_escapes_inside (Node *node) {
 	if (node->child_kind == CHILD_NODES && node->child.nodes) {
 		for (size_t i = 0; i < node->child.nodes->length; i++) {
@@ -1165,6 +1590,7 @@ static int suspends_in (Node *node, int skip_functions) {
 	return 0;
 }
 
+/* Whether the tree yields. Nested functions are skipped when asked. */
 static int yields_in (Node *node, int skip_functions) {
 	if (!node) return 0;
 	if (skip_functions && node->token == token_literal && node->value == token_function) return 0;
@@ -1177,10 +1603,12 @@ static int yields_in (Node *node, int skip_functions) {
 	return 0;
 }
 
+/* Whether this function yields. */
 static int node_yields (Node *node) {
 	return yields_in(node, 0);
 }
 
+/* Whether something in the tree may keep a pointer to an enclosing frame. */
 static int frame_escapes (Node *node) {
 	if (!node) return 0;
 	if (node->self) return 1;
@@ -1218,6 +1646,7 @@ static int frame_on_stack (int64_t kind, Node *child) {
    those frames stay on the chain. */
 static int64_t state_frames;
 
+/* Whether token appears anywhere in the tree. */
 static int frame_has (Node *node, int64_t token) {
 	if (!node) return 0;
 	if (node->token == token || node->value == token || node->props == token) return 1;
@@ -1229,6 +1658,7 @@ static int frame_has (Node *node, int64_t token) {
 	return 0;
 }
 
+/* Whether a stack frame can be a named array indexed by constants. */
 static int frame_direct (Node *child) {
 	if (child->props == token_iterable || frame_has(child, token_try)) return 0;
 	if (child->types == token_subroutine && child->child_kind == CHILD_NODES && child->child.nodes) {
@@ -1240,6 +1670,7 @@ static int frame_direct (Node *child) {
 	return 1;
 }
 
+/* Allocate a frame on the C stack or the heap and point rbp and art at it. */
 static Text *compile_children_allocate (int64_t value, Node *child, int64_t index, int on_stack) {
 	switch (value) {
 		case token_enviroment:
@@ -1247,6 +1678,46 @@ static Text *compile_children_allocate (int64_t value, Node *child, int64_t inde
 			Buf buf = buf_new();
 			put(&buf, "i64 rsi=0;i64 rdi=");
 			put_i64(&buf, index);
+			int64_t cap = index;
+			if (value == token_subroutine) {
+				cap += child->extra_cap;
+				if (child->child_kind == CHILD_NODES && child->child.nodes) {
+					for (size_t i = 0; i < child->child.nodes->length; i++) {
+						Node *entry = child->child.nodes->items[i];
+						if (entry && entry->token == token_membership) cap++;
+					}
+				}
+				if (child->token == token_literal && child->value == token_function) {
+					CapScan c = {0};
+					c.var = child;
+					c.obj = child;
+					/* constructors that write properties through self */
+					cap_scan(&c, child);
+					cap += c.count;
+				}
+			}
+			if (on_stack && value == token_subroutine) {
+				/* every constructor result is a heap object, so build it there */
+				child->heap_frame = 1;
+				if (cap) {
+					put(&buf, ";p64 rsp;p64 rbp=sub_cap_new(rdi,");
+					put_i64(&buf, cap);
+					put(&buf, ",&rsp);rsp[-1]=1;");
+				} else {
+					put(&buf, ";p64 rbp=new_to_get(0,8);p64 rsp=0;");
+				}
+				if (frame_direct(child)) {
+					int64_t name = ++state_frames;
+					child->frame_name = name;
+					child->frame_keys = cap < 2 ? 2 : cap;
+					put(&buf, "p64 f");
+					put_i64(&buf, name);
+					put(&buf, "=rsp?(p64)((uintptr_t)rsp-6*sizeof(i64)):0;");
+					return finish(&buf);
+				}
+				put(&buf, "env_to_set(rbp,art);p64 art=rbp;");
+				return finish(&buf);
+			}
 			if (on_stack) {
 				int64_t slots = value == token_subroutine ? index * 2 : index;
 				int64_t name = ++state_frames;
@@ -1269,14 +1740,15 @@ static Text *compile_children_allocate (int64_t value, Node *child, int64_t inde
 					put(&buf, ";p64 rsp=rbp+6;mem_to_set(rbp,rsp);");
 				}
 			} else {
-				put(&buf, ";p64 rbp=new_to_get(0,8);");
 				/* a literal of only spreads still sets its own rsp, which must not be an enclosing call's */
-				if (index) {
-					put(&buf, value == token_subroutine
-						? "p64 rsp=new_to_get(rdi*2,8);mem_to_set(rbp,rsp);"
-						: "p64 rsp=new_to_get(rdi*1,8);mem_to_set(rbp,rsp);");
+				if (value == token_subroutine && cap) {
+					put(&buf, ";p64 rsp;p64 rbp=sub_cap_new(rdi,");
+					put_i64(&buf, cap);
+					put(&buf, ",&rsp);");
 				} else {
-					put(&buf, "p64 rsp=0;");
+					put(&buf, ";p64 rbp=new_to_get(0,8);");
+					if (index) put(&buf, "p64 rsp=new_to_get(rdi*1,8);mem_to_set(rbp,rsp);");
+					else put(&buf, "p64 rsp=0;");
 				}
 			}
 			put(&buf, "len_to_set(rbp,rdi);env_to_set(rbp,art);p64 art=rbp;");
@@ -1286,8 +1758,15 @@ static Text *compile_children_allocate (int64_t value, Node *child, int64_t inde
 			Buf buf = buf_new();
 			put(&buf, "i64 rsi=0;i64 rdi=");
 			put_i64(&buf, index);
-			put(&buf, ";p64 rbp=new_to_get(0,8);");
-			put(&buf, index ? "p64 rsp=new_to_get(rdi*1,8);mem_to_set(rbp,rsp);" : "p64 rsp=0;");
+			if (child == dict_pair_node && index > 0 && child->props != token_iterable) {
+				dict_pair_node = NULL;
+				put(&buf, ";i64 _dpo[4]={0};i64 _dpm[");
+				put_i64(&buf, index);
+				put(&buf, "]={0};p64 rbp=_dpo;p64 rsp=_dpm;mem_to_set(rbp,rsp);");
+			} else {
+				put(&buf, ";p64 rbp=new_to_get(0,8);");
+				put(&buf, index ? "p64 rsp=new_to_get(rdi*1,8);mem_to_set(rbp,rsp);" : "p64 rsp=0;");
+			}
 			put(&buf, "len_to_set(rbp,rdi);");
 			return finish(&buf);
 		}
@@ -1296,6 +1775,7 @@ static Text *compile_children_allocate (int64_t value, Node *child, int64_t inde
 	}
 }
 
+/* Point rsp at an existing membership argument area instead of allocating one. */
 static Text *compile_children_relocate (int64_t value, int64_t stack, int64_t index) {
 	if (value != token_membership) return text_ascii("");
 	Buf buf = buf_new();
@@ -1309,6 +1789,7 @@ static Text *compile_children_relocate (int64_t value, int64_t stack, int64_t in
 
 /* ------------------------------------------------------------------ destructure */
 
+/* Compile an assignment or loop binding, including a destructuring pattern. */
 static Text *compile_destruct (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	switch (value) {
 		case token_for_in:
@@ -1333,6 +1814,7 @@ static Text *compile_destruct (int64_t value, Node *child, Node *frame, int64_t 
 	}
 }
 
+/* Bind each name of a destructuring pattern from the object in rax. */
 static Text *compile_destruct_iterator (int64_t value, Node *child, int64_t stack) {
 	Buf buf = buf_new();
 	put(&buf, "{p64 dsv=any_to_obj(rax,1);i64 dsc=len_to_get(dsv,i64);i64 rbx=rax;p64 pbx=dsv;");
@@ -1346,6 +1828,7 @@ static Text *compile_destruct_iterator (int64_t value, Node *child, int64_t stac
 	return finish(&buf);
 }
 
+/* Bind one destructuring entry, including a rest name. */
 static Text *compile_destruct_dispatch (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	node_req(child);
 	int64_t kind = (child->token == token_expression && child->value == token_operator) ? child->value : child->token;
@@ -1426,6 +1909,8 @@ static Text *compile_destruct_dispatch (int64_t value, Node *child, Node *frame,
 
 /* ------------------------------------------------------------------ operator */
 
+/* Operator expressions compile through compile_operator and the fast-path sections above. */
+
 /* ------------------------------------------------------------------ type methods */
 
 typedef struct TypeMethod {
@@ -1449,6 +1934,7 @@ static const TypeMethod type_methods[] = {
 	{token_string, "lastIndexOf", "typ_str_lastIndexOf"},
 	{token_string, "startsWith", "typ_str_startsWith"},
 	{token_string, "endsWith", "typ_str_endsWith"},
+	{token_string, "search", "typ_str_search"},
 	{token_string, "split", "typ_str_split"},
 	{token_string, "replace", "typ_str_replace"},
 	{token_string, "replaceAll", "typ_str_replaceAll"},
@@ -1470,6 +1956,7 @@ static const TypeMethod type_methods[] = {
 	{token_string, "valueOf", "typ_str_valueOf"},
 	{token_string, "isWellFormed", "typ_str_isWellFormed"},
 	{token_string, "toWellFormed", "typ_str_toWellFormed"},
+	{token_rex, "test", "typ_rex_test"},
 	{token_decimal, "isNaN", "typ_num_isNaN"},
 	{token_decimal, "isFinite", "typ_num_isFinite"},
 	{token_decimal, "isInteger", "typ_num_isInteger"},
@@ -1503,6 +1990,7 @@ static const TypeMethod type_properties[] = {
 	{token_decimal, "NEGATIVE_INFINITY", "typ_num_NEGATIVE_INFINITY"},
 };
 
+/* The runtime function for a type method, or NULL when there is none. */
 const char *type_method (int64_t type, Text *name) {
 	for (size_t i = 0; i < sizeof type_methods / sizeof type_methods[0]; i++) {
 		if (type_methods[i].type == type && text_eq(name, type_methods[i].name)) return type_methods[i].function;
@@ -1510,6 +1998,7 @@ const char *type_method (int64_t type, Text *name) {
 	return NULL;
 }
 
+/* The runtime function for a type property, or NULL when there is none. */
 const char *type_property (int64_t type, Text *name) {
 	for (size_t i = 0; i < sizeof type_properties / sizeof type_properties[0]; i++) {
 		if (type_properties[i].type == type && text_eq(name, type_properties[i].name)) return type_properties[i].function;
@@ -1517,6 +2006,7 @@ const char *type_property (int64_t type, Text *name) {
 	return NULL;
 }
 
+/* A short name for a declared type. */
 const char *type_name (int64_t type) {
 	switch (type) {
 		case token_decimal: return "dec";
@@ -1524,6 +2014,7 @@ const char *type_name (int64_t type) {
 		case token_integer: return "int";
 		case token_nil: return "nil";
 		case token_string: return "str";
+		case token_rex: return "rex";
 		case token_object: return "obj";
 		case token_definite: return "def";
 		case token_function: return "fun";
@@ -1532,8 +2023,55 @@ const char *type_name (int64_t type) {
 	}
 }
 
+/* unwrap a one-child expression wrapper, such as parentheses, down to the inner node */
+static Node *method_arg_node (Node *args, size_t index) {
+	if (!args || args->child_kind != CHILD_NODES || !args->child.nodes || index >= args->child.nodes->length) return NULL;
+	Node *n = args->child.nodes->items[index];
+	while (n && n->token == token_expression && n->value != token_operator && n->child_kind == CHILD_NODES
+			&& n->child.nodes && n->child.nodes->length == 1) n = n->child.nodes->items[0];
+	return n;
+}
+
+/* Whether a node is a regex literal or a name declared rex. */
+static int node_is_regex_needle (Node *n) {
+	if (!n) return 0;
+	if (n->token == token_literal && n->value == token_regex) return 1;
+	if (n->token == token_identifier && n->declared == token_rex) return 1;
+	return 0;
+}
+
+/* Whether text contains a `$<...>` named replacement. */
+static int text_has_named_replacement (Text *text) {
+	if (!text) return 0;
+	for (size_t i = 0; i + 1 < text->length; i++) {
+		if (text->units[i] != '$') continue;
+		if (text->units[i + 1] == '$') {
+			i++;
+			continue;
+		}
+		if (text->units[i + 1] != '<') continue;
+		for (size_t j = i + 2; j < text->length; j++) {
+			if (text->units[j] == '>') return 1;
+		}
+	}
+	return 0;
+}
+
+/* a `$<...>` sequence in a string-literal regex replacement is a compile error in this slice */
+static void check_named_replacement (Node *method, Node *args) {
+	if (!method || method->props != token_string || !method->child.str) return;
+	if (!text_eq(method->child.str, "replace") && !text_eq(method->child.str, "replaceAll")) return;
+	Node *needle = method_arg_node(args, 1);
+	Node *replacement = method_arg_node(args, 2);
+	if (!node_is_regex_needle(needle) || !replacement) return;
+	if (replacement->token != token_literal || replacement->value != token_string || replacement->child_kind != CHILD_STRS) return;
+	if (!text_has_named_replacement(texts_join(strs_req(replacement)))) return;
+	ally_error_at("ally: named replacements are not supported", replacement->line, replacement->column);
+}
+
 /* str.name(args) calls the runtime function directly: no lookup of the callee at runtime */
 static Text *compile_method (Node *method, Node *args, Node *frame, int64_t stack, int64_t index) {
+	check_named_replacement(method, args);
 	Buf buf = buf_new();
 	put(&buf, "{{");
 	put_text(&buf, compile_dispatch(token_expression, args, frame, stack, index));
@@ -1545,10 +2083,12 @@ static Text *compile_method (Node *method, Node *args, Node *frame, int64_t stac
 	return finish(&buf);
 }
 
+/* Whether a node is an identifier declared flt. */
 static int is_flt_id (Node *n) {
 	return n && n->token == token_identifier && n->declared == token_float;
 }
 
+/* The operand of math.sqrt, or NULL when the node is not that call. */
 static Node *flt_sqrt_arg (Node *n) {
 	if (!n || n->token != token_expression || n->value != token_operator || n->props != token_expression) return NULL;
 	Node *callee = nodes_get(n->child.nodes, 0);
@@ -1562,6 +2102,7 @@ static Node *flt_sqrt_arg (Node *n) {
 	return nodes_get(args->child.nodes, 0);
 }
 
+/* Whether a node is a number literal. */
 static int flt_is_number (Node *n) {
 	if (!n || (n->token != token_literal && n->token != token_operator)) return 0;
 	int64_t kind = n->token == token_operator ? n->props : n->value;
@@ -1596,16 +2137,19 @@ static int flt_pure (Node *n) {
 /* functions whose parameters are all flt and whose body is one return of arithmetic on them get a typed
    C twin, funN_f, taking and returning double; calls to the global they are bound to use it directly */
 
+/* The index of a typed function node, or -1. */
 static int typed_find_node (Node *n) {
 	for (int i = 0; i < typed_count; i++) if (typed_node[i] == n) return i;
 	return -1;
 }
 
+/* The latest typed function bound to a global slot, or -1. */
 static int typed_find_slot (int64_t slot) {
 	for (int i = typed_count - 1; i >= 0; i--) if (typed_slot[i] == slot) return i;
 	return -1;
 }
 
+/* Whether an identifier is a flt parameter of this function. */
 static int typed_param_ref (Node *n, Node *params) {
 	if (!n || n->token != token_identifier || n->global || n->declared != token_float) return 0;
 	for (size_t i = 0; i < params->child.nodes->length; i++) {
@@ -1615,6 +2159,7 @@ static int typed_param_ref (Node *n, Node *params) {
 	return 0;
 }
 
+/* Whether an expression is arithmetic on flt parameters and number literals. */
 static int typed_expr_ok (Node *n, Node *params) {
 	if (!n) return 0;
 	if (n->token == token_identifier) return typed_param_ref(n, params);
@@ -1650,8 +2195,10 @@ static Node *typed_body (Node *fn) {
 	return typed_expr_ok(expr, params) ? expr : NULL;
 }
 
+/* A C f64 expression for a flt value. */
 static Text *compile_flt_expr (Node *n, Node *frame, int64_t stack, int64_t index);
 
+/* Emit funN_f, the double twin of a typed function. */
 static Text *compile_typed (Node *fn, Node *expr, int64_t name) {
 	Node *params = fn->child.nodes->items[0];
 	size_t count = params->child.nodes->length;
@@ -1749,12 +2296,15 @@ static Text *fast_local[FAST_KEYS];
 static int fast_local_store[FAST_KEYS], fast_local_declared[FAST_KEYS];
 static int fast_nlocal;
 
+/* Whether a fast block can evaluate this expression as f64. */
 static int fast_expr (Node *n);
 
 static int hoist_on, hoist_n;
 static int64_t hoist_counter, hoist_name[FAST_KEYS];
 static Text *hoist_guard[FAST_KEYS];
+/* Whether an expression is made of int pieces and includes an int variable or cast. */
 static int is_int_expr (Node *n);
+/* Whether a number literal is an integer that fits an i64, stored to *out. */
 static int int_literal (Node *n, int64_t *out);
 
 /* whether running n stays inside the loop's own locals and named fields */
@@ -1846,6 +2396,7 @@ static Text *hoist_end (Text *code) {
 
 /* a block's check, read from the hoisted copy while a loop hoists */
 static void fast_add_guard (Text *code);
+/* Record a block check, or reuse the hoisted copy while a loop hoists. */
 static void fast_add_check (Text *code) {
 	int h = 0;
 	if (!hoist_on) {
@@ -1924,6 +2475,7 @@ static Text *fast_chain_code (Node *n, Node *frame, int64_t stack, int64_t index
 	return finish(&buf);
 }
 
+/* Whether a call is of a typed twin and every argument fits a fast block. */
 static int fast_typed_call (Node *n) {
 	if (!n || n->token != token_expression || n->value != token_operator || n->props != token_expression
 			|| n->child_kind != CHILD_NODES || !n->child.nodes) return 0;
@@ -1935,6 +2487,7 @@ static int fast_typed_call (Node *n) {
 	return 1;
 }
 
+/* Whether a fast block can evaluate this expression as f64. */
 static int fast_expr (Node *n) {
 	if (!n) return 0;
 	if (n->token == token_identifier) return 1;
@@ -1992,6 +2545,7 @@ static int fast_field_rhs (int64_t op, Node *rhs) {
 	return fast_num_expr(rhs, &fields) && fields > 0;
 }
 
+/* Whether a statement is an assignment a fast block can take. */
 static int fast_stmt (Node *n, Node *frame) {
 	if (!n || n->token != token_expression || n->value != token_operator || n->child_kind != CHILD_NODES || !n->child.nodes) return 0;
 	Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
@@ -2023,6 +2577,7 @@ static size_t fast_suffix (NodeList *entries, Node *frame) {
 	return fields ? start : entries->length;
 }
 
+/* The index of an object expression in this block, registering it. -1 when there is no room. */
 static int fast_find_obj (Text *code, Node *node) {
 	for (int i = 0; i < fast_nobj; i++) if (text_equal(fast_obj[i], code)) return i;
 	if (fast_nobj == FAST_OBJS) return -1;
@@ -2031,6 +2586,7 @@ static int fast_find_obj (Text *code, Node *node) {
 	return fast_nobj++;
 }
 
+/* The index of a key on that object, registering it. -1 when there is no room. */
 static int fast_find_key (int obj, Text *name) {
 	for (int i = 0; i < fast_nkey; i++) {
 		if (fast_key_obj[i] == obj && text_equal(fast_key[i], name)) return i;
@@ -2042,11 +2598,13 @@ static int fast_find_key (int obj, Text *name) {
 	return fast_nkey++;
 }
 
+/* Record a fast-block guard, skipping a duplicate. */
 static void fast_add_guard (Text *code) {
 	for (int i = 0; i < fast_nguard; i++) if (text_equal(fast_guard[i], code)) return;
 	if (fast_nguard < FAST_KEYS) fast_guard[fast_nguard++] = code;
 }
 
+/* Whether text starts with this ASCII prefix. */
 static int text_prefix (Text *t, const char *prefix) {
 	size_t n = strlen(prefix);
 	if (t->length < n) return 0;
@@ -2126,6 +2684,7 @@ static int fast_collect (Node *n, Node *frame, int64_t stack, int64_t index, int
 	return 1;
 }
 
+/* Write a generated name: prefix, the block id, an underscore, and an index. */
 static void put_fast_name (Buf *buf, const char *prefix, int64_t i) {
 	put(buf, prefix);
 	put_i64(buf, fast_id);
@@ -2133,7 +2692,7 @@ static void put_fast_name (Buf *buf, const char *prefix, int64_t i) {
 	put_i64(buf, i);
 }
 
-/* [position] of key k */
+/* Emit [position] for fast field key k, using a constant index when literals agree. */
 static void put_fast_at (Buf *buf, int k) {
 	put(buf, "[");
 	if (fast_key_const[k] >= 0) put_i64(buf, fast_key_const[k]);
@@ -2152,6 +2711,7 @@ static Text *fast_field_read (Node *n, Node *frame, int64_t stack, int64_t index
 	return finish(&buf);
 }
 
+/* The C place of a field in the direct copy, where a raw f64 is stored. */
 static Text *fast_field_place (Node *n, Node *frame, int64_t stack, int64_t index) {
 	int k = fast_slot(n, frame, stack, index, 1);
 	Buf buf = buf_new();
@@ -2160,8 +2720,47 @@ static Text *fast_field_place (Node *n, Node *frame, int64_t stack, int64_t inde
 	return finish(&buf);
 }
 
+/* The inner compiler of a fast block, after the versioned-loop exit is recorded. */
 static Text *compile_fast_block_in (int64_t value, NodeList *entries, size_t start, Node *frame, int64_t stack);
 
+/* emit formatted C; the generated names below are short */
+static void put_fmt (Buf *buf, const char *fmt, ...) {
+	char s[512];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(s, sizeof s, fmt, ap);
+	va_end(ap);
+	put(buf, s);
+}
+
+/* the object of a polymorphic loop: compare its shape with every cached one */
+static void put_poly_object (Buf *buf, int o, int fixed, int64_t exit) {
+	long long id = (long long)fast_id;
+	put_fmt(buf, "p64 _fm%lld_%d=0;poly_vec _pm%lld_%d;{", id, o, id, o);
+	put_text(buf, fast_obj[o]);
+	put_fmt(buf, "if(any_is_sub(rax)){p64 _po=any_to_val(rax,p64);_pm%lld_%d=poly_match(_po[0],_ph%lld_%d);"
+		"if(poly_any(_pm%lld_%d))_fm%lld_%d=mem_to_get(_po,p64);", id, o, id, o, id, o, id, o);
+	if (fixed) {
+		put_fmt(buf, "else goto _vg%lld;}else goto _vg%lld;}", (long long)exit, (long long)exit);
+	} else {
+		put_fmt(buf, "else _fg=0;}else{_fg=0;_pm%lld_%d=poly_none();}}", id, o);
+	}
+}
+
+/* two field positions of one object, selected together by the masks of its shape */
+static void put_poly_keys (Buf *buf, int o) {
+	long long id = (long long)fast_id;
+	int keys[FAST_KEYS], n = 0;
+	for (int k = 0; k < fast_nkey; k++) if (fast_key_obj[k] == o) keys[n++] = k;
+	for (int j = 0; j < n; j += 2) {
+		int a = keys[j], b = j + 1 < n ? keys[j + 1] : -1;
+		put_fmt(buf, "u64 _pz%lld_%d=poly_pick(_pm%lld_%d,_pp%lld_%d);i64 _fp%lld_%d=(i64)(_pz%lld_%d&0xffffffffULL);",
+			id, a, id, o, id, a, id, a, id, a);
+		if (b >= 0) put_fmt(buf, "i64 _fp%lld_%d=(i64)(_pz%lld_%d>>32);", id, b, id, a);
+	}
+}
+
+/* Compile the trailing statements of a block as a guarded fast copy in front of the general copy. */
 static Text *compile_fast_block (int64_t value, NodeList *entries, size_t start, Node *frame, int64_t stack) {
 	int64_t outer = fast_link_exit;
 	fast_link_exit = vl_exit;
@@ -2170,6 +2769,7 @@ static Text *compile_fast_block (int64_t value, NodeList *entries, size_t start,
 	return code;
 }
 
+/* Emit the guarded direct copy of a fast block and the general copy that learns shapes. */
 static Text *compile_fast_block_in (int64_t value, NodeList *entries, size_t start, Node *frame, int64_t stack) {
 	int64_t exit = vl_exit;
 	vl_exit = -1;
@@ -2211,9 +2811,31 @@ static Text *compile_fast_block_in (int64_t value, NodeList *entries, size_t sta
 	}
 	Buf buf = buf_new();
 	put(&buf, "{i64 _fg=1;");
+	int poly = exit >= 0 && vl_poly;
+	if (poly) {
+		long long id = (long long)fast_id;
+		put_fmt(&vl_loads, "i64 _pok%lld=1;", id);
+		for (int o = 0; o < fast_nobj; o++) {
+			put_fmt(&vl_loads, "poly_vec _ph%lld_%d=poly_shapes(_fh%lld_%d);", id, o, id, o);
+			put_fmt(&vl_poly_ready, "||_fh%lld_%d[1]!=-1||(_fh%lld_%d[0]!=-1&&!_fk%lld_%d)", id, o, id, o, id, o);
+			int keys[FAST_KEYS], n = 0;
+			for (int k = 0; k < fast_nkey; k++) if (fast_key_obj[k] == o) keys[n++] = k;
+			for (int j = 0; j < n; j += 2) {
+				int a = keys[j];
+				char second[48] = "0";
+				if (j + 1 < n) snprintf(second, sizeof second, "_fq%lld_%d", id, keys[j + 1]);
+				put_fmt(&vl_loads, "poly_vec _pp%lld_%d=poly_pack(_fq%lld_%d,%s,_fh%lld_%d,&_pok%lld);", id, a, id, a, second, id, o, id);
+			}
+		}
+		put_fmt(&vl_loads, "if(!_pok%lld)goto _vg%lld;", id, (long long)exit);
+	}
 	int fixed[FAST_OBJS];
 	for (int o = 0; o < fast_nobj; o++) {
 		fixed[o] = exit >= 0 && vl_invariant(fast_obj_node[o]);
+		if (poly) {
+			if (!fixed[o]) put_poly_object(&buf, o, 0, exit);
+			continue;
+		}
 		/* a fast copy of a versioned loop runs only on the first shape learned */
 		if (exit >= 0) {
 			put_fast_name(&vl_loads, "i64 _fc", o);
@@ -2258,7 +2880,8 @@ static Text *compile_fast_block_in (int64_t value, NodeList *entries, size_t sta
 		put(&buf, "=0;_fg=0;}}else _fg=0;}");
 	}
 	if (exit < 0) for (int g = 0; g < fast_nguard; g++) put_text(&buf, fast_guard[g]);
-	for (int k = 0; k < fast_nkey; k++) {
+	if (poly) for (int k = 0; k < fast_nkey; k++) fast_key_const[k] = -1;
+	for (int k = 0; !poly && k < fast_nkey; k++) {
 		int64_t at = exit >= 0 ? predict_key(fast_key[k]) : -1;
 		if (at >= 0) {
 			fast_key_const[k] = at;
@@ -2283,7 +2906,7 @@ static Text *compile_fast_block_in (int64_t value, NodeList *entries, size_t sta
 	}
 	if (exit >= 0) {
 		/* an object whose learned positions are not all the predicted ones fails its guard */
-		for (int o = 0; o < fast_nobj; o++) {
+		for (int o = 0; !poly && o < fast_nobj; o++) {
 			put_fast_name(&vl_loads, "if(!_fk", o);
 			put_fast_name(&vl_loads, ")_fc", o);
 			put(&vl_loads, "=-2;");
@@ -2297,6 +2920,11 @@ static Text *compile_fast_block_in (int64_t value, NodeList *entries, size_t sta
 		put(&vl_loads, ";}");
 		for (int o = 0; o < fast_nobj; o++) {
 			if (!fixed[o]) continue;
+			if (poly) {
+				put_poly_object(&vl_loads, o, 1, exit);
+				put_poly_keys(&vl_loads, o);
+				continue;
+			}
 			put_fast_name(&vl_loads, "p64 _fm", o);
 			put(&vl_loads, ";{");
 			put_text(&vl_loads, fast_obj[o]);
@@ -2313,7 +2941,9 @@ static Text *compile_fast_block_in (int64_t value, NodeList *entries, size_t sta
 		   the general copy, whose block learns */
 		put(&buf, "if(!_fg)goto _vg");
 		put_i64(&buf, exit);
-		put(&buf, ";{");
+		put(&buf, ";");
+		if (poly) for (int o = 0; o < fast_nobj; o++) if (!fixed[o]) put_poly_keys(&buf, o);
+		put(&buf, "{");
 	} else {
 		put(&buf, "if(_fg){");
 	}
@@ -2394,6 +3024,7 @@ static Text *compile_fast_block_in (int64_t value, NodeList *entries, size_t sta
    that wraps on overflow, divides and takes remainders as C does, and masks shift counts to 0..63.
    Integer literals alone keep decimal arithmetic. */
 
+/* Whether a node is an identifier declared int. */
 static int is_int_id (Node *n) {
 	return n && n->token == token_identifier && n->declared == token_integer;
 }
@@ -2405,10 +3036,12 @@ static int int_literal (Node *n, int64_t *out) {
 	return 1;
 }
 
+/* Whether a node is an int(...) cast. */
 static int int_cast (Node *n) {
 	return n && n->token == token_expression && n->value == token_operator && n->props == token_integer;
 }
 
+/* The C operator for an int arithmetic, bitwise or shift token, or NULL. */
 static const char *int_operator (int64_t op) {
 	switch (op) {
 		case token_addition: return "+";
@@ -2459,6 +3092,7 @@ static int int_ok (Node *n, int *typed) {
 	return int_ok(nodes_get(n->child.nodes, 0), typed) && int_ok(nodes_get(n->child.nodes, 1), typed);
 }
 
+/* Whether an expression is made of int pieces and includes an int variable or cast. */
 static int is_int_expr (Node *n) {
 	int typed = 0;
 	return int_ok(n, &typed) && typed;
@@ -2477,16 +3111,19 @@ static int await_bind_maybe[AWAIT_CAP], await_bind_param[AWAIT_CAP], await_bind_
 static Node *await_bind_fn[AWAIT_CAP];
 static int await_analyzing;
 
+/* The index of a function in the await table, or -1. */
 static int await_fn_find (Node *fn) {
 	for (int i = 0; i < await_fn_n; i++) if (await_fn[i] == fn) return i;
 	return -1;
 }
 
+/* The index of a binding in the await table, or -1. */
 static int await_bind_find (Node *frame, int64_t slot) {
 	for (int i = 0; i < await_bind_n; i++) if (await_bind_frame[i] == frame && await_bind_slot[i] == slot) return i;
 	return -1;
 }
 
+/* Find or create the await-table entry for an identifier. 0 when the identifier cannot be recorded. */
 static int await_bind_of (Node *id, int *out) {
 	if (!id || id->token != token_identifier) return 0;
 	Node *frame = NULL;
@@ -2513,14 +3150,17 @@ static int await_bind_of (Node *id, int *out) {
 	return 1;
 }
 
+/* Drop expression wrappers that only hold one child. */
 static Node *await_unwrap (Node *n) {
 	while (n && n->token == token_expression && n->value != token_operator && n->child_kind == CHILD_NODES
 			&& n->child.nodes && n->child.nodes->length == 1) n = n->child.nodes->items[0];
 	return n;
 }
 
+/* Whether a value cannot be a promise, so an await of it need not suspend. */
 static int never_promise (Node *n);
 
+/* Whether a call returns a value that cannot be a promise. */
 static int call_never_promise (Node *n) {
 	n = await_unwrap(n);
 	if (!n || n->token != token_expression || n->value != token_operator || n->props != token_expression
@@ -2533,6 +3173,7 @@ static int call_never_promise (Node *n) {
 	return !await_suspends[f] && !await_returns_promise[f];
 }
 
+/* Whether an operator always produces a value that cannot be a promise. */
 static int primitive_op (int64_t op) {
 	switch (op) {
 		case token_addition: case token_subtract: case token_multiply: case token_division:
@@ -2560,7 +3201,7 @@ static int never_promise (Node *n) {
 	if (n->token == token_literal) {
 		int64_t kind = n->value;
 		if (kind == token_identifier || kind == token_variable) kind = n->props;
-		if (kind == token_string || kind == token_null || kind == token_true || kind == token_false || kind == token_function) return 1;
+		if (kind == token_string || kind == token_regex || kind == token_null || kind == token_true || kind == token_false || kind == token_function) return 1;
 	}
 	if (n->token == token_membership || n->token == token_subroutine) return 1;
 	if (n->token == token_identifier) {
@@ -2584,6 +3225,7 @@ static int never_promise (Node *n) {
 	return 0;
 }
 
+/* Collect functions and bindings, and note which names are stored from a function literal. */
 static void await_collect (Node *n) {
 	if (!n) return;
 	if (n->token == token_literal && n->value == token_function) {
@@ -2629,6 +3271,7 @@ static void await_collect (Node *n) {
 	}
 }
 
+/* Whether the tree contains a return, and set *maybe when a returned value may be a promise. */
 static int returns_in (Node *node, int skip_functions, int *maybe) {
 	if (!node) return 0;
 	if (skip_functions && node->token == token_literal && node->value == token_function) return 0;
@@ -2646,6 +3289,7 @@ static int returns_in (Node *node, int skip_functions, int *maybe) {
 	return found;
 }
 
+/* Whether a function can return a promise. */
 static int body_returns_promise (Node *fn) {
 	if (!fn || fn->child_kind != CHILD_NODES || !fn->child.nodes || fn->child.nodes->length < 2) return 1;
 	Node *body = fn->child.nodes->items[1];
@@ -2658,6 +3302,7 @@ static int body_returns_promise (Node *fn) {
 	return !never_promise(last);
 }
 
+/* Mark bindings that are stored a value that may be a promise. */
 static void await_stores (Node *n, int skip_functions) {
 	if (!n) return;
 	if (skip_functions && n->token == token_literal && n->value == token_function) return;
@@ -2687,6 +3332,7 @@ static void await_stores (Node *n, int skip_functions) {
 	}
 }
 
+/* Record which functions suspend and which bindings may hold a promise. */
 static void await_analyze (Node *program) {
 	await_fn_n = 0;
 	await_bind_n = 0;
@@ -2711,6 +3357,7 @@ static void await_analyze (Node *program) {
 	}
 }
 
+/* Whether this function, or this tree, can suspend at an await. */
 static int node_suspends (Node *node) {
 	int f = await_fn_find(node);
 	if (f >= 0) return await_suspends[f];
@@ -2892,7 +3539,9 @@ static int64_t lf_id, lf_counter, lf_tmp;
 static int lf_raw;
 static int64_t lf_site;
 static int lf_bool[LOOP_VARS];
+static Text *lf_dispatch;
 
+/* Collect the named stack frames used inside a loop. */
 static void lf_collect_frames (Node *n) {
 	if (!n) return;
 	if (n->frame_name) {
@@ -2940,6 +3589,7 @@ typedef struct {
 	int64_t id, stack, site;
 } LfSave;
 
+/* Copy the fast-loop tables so a nested certified region can restore them. */
 static void lf_save (LfSave *s) {
 	memcpy(s->place, lf_place, sizeof lf_place);
 	memcpy(s->array, lf_array, sizeof lf_array);
@@ -2950,6 +3600,7 @@ static void lf_save (LfSave *s) {
 	s->id = lf_id; s->stack = lf_stack; s->site = lf_site;
 }
 
+/* Restore the fast-loop tables saved by lf_save. */
 static void lf_restore (LfSave *s) {
 	memcpy(lf_place, s->place, sizeof lf_place);
 	memcpy(lf_array, s->array, sizeof lf_array);
@@ -3043,6 +3694,7 @@ static const char *lf_operator (int64_t op) {
 	}
 }
 
+/* The C comparison operator for a token, or NULL. */
 static const char *lf_compare (int64_t op) {
 	switch (op) {
 		case token_less_than: return "<";
@@ -3055,6 +3707,7 @@ static const char *lf_compare (int64_t op) {
 	}
 }
 
+/* The runtime operator a compound assignment applies, or NULL. */
 static const char *lf_compound (int64_t op) {
 	switch (op) {
 		case token_assignment_addition: return lf_operator(token_addition);
@@ -3073,7 +3726,9 @@ static const char *lf_compound (int64_t op) {
 	}
 }
 
+/* Whether an expression can be evaluated as a C i64 in a fast loop. */
 static int lf_int_ok (Node *n, Node *frame);
+/* Whether an expression can be evaluated as a value in a fast loop. */
 static int lf_value_ok (Node *n, Node *frame);
 
 /* an operator expression the general copy compiles as int (compile_int_operator) */
@@ -3144,10 +3799,15 @@ static int lf_int_ok (Node *n, Node *frame) {
 	return lf_value_ok(n, frame);
 }
 
+/* Whether a while or for statement fits a fast loop. */
 static int lf_loop_ok (Node *n);
 
+/* Whether a loop body fits a fast loop. */
 static int lf_body_ok (Node *body);
+/* while set, a loop with writes the float fast block can take does not count as an lf loop */
+static int lf_exclude_float;
 
+/* Whether a statement fits a fast loop. */
 static int lf_statement_ok (Node *n, Node *frame) {
 	if (!n) return 0;
 	if (n->token == token_statement && n->value == token_if) {
@@ -3176,12 +3836,16 @@ static int lf_statement_ok (Node *n, Node *frame) {
 		if (n->props == token_increment || n->props == token_decrement) return 1;
 		return (plain || int_assign_operator(n->props)) && lf_int_ok(rhs, frame);
 	}
-	if (flt_field_key(lhs))
+	if (flt_field_key(lhs)) {
+		/* when the fields hold floats, the loop runs the float fast block in place of this copy, which boxes them */
+		if (lf_exclude_float && fast_stmt(n, frame)) return 0;
 		return (plain || lf_compound(n->props)) && lf_value_ok(nodes_get(lhs->child.nodes, 0), frame) && lf_value_ok(rhs, frame);
+	}
 	if ((!plain && !lf_compound(n->props)) || !lf_element_ok(lhs, frame)) return 0;
 	return lf_value_ok(rhs, frame);
 }
 
+/* Whether a loop body fits a fast loop. */
 static int lf_body_ok (Node *body) {
 	if (!body || body->token != token_subroutine || body->child_kind != CHILD_NODES || !body->child.nodes) return 0;
 	for (size_t i = 0; i < body->child.nodes->length; i++) {
@@ -3206,6 +3870,7 @@ static int lf_loop_ok (Node *n) {
 		&& lf_statement_ok(entries->items[entries->length - 1], n) && lf_body_ok(parts->items[1]);
 }
 
+/* Write a generated fast-loop name: prefix, the loop id, an underscore, and an index. */
 static void put_lf_name (Buf *buf, const char *prefix, int k) {
 	put(buf, prefix);
 	put_i64(buf, lf_id);
@@ -3213,12 +3878,14 @@ static void put_lf_name (Buf *buf, const char *prefix, int k) {
 	put_i64(buf, k);
 }
 
+/* The C local of a variable in the fast loop. */
 static Text *lf_local (Node *n, Node *frame, int array) {
 	Buf buf = buf_new();
 	put_lf_name(&buf, "_lv", lf_var(n, frame, array));
 	return finish(&buf);
 }
 
+/* Reload each cached array's storage and length. */
 static Text *lf_reload (void) {
 	Buf buf = buf_new();
 	for (int k = 0; k < lf_n; k++) {
@@ -3245,8 +3912,16 @@ static Text *lf_plain (void) {
 	return finish(&buf);
 }
 
+/* A C i64 expression for a fast-loop value. */
 static Text *lf_int (Node *n, Node *frame);
+/* A C value expression for a fast-loop operand. */
 static Text *lf_value (Node *n, Node *frame);
+/* A decimal value expression in the number copy of a fast loop. */
+static Text *lf_num_value (Node *n, Node *frame);
+/* Fuse a multiply with a following add, subtract or divide, or NULL. */
+static Text *lf_fused (Node *n, Node *frame, int numeric);
+/* Fuse a compound add or subtract of a product into a place, or NULL. */
+static Text *lf_fused_assign (Text *place, int64_t op, Node *rhs, Node *frame, int numeric);
 
 /* element i of array k, where i names a C local */
 static void put_lf_at (Buf *buf, int k, const char *i) {
@@ -3276,6 +3951,7 @@ static Text *lf_index (Node *n, Node *frame) {
 	return finish(&buf);
 }
 
+/* Read an array element in the fast loop. */
 static Text *lf_element (Node *n, Node *frame) {
 	int k = lf_var(n->child.nodes->items[0], frame, 1);
 	char i[32];
@@ -3291,6 +3967,7 @@ static Text *lf_element (Node *n, Node *frame) {
 	return finish(&buf);
 }
 
+/* Emit a two-argument runtime call. */
 static Text *lf_call (const char *function, Text *a, Text *b) {
 	Buf buf = buf_new();
 	put(&buf, function);
@@ -3302,6 +3979,35 @@ static Text *lf_call (const char *function, Text *a, Text *b) {
 	return finish(&buf);
 }
 
+/* Emit a three-argument runtime call. */
+static Text *lf_call3 (const char *function, Text *a, Text *b, Text *c) {
+	Buf buf = buf_new();
+	put(&buf, function);
+	put(&buf, "(");
+	put_text(&buf, a);
+	put(&buf, ",");
+	put_text(&buf, b);
+	put(&buf, ",");
+	put_text(&buf, c);
+	put(&buf, ")");
+	return finish(&buf);
+}
+
+/* Drop expression wrappers that only hold one child. */
+static Node *lf_arith (Node *n) {
+	while (n && n->token == token_expression && n->value != token_operator && n->child_kind == CHILD_NODES
+			&& n->child.nodes && n->child.nodes->length == 1) n = n->child.nodes->items[0];
+	return n;
+}
+
+/* Whether a node, after unwrapping, is a binary operator of this kind. */
+static int lf_arith_op (Node *n, int64_t op) {
+	n = lf_arith(n);
+	return n && n->token == token_expression && n->value == token_operator && n->props == op
+		&& n->child_kind == CHILD_NODES && n->child.nodes && n->child.nodes->length == 2;
+}
+
+/* The memo arity of a pure function: 1 or 2, or 0 when it is not memoized. */
 static int memo_arity (Node *fn);
 
 /* a pure stable call, expanded into the fast loop with its arguments taken from loop locals */
@@ -3416,6 +4122,7 @@ static Text *lf_inline (Node *n, Node *frame) {
 	return finish(&buf);
 }
 
+/* A C value expression for a fast-loop operand. */
 static Text *lf_value (Node *n, Node *frame) {
 	if (lf_constant(n)) return text_ascii(lf_constant(n));
 	if (n && n->token != token_identifier) {
@@ -3522,9 +4229,12 @@ static Text *lf_value (Node *n, Node *frame) {
 		return lf_inline(n, frame);
 	}
 	if (int_cast(n)) return lf_call("any_to_cast", lf_value(rhs, frame), text_ascii("9"));
+	Text *fused = lf_fused(n, frame, 0);
+	if (fused) return fused;
 	return lf_call(lf_operator(n->props), lf_value(lhs, frame), lf_value(rhs, frame));
 }
 
+/* A C i64 expression for a fast-loop value. */
 static Text *lf_int (Node *n, Node *frame) {
 	int64_t v;
 	int typed = 0;
@@ -3618,19 +4328,37 @@ static Text *lf_condition (Node *n, Node *frame) {
 	return finish(&buf);
 }
 
+/* Compile a nested while or for inside a fast loop. */
 static Text *lf_loop (Node *n);
+/* Compile the body of a fast loop. */
 static Text *lf_loop_body (Node *n);
+/* Compile a block inside a fast loop. */
 static Text *lf_body (Node *body);
+/* The coefficient local of a plain variable in the whole-number copy. */
 static Text *lf_cof (Node *n, Node *frame);
+/* A whole-number coefficient expression. */
 static Text *lf_whole_value (Node *n, Node *frame);
+/* A statement in the whole-number copy. */
 static Text *lf_whole_statement (Node *n, Node *frame);
+/* A condition in the whole-number copy. */
 static Text *lf_whole_condition (Node *n, Node *frame);
+/* A nested loop in the whole-number copy. */
 static Text *lf_whole_loop (Node *n);
+/* Whether a scalar loop can stay on whole-number coefficients. */
 static int lf_whole_ok (Node *n);
+/* A decimal value expression in the number copy of a fast loop. */
 static Text *lf_num_value (Node *n, Node *frame);
+/* C text for a decimal constant, or NULL. */
+static Text *const_dec_text (Node *n);
+/* true or false for a comparison of decimal constants, or NULL. */
+static Text *const_cmp_text (Node *n);
+/* A statement in the number copy of a fast loop. */
 static Text *lf_num_statement (Node *n, Node *frame);
+/* A condition in the number copy of a fast loop. */
 static Text *lf_num_condition (Node *n, Node *frame);
+/* A nested loop in the number copy of a fast loop. */
 static Text *lf_num_loop (Node *n);
+/* Whether a loop can run in the number copy. */
 static int lf_num_ok (Node *n);
 static int lf_ix;
 static int64_t lf_ix_limit;
@@ -3638,6 +4366,7 @@ static int lf_ix_lim;
 static int64_t lf_ix_cmp;
 static Node *lf_ix_for;
 
+/* Emit the for-index limit: a local shifted down, or a constant. */
 static void put_lf_ix_limit (Buf *buf) {
 	if (lf_ix_lim >= 0) {
 		put_lf_name(buf, "_lv", lf_ix_lim);
@@ -3685,7 +4414,11 @@ static Text *lf_raw_write (Buf *buf, int k, const char *i, const char *x, Node *
 		} else {
 			Buf at = buf_new();
 			put_lf_at(&at, k, i);
-			put_text(buf, lf_call(lf_compound(n->props), finish(&at), lf_value(nodes_get(n->child.nodes, 1), frame)));
+			Text *place = finish(&at);
+			Node *rhs = nodes_get(n->child.nodes, 1);
+			Text *fused = (n->props == token_assignment_addition || n->props == token_assignment_subtract)
+				? lf_fused_assign(place, n->props, rhs, frame, 0) : NULL;
+			put_text(buf, fused ? fused : lf_call(lf_compound(n->props), place, lf_value(rhs, frame)));
 		}
 		put(buf, ";_lz=any_to_exo(");
 		put(buf, x);
@@ -3723,6 +4456,7 @@ static Text *lf_raw_write (Buf *buf, int k, const char *i, const char *x, Node *
 	return finish(buf);
 }
 
+/* Compile one statement of a fast loop. */
 static Text *lf_statement (Node *n, Node *frame) {
 	if (n->token == token_statement && n->value == token_if) {
 		Node *otherwise = nodes_get(n->child.nodes, 2);
@@ -3754,7 +4488,9 @@ static Text *lf_statement (Node *n, Node *frame) {
 		} else if (n->props == token_initialize || n->props == token_assignment) {
 			put_text(&buf, lf_value(rhs, frame));
 		} else {
-			put_text(&buf, lf_call(lf_compound(n->props), var, lf_value(rhs, frame)));
+			Text *fused = (n->props == token_assignment_addition || n->props == token_assignment_subtract)
+				? lf_fused_assign(var, n->props, rhs, frame, 0) : NULL;
+			put_text(&buf, fused ? fused : lf_call(lf_compound(n->props), var, lf_value(rhs, frame)));
 		}
 		put(&buf, ";");
 		return finish(&buf);
@@ -3784,7 +4520,11 @@ static Text *lf_statement (Node *n, Node *frame) {
 		put_i64(&buf, t);
 		put(&buf, "=");
 		if (plain) put_text(&buf, lf_value(rhs, frame));
-		else put_text(&buf, lf_call(lf_compound(n->props), lf_value(lhs, frame), lf_value(rhs, frame)));
+		else {
+			Text *fused = (n->props == token_assignment_addition || n->props == token_assignment_subtract)
+				? lf_fused_assign(lf_value(lhs, frame), n->props, rhs, frame, 0) : NULL;
+			put_text(&buf, fused ? fused : lf_call(lf_compound(n->props), lf_value(lhs, frame), lf_value(rhs, frame)));
+		}
 		int at = shape_index(nodes_get(lhs->child.nodes, 0), flt_field_key(lhs)->child.str);
 		if (at >= 0) {
 			put(&buf, ";if(any_is_sub(_fo");
@@ -3856,7 +4596,10 @@ static Text *lf_statement (Node *n, Node *frame) {
 	} else {
 		Buf at = buf_new();
 		put_lf_at(&at, k, i);
-		put_text(&buf, lf_call(lf_compound(n->props), finish(&at), lf_value(rhs, frame)));
+		Text *place = finish(&at);
+		Text *fused = (n->props == token_assignment_addition || n->props == token_assignment_subtract)
+			? lf_fused_assign(place, n->props, rhs, frame, 0) : NULL;
+		put_text(&buf, fused ? fused : lf_call(lf_compound(n->props), place, lf_value(rhs, frame)));
 	}
 	int64_t site = lf_site++;
 	put(&buf, ";if(__builtin_expect((u64)");
@@ -3883,6 +4626,133 @@ static Text *lf_statement (Node *n, Node *frame) {
 	return finish(&buf);
 }
 
+/* an update o.k = o.k + c, o.k = c + o.k, o.k = o.k - c, or its compound form */
+typedef struct {
+	Node *obj;
+	Text *key;
+	Node *delta;
+	int sub;
+} LfDecUpdate;
+
+/* Drop expression wrappers that only hold one child. */
+static Node *lf_dg_unwrap (Node *n) {
+	while (n && n->token == token_expression && n->value != token_operator && n->child_kind == CHILD_NODES
+			&& n->child.nodes && n->child.nodes->length == 1) n = n->child.nodes->items[0];
+	return n;
+}
+
+/* Whether two identifiers are the same untyped variable in this loop. */
+static int lf_same_object (Node *a, Node *b, Node *frame) {
+	if (!a || !b || a->token != token_identifier || b->token != token_identifier || a->self || b->self) return 0;
+	if (is_int_id(a) || is_int_id(b) || is_flt_id(a) || is_flt_id(b)) return 0;
+	return text_equal(lf_value(a, frame), lf_value(b, frame));
+}
+
+/* Whether a delta is a decimal literal or an untyped loop variable. */
+static int lf_dec_delta (Node *n, Node *frame) {
+	if (!n) return 0;
+	if (n->token == token_literal) return n->value == token_number && n->literal_exact == 1;
+	if (n->token == token_identifier && !n->self && lf_value_var(n, frame)) return 1;
+	return 0;
+}
+
+/* Whether a statement adds or subtracts a decimal from one field of an object. */
+static int lf_dec_update (Node *n, Node *frame, LfDecUpdate *u) {
+	n = lf_dg_unwrap(n);
+	if (!n || n->token != token_expression || n->value != token_operator || n->child_kind != CHILD_NODES
+			|| !n->child.nodes || n->child.nodes->length != 2) return 0;
+	Node *lhs = nodes_get(n->child.nodes, 0), *rhs = lf_dg_unwrap(nodes_get(n->child.nodes, 1));
+	Node *key = flt_field_key(lhs);
+	if (!key || !rhs) return 0;
+	Node *obj = nodes_get(lhs->child.nodes, 0);
+	if (!obj || obj->token != token_identifier || obj->self || is_int_id(obj) || is_flt_id(obj)) return 0;
+	u->obj = obj;
+	u->key = key->child.str;
+	u->delta = NULL;
+	u->sub = 0;
+	if (n->props == token_assignment_addition || n->props == token_assignment_subtract) {
+		u->delta = rhs;
+		u->sub = n->props == token_assignment_subtract;
+	} else if (n->props == token_assignment && rhs->token == token_expression && rhs->value == token_operator
+			&& (rhs->props == token_addition || rhs->props == token_subtract)
+			&& rhs->child_kind == CHILD_NODES && rhs->child.nodes && rhs->child.nodes->length == 2 && !lf_typed(rhs)) {
+		Node *a = lf_dg_unwrap(nodes_get(rhs->child.nodes, 0)), *b = lf_dg_unwrap(nodes_get(rhs->child.nodes, 1));
+		Node *ak = flt_field_key(a), *bk = flt_field_key(b);
+		if (ak && text_equal(ak->child.str, u->key) && lf_same_object(obj, nodes_get(a->child.nodes, 0), frame)) {
+			u->delta = b;
+			u->sub = rhs->props == token_subtract;
+		} else if (rhs->props == token_addition && bk && text_equal(bk->child.str, u->key)
+				&& lf_same_object(obj, nodes_get(b->child.nodes, 0), frame)) {
+			u->delta = a;
+		}
+	}
+	if (!lf_dec_delta(u->delta, frame)) return 0;
+	if (u->sub && u->delta->token == token_literal && u->delta->literal_coef == -(1LL << 55)) return 0;
+	return 1;
+}
+
+/* consecutive independent decimal updates of one object, done together */
+static size_t lf_dec_group (Buf *buf, NodeList *entries, size_t i, Node *body) {
+	LfDecUpdate u[8];
+	int n = 0;
+	for (; i + (size_t)n < entries->length && n < 8; n++) {
+		if (!lf_dec_update(entries->items[i + (size_t)n], body, &u[n])) break;
+		if (n && !lf_same_object(u[0].obj, u[n].obj, body)) break;
+		int dup = 0;
+		for (int k = 0; k < n; k++) if (text_equal(u[k].key, u[n].key)) dup = 1;
+		if (dup) break;
+	}
+	if (n < 2) return 0;
+
+	int constant = 1, hinted = 1;
+	for (int k = 0; k < n; k++) {
+		if (u[k].delta->token != token_literal) constant = 0;
+		if (shape_index(u[k].obj, u[k].key) < 0) hinted = 0;
+	}
+	put(buf, "{const i64 _dgk[]={");
+	for (int k = 0; k < n; k++) {
+		if (k) put(buf, ",");
+		put_fmt(buf, "str_to_any(_s%lld)", (long long)string_slot(u[k].key));
+	}
+	put(buf, "};");
+	if (hinted) {
+		put(buf, "static const i64 _dgh[]={");
+		for (int k = 0; k < n; k++) {
+			if (k) put(buf, ",");
+			put_i64(buf, shape_index(u[k].obj, u[k].key));
+		}
+		put(buf, "};");
+	}
+	put(buf, constant ? "static const i64 _dgd[]={" : "i64 _dgd[]={");
+	for (int k = 0; k < n; k++) {
+		if (k) put(buf, ",");
+		if (u[k].sub && u[k].delta->token == token_literal) {
+			put_fmt(buf, "any_to_dec(%lldLL,%lldLL)", (long long)-u[k].delta->literal_coef, (long long)u[k].delta->props);
+		} else put_text(buf, lf_value(u[k].delta, body));
+	}
+	put(buf, "};static dg_entry _dgc[DG_WAYS];int _dgok=1;");
+	if (!constant) {
+		for (int k = 0; k < n; k++) {
+			if (u[k].sub && u[k].delta->token != token_literal)
+				put_fmt(buf, "_dgok&=dg_negate(_dgd[%d],&_dgd[%d]);", k, k);
+			else if (u[k].delta->token != token_literal)
+				put_fmt(buf, "_dgok&=!any_is_nan(_dgd[%d]);", k);
+		}
+	}
+	int whole = constant && hinted;
+	for (int k = 0; whole && k < n; k++) {
+		if ((u[k].delta->props & 0xFF) != 0) whole = 0;
+		if (shape_index(u[k].obj, u[k].key) != shape_index(u[0].obj, u[0].key) + k) whole = 0;
+	}
+	put_fmt(buf, "if(!_dgok||!%s(", whole ? "dg_update_int" : "dg_update");
+	put_text(buf, lf_value(u[0].obj, body));
+	put_fmt(buf, ",%d,_dgk,_dgd,%s,_dgc)){", n, hinted ? "_dgh" : "0");
+	for (int k = 0; k < n; k++) put_text(buf, lf_statement(entries->items[i + (size_t)k], body));
+	put(buf, "}}");
+	return (size_t)n;
+}
+
+/* Compile a block inside a fast loop. */
 static Text *lf_body (Node *body) {
 	Buf buf = buf_new();
 	NodeList *entries = body->child.nodes;
@@ -3910,11 +4780,17 @@ static Text *lf_body (Node *body) {
 				continue;
 			}
 		}
+		size_t grouped = lf_dec_group(&buf, entries, i, body);
+		if (grouped) {
+			i += grouped - 1;
+			continue;
+		}
 		put_text(&buf, lf_statement(entries->items[i], body));
 	}
 	return finish(&buf);
 }
 
+/* The coefficient local of a plain variable in the whole-number copy. */
 static Text *lf_cof (Node *n, Node *frame) {
 	Buf buf = buf_new();
 	put_lf_name(&buf, "_lc", lf_var(n, frame, 2));
@@ -3935,6 +4811,7 @@ static void put_lf_whole_fail (Buf *buf) {
 	put(buf, ";");
 }
 
+/* Keep a coefficient in range, or box the locals and leave the whole-number copy. */
 static Text *lf_whole_fit (Text *expr) {
 	Buf buf = buf_new();
 	put(&buf, "({i64 _wf=");
@@ -3945,6 +4822,7 @@ static Text *lf_whole_fit (Text *expr) {
 	return finish(&buf);
 }
 
+/* A whole-number add, subtract or multiply that leaves the copy on overflow. */
 static Text *lf_whole_binop (const char *op, Text *a, Text *b) {
 	Buf buf = buf_new();
 	put(&buf, "({i64 _wa=");
@@ -3959,6 +4837,7 @@ static Text *lf_whole_binop (const char *op, Text *a, Text *b) {
 	return finish(&buf);
 }
 
+/* A whole-number coefficient expression. */
 static Text *lf_whole_value (Node *n, Node *frame) {
 	if (lf_constant(n)) {
 		if (lf_constant(n)[0] == 't') return text_ascii("1LL");
@@ -3994,6 +4873,7 @@ static Text *lf_whole_value (Node *n, Node *frame) {
 	return lf_whole_value(lhs, frame);
 }
 
+/* A condition in the whole-number copy. */
 static Text *lf_whole_condition (Node *n, Node *frame) {
 	while (n->token == token_expression && n->value != token_operator && n->child.nodes->length == 1) n = n->child.nodes->items[0];
 	Buf buf = buf_new();
@@ -4003,6 +4883,7 @@ static Text *lf_whole_condition (Node *n, Node *frame) {
 	return finish(&buf);
 }
 
+/* A statement in the whole-number copy. */
 static Text *lf_whole_statement (Node *n, Node *frame) {
 	if (n->token == token_statement && n->value == token_if) {
 		Node *otherwise = nodes_get(n->child.nodes, 2);
@@ -4046,6 +4927,7 @@ static Text *lf_whole_statement (Node *n, Node *frame) {
 	return lf_statement(n, frame);
 }
 
+/* A nested loop in the whole-number copy. */
 static Text *lf_whole_loop (Node *n) {
 	NodeList *parts = n->child.nodes;
 	Buf buf = buf_new();
@@ -4109,6 +4991,7 @@ static int lf_num_expr_ok (Node *n) {
 	return n->child.nodes->length == 2 && lf_num_expr_ok(n->child.nodes->items[0]) && lf_num_expr_ok(n->child.nodes->items[1]);
 }
 
+/* Whether a number-copy condition is a comparison of decimal expressions. */
 static int lf_num_cond_ok (Node *n) {
 	while (n && n->token == token_expression && n->value != token_operator && n->child_kind == CHILD_NODES && n->child.nodes && n->child.nodes->length == 1)
 		n = n->child.nodes->items[0];
@@ -4119,6 +5002,7 @@ static int lf_num_cond_ok (Node *n) {
 	return lf_num_expr_ok(n->child.nodes->items[0]) && lf_num_expr_ok(n->child.nodes->items[1]);
 }
 
+/* Whether a loop can run in the number copy. */
 static int lf_num_ok (Node *n) {
 	if (!n) return 0;
 	if (n->token == token_statement && n->value == token_if) {
@@ -4157,6 +5041,7 @@ static int lf_num_ok (Node *n) {
 	return 0;
 }
 
+/* Whether the tree assigns a variable with this name. */
 static int lf_writes (Node *n, Text *name) {
 	if (!n || !name) return 0;
 	if (n->token == token_expression && n->value == token_operator && n->child_kind == CHILD_NODES && n->child.nodes) {
@@ -4218,7 +5103,10 @@ static void lf_find_index (Node *n, Node *frame) {
 	(void)step;
 }
 
+/* A decimal value expression in the number copy of a fast loop. */
 static Text *lf_num_value (Node *n, Node *frame) {
+	Text *folded = const_dec_text(n);
+	if (folded) return folded;
 	if (n->token == token_literal) {
 		Buf buf = buf_new();
 		put(&buf, "any_to_dec(");
@@ -4242,6 +5130,8 @@ static Text *lf_num_value (Node *n, Node *frame) {
 		put(&buf, ";((i08)_nb!=-128)?num_add(_na,_nb,-1):any_to_sub(_na,_nb);})");
 		return finish(&buf);
 	}
+	Text *fused_num = lf_fused(n, frame, 1);
+	if (fused_num) return fused_num;
 	if (n->props == token_addition || n->props == token_subtract) {
 		Buf buf = buf_new();
 		put(&buf, "({i64 _na=");
@@ -4258,8 +5148,50 @@ static Text *lf_num_value (Node *n, Node *frame) {
 	return lf_call("any_to_mod", lf_num_value(lhs, frame), lf_num_value(rhs, frame));
 }
 
+/* Fuse a multiply with a following add, subtract or divide, or NULL. */
+static Text *lf_fused (Node *n, Node *frame, int numeric) {
+	if (!n || n->child_kind != CHILD_NODES || !n->child.nodes || n->child.nodes->length != 2) return NULL;
+	Node *lhs = lf_arith(n->child.nodes->items[0]), *rhs = lf_arith(n->child.nodes->items[1]);
+	if (!lhs || !rhs) return NULL;
+	if (n->props == token_division && lf_arith_op(lhs, token_multiply)) {
+		Node *m = lf_arith(lhs);
+		return lf_call3("any_mul_div",
+			numeric ? lf_num_value(m->child.nodes->items[0], frame) : lf_value(m->child.nodes->items[0], frame),
+			numeric ? lf_num_value(m->child.nodes->items[1], frame) : lf_value(m->child.nodes->items[1], frame),
+			numeric ? lf_num_value(rhs, frame) : lf_value(rhs, frame));
+	}
+	if (n->props == token_addition || n->props == token_subtract) {
+		Node *mul = NULL, *other = NULL;
+		int mul_left = 0;
+		if (lf_arith_op(lhs, token_multiply)) { mul = lf_arith(lhs); other = rhs; mul_left = 1; }
+		else if (lf_arith_op(rhs, token_multiply)) { mul = lf_arith(rhs); other = lhs; }
+		if (!mul) return NULL;
+		Text *a = numeric ? lf_num_value(mul->child.nodes->items[0], frame) : lf_value(mul->child.nodes->items[0], frame);
+		Text *b = numeric ? lf_num_value(mul->child.nodes->items[1], frame) : lf_value(mul->child.nodes->items[1], frame);
+		Text *c = numeric ? lf_num_value(other, frame) : lf_value(other, frame);
+		if (n->props == token_addition) return lf_call3("any_mul_add", a, b, c);
+		if (mul_left) return lf_call3("any_mul_sub", a, b, c);
+		return lf_call3("any_sub_mul", c, a, b);
+	}
+	return NULL;
+}
+
+/* Fuse a compound add or subtract of a product into a place, or NULL. */
+static Text *lf_fused_assign (Text *place, int64_t op, Node *rhs, Node *frame, int numeric) {
+	if (!lf_arith_op(rhs, token_multiply)) return NULL;
+	Node *m = lf_arith(rhs);
+	Text *a = numeric ? lf_num_value(m->child.nodes->items[0], frame) : lf_value(m->child.nodes->items[0], frame);
+	Text *b = numeric ? lf_num_value(m->child.nodes->items[1], frame) : lf_value(m->child.nodes->items[1], frame);
+	if (op == token_assignment_addition) return lf_call3("any_mul_add", a, b, place);
+	if (op == token_assignment_subtract) return lf_call3("any_sub_mul", place, a, b);
+	return NULL;
+}
+
+/* A condition in the number copy of a fast loop. */
 static Text *lf_num_condition (Node *n, Node *frame) {
 	while (n->token == token_expression && n->value != token_operator && n->child.nodes->length == 1) n = n->child.nodes->items[0];
+	Text *folded_cmp = const_cmp_text(n);
+	if (folded_cmp) return text_ascii(folded_cmp->units && folded_cmp->units[0] == 't' ? "1" : "0");
 	Buf buf = buf_new();
 	if (n->props == token_compare || n->props == token_uncompare) {
 		put(&buf, n->props == token_uncompare ? "(!val_eq(" : "(val_eq(");
@@ -4287,6 +5219,7 @@ static Text *lf_num_condition (Node *n, Node *frame) {
 	return finish(&buf);
 }
 
+/* A statement in the number copy of a fast loop. */
 static Text *lf_num_statement (Node *n, Node *frame) {
 	if (n->token == token_statement && n->value == token_if) {
 		Node *otherwise = nodes_get(n->child.nodes, 2);
@@ -4324,12 +5257,16 @@ static Text *lf_num_statement (Node *n, Node *frame) {
 		put(&buf, n->props == token_increment ? "1):any_to_add(_na,any_to_dec(1,0));})" : "-1):any_to_sub(_na,any_to_dec(1,0));})");
 	} else if (n->props == token_initialize || n->props == token_assignment) put_text(&buf, lf_num_value(rhs, frame));
 	else if (n->props == token_assignment_addition || n->props == token_assignment_subtract) {
-		put(&buf, "({i64 _na=");
-		put_text(&buf, lf_local(lhs, frame, 2));
-		put(&buf, ",_nb=");
-		put_text(&buf, lf_num_value(rhs, frame));
-		put(&buf, ";((i08)_na!=-128&&(i08)_nb!=-128)?num_add(_na,_nb,");
-		put(&buf, n->props == token_assignment_addition ? "1):any_to_add(_na,_nb);})" : "-1):any_to_sub(_na,_nb);})");
+		Text *fused = lf_fused_assign(lf_local(lhs, frame, 2), n->props, rhs, frame, 1);
+		if (fused) put_text(&buf, fused);
+		else {
+			put(&buf, "({i64 _na=");
+			put_text(&buf, lf_local(lhs, frame, 2));
+			put(&buf, ",_nb=");
+			put_text(&buf, lf_num_value(rhs, frame));
+			put(&buf, ";((i08)_na!=-128&&(i08)_nb!=-128)?num_add(_na,_nb,");
+			put(&buf, n->props == token_assignment_addition ? "1):any_to_add(_na,_nb);})" : "-1):any_to_sub(_na,_nb);})");
+		}
 	} else if (n->props == token_assignment_multiply) put_text(&buf, lf_call("any_to_mul", lf_local(lhs, frame, 2), lf_num_value(rhs, frame)));
 	else if (n->props == token_assignment_division) put_text(&buf, lf_call("any_to_div", lf_local(lhs, frame, 2), lf_num_value(rhs, frame)));
 	else put_text(&buf, lf_call("any_to_mod", lf_local(lhs, frame, 2), lf_num_value(rhs, frame)));
@@ -4337,6 +5274,7 @@ static Text *lf_num_statement (Node *n, Node *frame) {
 	return finish(&buf);
 }
 
+/* A nested loop in the number copy of a fast loop. */
 static Text *lf_num_loop (Node *n) {
 	NodeList *parts = n->child.nodes;
 	Buf buf = buf_new();
@@ -4378,6 +5316,7 @@ static Text *lf_num_loop (Node *n) {
 	return finish(&buf);
 }
 
+/* Compile the body of a fast loop. */
 static Text *lf_loop_body (Node *n) {
 	NodeList *parts = n->child.nodes;
 	Buf buf = buf_new();
@@ -4400,6 +5339,171 @@ static Text *lf_loop_body (Node *n) {
 	return finish(&buf);
 }
 
+/* Drop expression wrappers that only hold one child. */
+static Node *lf_unwrap (Node *n) {
+	while (n && n->token == token_expression && n->value != token_operator && n->child_kind == CHILD_NODES
+			&& n->child.nodes && n->child.nodes->length == 1)
+		n = n->child.nodes->items[0];
+	return n;
+}
+
+/* a[index] of a plain array, when index is the loop variable */
+static int lf_map_elem (Node *n, Node *index, Node *frame) {
+	n = lf_unwrap(n);
+	if (!n || n->token != token_expression || n->value != token_operator
+			|| (n->props != token_membership && n->props != token_assignment_membership)) return -1;
+	if (!n->child.nodes || n->child.nodes->length != 2) return -1;
+	Node *a = lf_unwrap(n->child.nodes->items[0]), *i = lf_unwrap(n->child.nodes->items[1]);
+	if (!a || a->token != token_identifier || !i || i->token != token_identifier || !index) return -1;
+	if (!text_equal(i->child.str, index->child.str)) return -1;
+	return lf_var(a, frame, 1);
+}
+
+/* one decimal operand of a map: an array element, a plain variable, or a number literal */
+static int lf_map_operand (Node *n, Node *index, Node *frame, int *arr, Text **scalar) {
+	n = lf_unwrap(n);
+	*arr = -1;
+	*scalar = NULL;
+	if (!n) return 0;
+	int k = lf_map_elem(n, index, frame);
+	if (k >= 0) { *arr = k; return 1; }
+	if (n->token == token_literal && n->value == token_number && n->literal_exact == 1) {
+		Buf buf = buf_new();
+		put(&buf, "any_to_dec(");
+		put_i64(&buf, n->literal_coef);
+		put(&buf, ",");
+		put_i64(&buf, n->props);
+		put(&buf, ")");
+		*scalar = finish(&buf);
+		return 1;
+	}
+	if (n->token == token_identifier && !is_int_id(n) && !is_flt_id(n) && lf_var(n, frame, 2) >= 0) {
+		*scalar = lf_local(n, frame, 2);
+		return 1;
+	}
+	return 0;
+}
+
+/* a counted loop whose body is z[i] = x[i] +/- y[i], or the same with one scalar.
+   The map runs the in-range prefix; the ordinary loop resumes if an array is short. */
+static Text *lf_dec_map (Node *n) {
+	if (lf_raw || !lf_live || !n || n->value != token_for || !n->child.nodes || n->child.nodes->length < 2) return NULL;
+	Node *head = n->child.nodes->items[0], *body = n->child.nodes->items[1];
+	if (!head || !head->child.nodes || head->child.nodes->length != 3) return NULL;
+	Node *init = head->child.nodes->items[0], *cond = lf_unwrap(head->child.nodes->items[1]), *step = head->child.nodes->items[2];
+	if (!init || !cond || !step || step->value != token_operator || step->props != token_increment) return NULL;
+	Node *index = lf_unwrap(nodes_get(init->child.nodes, 0));
+	Node *step_id = lf_unwrap(nodes_get(step->child.nodes, 0));
+	if (!index || index->token != token_identifier || !step_id || step_id->token != token_identifier) return NULL;
+	if (!text_equal(index->child.str, step_id->child.str) || lf_writes(body, index->child.str)) return NULL;
+	if (cond->value != token_operator || (cond->props != token_less_than && cond->props != token_equal_less_than)) return NULL;
+	Node *lhs = lf_unwrap(nodes_get(cond->child.nodes, 0)), *lim = lf_unwrap(nodes_get(cond->child.nodes, 1));
+	if (!lhs || lhs->token != token_identifier || !text_equal(lhs->child.str, index->child.str) || !lim) return NULL;
+	int ix = lf_var(index, n, 2);
+	if (ix < 0) return NULL;
+	int inclusive = cond->props == token_equal_less_than;
+	Text *limit = NULL;
+	if (lim->token == token_literal && lim->value == token_number && lim->literal_exact == 1 && lim->props == 0) {
+		Buf b = buf_new();
+		put_i64(&b, lim->literal_coef);
+		put(&b, "LL");
+		limit = finish(&b);
+	} else if (lim->token == token_identifier && lf_var(lim, n, 2) >= 0 && !lf_writes(body, lim->child.str)) {
+		Buf b = buf_new();
+		put(&b, "((");
+		put_text(&b, lf_local(lim, n, 2));
+		put(&b, ")>>8)");
+		limit = finish(&b);
+	} else return NULL;
+
+	if (!body || body->token != token_subroutine || !body->child.nodes || body->child.nodes->length != 1) return NULL;
+	Node *stmt = body->child.nodes->items[0];
+	while (stmt && stmt->token != token_expression && stmt->child_kind == CHILD_NODES && stmt->child.nodes && stmt->child.nodes->length == 1)
+		stmt = stmt->child.nodes->items[0];
+	stmt = lf_unwrap(stmt);
+	if (!stmt || stmt->token != token_expression || stmt->value != token_operator || !stmt->child.nodes || stmt->child.nodes->length != 2)
+		return NULL;
+	int sign = 0, compound = 0;
+	Node *dest = lf_unwrap(stmt->child.nodes->items[0]), *rhs = lf_unwrap(stmt->child.nodes->items[1]);
+	if (stmt->props == token_assignment || stmt->props == token_initialize) {
+		if (!rhs || rhs->value != token_operator || (rhs->props != token_addition && rhs->props != token_subtract) || !rhs->child.nodes || rhs->child.nodes->length != 2)
+			return NULL;
+		sign = rhs->props == token_addition ? 1 : -1;
+	} else if (stmt->props == token_assignment_addition || stmt->props == token_assignment_subtract) {
+		compound = 1;
+		sign = stmt->props == token_assignment_addition ? 1 : -1;
+	} else return NULL;
+	int zk = lf_map_elem(dest, index, n);
+	if (zk < 0) return NULL;
+	int xa = -1, ya = -1, scalar_left = 0;
+	Text *xs = NULL, *ys = NULL;
+	if (compound) {
+		xa = zk;
+		if (!lf_map_operand(rhs, index, n, &ya, &ys)) return NULL;
+	} else {
+		if (!lf_map_operand(rhs->child.nodes->items[0], index, n, &xa, &xs)) return NULL;
+		if (!lf_map_operand(rhs->child.nodes->items[1], index, n, &ya, &ys)) return NULL;
+	}
+	if (xa < 0 && ya < 0) return NULL;
+	if (xa < 0) scalar_left = 1;
+	if (ya < 0 && xa < 0) return NULL;
+	/* two scalars is not a map; one missing array means the other side is the scalar */
+	if (xa >= 0 && ya >= 0 && (xs || ys)) return NULL;
+
+	Buf buf = buf_new();
+	put(&buf, "if(((");
+	put_lf_name(&buf, "_lv", ix);
+	put(&buf, ")&255)==0");
+	if (lim->token == token_identifier) {
+		put(&buf, "&&((");
+		put_text(&buf, lf_local(lim, n, 2));
+		put(&buf, ")&255)==0");
+	}
+	put(&buf, "){i64 _dm=");
+	put_lf_name(&buf, "_lv", ix);
+	put(&buf, ">>8,_dt=");
+	put_text(&buf, limit);
+	put(&buf, inclusive ? ";if(_dt<36028797018963967LL)_dt++;else _dt=_dm;" : ";");
+	put(&buf, "if(_dm>=0&&_dt>=_dm)_dm=");
+	if (xa >= 0 && ya >= 0) {
+		put(&buf, "num_add_map(");
+		put_lf_name(&buf, "_la", xa);
+		put(&buf, ",");
+		put_lf_name(&buf, "_ln", xa);
+		put(&buf, ",");
+		put_lf_name(&buf, "_la", ya);
+		put(&buf, ",");
+		put_lf_name(&buf, "_ln", ya);
+		put(&buf, ",");
+		put_lf_name(&buf, "_la", zk);
+		put(&buf, ",");
+		put_lf_name(&buf, "_ln", zk);
+		put(&buf, ",_dm,_dt,");
+		put_i64(&buf, sign);
+		put(&buf, ");");
+	} else {
+		put(&buf, "num_add_map_scalar(");
+		put_lf_name(&buf, "_la", xa >= 0 ? xa : ya);
+		put(&buf, ",");
+		put_lf_name(&buf, "_ln", xa >= 0 ? xa : ya);
+		put(&buf, ",");
+		put_text(&buf, xa < 0 ? xs : ys);
+		put(&buf, ",");
+		put_lf_name(&buf, "_la", zk);
+		put(&buf, ",");
+		put_lf_name(&buf, "_ln", zk);
+		put(&buf, ",_dm,_dt,");
+		put_i64(&buf, sign);
+		put(&buf, ",");
+		put_i64(&buf, scalar_left);
+		put(&buf, ");");
+	}
+	put_lf_name(&buf, "_lv", ix);
+	put(&buf, "=cof_to_dec(_dm);}");
+	return finish(&buf);
+}
+
+/* Compile a nested while or for inside a fast loop. */
 static Text *lf_loop (Node *n) {
 	NodeList *parts = n->child.nodes;
 	Buf buf = buf_new();
@@ -4415,6 +5519,8 @@ static Text *lf_loop (Node *n) {
 		NodeList *entries = parts->items[0]->child.nodes;
 		for (size_t i = 0; i + 2 < entries->length; i++) put_text(&buf, lf_statement(entries->items[i], n));
 	}
+	Text *map = lf_dec_map(n);
+	if (map) put_text(&buf, map);
 	put_text(&buf, lf_loop_body(n));
 	return finish(&buf);
 }
@@ -4563,13 +5669,20 @@ static void put_lf_num_path (Buf *buf, Node *n) {
 
 /* coefficient copy of a raw-integer loop: locals stay unboxed while every value is a whole number */
 static int lf_icoef_num (Node *n, Node *frame);
+/* Whether a coefficient-copy condition fits. */
 static int lf_icoef_cond (Node *n, Node *frame);
+/* Whether a coefficient-copy statement fits. */
 static int lf_icoef_stmt (Node *n, Node *frame);
+/* A coefficient expression in the raw-integer copy. */
 static Text *lf_icoef_value (Node *n, Node *frame);
+/* A condition in the raw-integer copy. */
 static Text *lf_icoef_condition (Node *n, Node *frame);
+/* A statement in the raw-integer copy. */
 static Text *lf_icoef_statement (Node *n, Node *frame);
+/* A nested loop in the raw-integer copy. */
 static Text *lf_icoef_loop (Node *n);
 
+/* Box the coefficient locals and jump out of the raw-integer copy. */
 static void lf_icoef_fail (Buf *buf) {
 	for (int k = 0; k < lf_n; k++) {
 		if (lf_array[k] != 2 || lf_bool[k]) continue;
@@ -4583,6 +5696,7 @@ static void lf_icoef_fail (Buf *buf) {
 	put(buf, ";");
 }
 
+/* Keep a coefficient in range, or leave the raw-integer copy. */
 static Text *lf_icoef_fit (Text *expr) {
 	Buf buf = buf_new();
 	put(&buf, "({i64 _wf=");
@@ -4593,6 +5707,7 @@ static Text *lf_icoef_fit (Text *expr) {
 	return finish(&buf);
 }
 
+/* A coefficient add, subtract or multiply that leaves the copy on overflow. */
 static Text *lf_icoef_binop (const char *op, Text *a, Text *b) {
 	Buf buf = buf_new();
 	put(&buf, "({i64 _wa=");
@@ -4607,6 +5722,7 @@ static Text *lf_icoef_binop (const char *op, Text *a, Text *b) {
 	return finish(&buf);
 }
 
+/* Whether a node is a boolean constant, comparison, or logical operator. */
 static int lf_icoef_boolish (Node *n) {
 	const char *c = lf_constant(n);
 	if (c && (c[0] == 't' || c[0] == 'f')) return 1;
@@ -4615,6 +5731,7 @@ static int lf_icoef_boolish (Node *n) {
 		|| n->props == token_compare || n->props == token_uncompare;
 }
 
+/* Mark locals that hold booleans, so the coefficient copy keeps them boxed. */
 static void lf_icoef_mark (Node *n, Node *frame) {
 	if (!n) return;
 	if (n->token == token_expression && n->value == token_operator && n->child_kind == CHILD_NODES && n->child.nodes
@@ -4643,6 +5760,7 @@ static void lf_icoef_mark (Node *n, Node *frame) {
 	}
 }
 
+/* Whether a node is a whole number in the coefficient copy. */
 static int lf_icoef_num (Node *n, Node *frame) {
 	if (!n) return 0;
 	if (n->token == token_literal) return n->value == token_number && n->literal_exact == 1 && n->props == 0;
@@ -4663,6 +5781,7 @@ static int lf_icoef_num (Node *n, Node *frame) {
 	return 0;
 }
 
+/* Whether a coefficient-copy condition fits. */
 static int lf_icoef_cond (Node *n, Node *frame) {
 	while (n && n->token == token_expression && n->value != token_operator && n->child_kind == CHILD_NODES && n->child.nodes && n->child.nodes->length == 1)
 		n = n->child.nodes->items[0];
@@ -4677,6 +5796,7 @@ static int lf_icoef_cond (Node *n, Node *frame) {
 	return lf_icoef_num(n, frame);
 }
 
+/* Whether a coefficient-copy statement fits. */
 static int lf_icoef_stmt (Node *n, Node *frame) {
 	if (!n) return 0;
 	if (n->token == token_statement && n->value == token_if) {
@@ -4726,6 +5846,7 @@ static int lf_icoef_stmt (Node *n, Node *frame) {
 	return 0;
 }
 
+/* A coefficient expression in the raw-integer copy. */
 static Text *lf_icoef_value (Node *n, Node *frame) {
 	if (n->token == token_literal) {
 		Buf buf = buf_new();
@@ -4778,6 +5899,7 @@ static Text *lf_icoef_value (Node *n, Node *frame) {
 	return finish(&buf);
 }
 
+/* A condition in the raw-integer copy. */
 static Text *lf_icoef_condition (Node *n, Node *frame) {
 	while (n->token == token_expression && n->value != token_operator && n->child.nodes->length == 1) n = n->child.nodes->items[0];
 	Buf buf = buf_new();
@@ -4822,6 +5944,7 @@ static Text *lf_icoef_condition (Node *n, Node *frame) {
 	return finish(&buf);
 }
 
+/* A statement in the raw-integer copy. */
 static Text *lf_icoef_statement (Node *n, Node *frame) {
 	if (n->token == token_statement && n->value == token_if) {
 		Node *otherwise = nodes_get(n->child.nodes, 2);
@@ -4913,6 +6036,7 @@ static Text *lf_icoef_statement (Node *n, Node *frame) {
 	return finish(&buf);
 }
 
+/* A nested loop in the raw-integer copy. */
 static Text *lf_icoef_loop (Node *n) {
 	NodeList *parts = n->child.nodes;
 	Buf buf = buf_new();
@@ -4937,8 +6061,9 @@ static Text *lf_icoef_loop (Node *n) {
 }
 
 /* the loop n with a fast copy in front of general, its compiled general copy, when it fits */
-#include "certified.c"
+#include "compile-float.c"
 
+/* Whether the tree contains a certified while. */
 static int cf_has_cert_while (Node *n) {
 	if (!n) return 0;
 	if (cf_while_ok(n)) return 1;
@@ -4947,7 +6072,8 @@ static int cf_has_cert_while (Node *n) {
 	return 0;
 }
 
-static Text *compile_fast_loop (Node *n, Text *general) {
+/* Build the fast copy of a loop, or return the general copy when it does not fit. */
+static Text *compile_fast_loop_copy (Node *n, Text *general) {
 	if (cf_plain_fallback) return general;
 	lf_n = lf_nframes = lf_full = 0;
 	lf_collect_frames(n);
@@ -5039,6 +6165,11 @@ static Text *compile_fast_loop (Node *n, Text *general) {
 	put(&buf, "{");
 	if (cf_has_cert_while(n)) lf_declare_inner_frames(&buf, n);
 	put(&buf, "i64 _lg=1;");
+	if (lf_dispatch) {
+		put(&buf, "if(");
+		put_text(&buf, lf_dispatch);
+		put(&buf, ")_lg=0;");
+	}
 	for (int k = 0; k < lf_n; k++) {
 		put_lf_name(&buf, "i64 _lv", k);
 		put(&buf, "=");
@@ -5123,6 +6254,64 @@ static Text *compile_fast_loop (Node *n, Text *general) {
 	return finish(&buf);
 }
 
+/* 1 when the loop has a field write the float fast block can take, 2 when one of them always writes a float */
+static int lf_float_writes (Node *n, Node *frame) {
+	if (!n) return 0;
+	if (n->token == token_statement && (n->value == token_while || n->value == token_for)) frame = n;
+	if (n->token == token_subroutine) frame = n;
+	if (n->token == token_expression && n->value == token_operator && n->child_kind == CHILD_NODES && n->child.nodes
+			&& flt_field_key(nodes_get(n->child.nodes, 0)) && fast_stmt(n, frame))
+		return is_flt_expr(nodes_get(n->child.nodes, 1)) ? 2 : 1;
+	int found = 0;
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) {
+			int f = lf_float_writes(n->child.nodes->items[i], frame);
+			if (f > found) found = f;
+		}
+	}
+	return found;
+}
+
+/* a loop whose field writes may be floats or decimals chooses by the values it starts with */
+static Text *compile_fast_loop (Node *n, Text *general) {
+	if (cf_plain_fallback) return general;
+	int floats = lf_float_writes(n, n);
+	if (!floats) return compile_fast_loop_copy(n, general);
+	if (floats == 2) return general;
+	lf_n = lf_nframes = lf_full = 0;
+	lf_collect_frames(n);
+	if (lf_full || !lf_loop_ok(n)) return general;
+	Buf guard = buf_new();
+	int count = 0, arrays = 0;
+	for (int k = 0; k < lf_n; k++) {
+		arrays += lf_array[k] == 1;
+		if (lf_array[k] == 0 || lf_inner[k]) continue;
+		if (count++) put(&guard, "||");
+		put(&guard, "lf_float_values(");
+		put_text(&guard, lf_place[k]);
+		put(&guard, ")");
+	}
+	if (!count) return general;
+	Text *check = finish(&guard);
+	if (arrays) {
+		lf_dispatch = check;
+		Text *fast = compile_fast_loop_copy(n, general);
+		lf_dispatch = NULL;
+		return fast;
+	}
+	Text *fast = compile_fast_loop_copy(n, general);
+	if (fast == general) return general;
+	Buf buf = buf_new();
+	put(&buf, "{if(");
+	put_text(&buf, check);
+	put(&buf, "){");
+	put_text(&buf, general);
+	put(&buf, "}else");
+	put_text(&buf, fast);
+	put(&buf, "}");
+	return finish(&buf);
+}
+
 /* ------------------------------------------------------------------ versioned loops
 
    A loop that calls nothing, whose body starts with statements x = a[i] (an int index, a not x) or
@@ -5159,7 +6348,10 @@ static int vl_fits (Node *loop, Node *body) {
 	if (body->types == token_subroutine || !hoist_pure(loop) || frame_has(body, token_continue)) return 0;
 	lf_n = lf_nframes = lf_full = 0;
 	lf_collect_frames(loop);
-	if (!lf_full && lf_loop_ok(loop)) {
+	lf_exclude_float = 1;
+	int lf_ok = !lf_full && lf_loop_ok(loop);
+	lf_exclude_float = 0;
+	if (lf_ok) {
 		for (int k = 0; k < lf_n; k++) if (lf_array[k] == 1) return 0;
 	}
 	NodeList *entries = body->child.nodes;
@@ -5188,12 +6380,14 @@ static int vl_invariant (Node *n) {
 	return vl_loop && n && n->token == token_identifier && !n->self && n->child_kind == CHILD_STR && !vl_assigns(vl_loop, n->child.str);
 }
 
+/* Emit a versioned-loop label. */
 static void put_vl_label (Buf *buf, const char *prefix, int64_t exit) {
 	put(buf, prefix);
 	put_i64(buf, exit);
 	put(buf, ":;");
 }
 
+/* Whether an expression is a flt value: a flt name, a cast, sqrt, or arithmetic that includes one. */
 static int is_flt_expr (Node *n) {
 	if (!n) return 0;
 	if (is_flt_id(n)) return 1;
@@ -5218,6 +6412,7 @@ static int is_flt_expr (Node *n) {
 	return 0;
 }
 
+/* A C f64 expression for a flt value. */
 static Text *compile_flt_expr (Node *n, Node *frame, int64_t stack, int64_t index) {
 	if (!n) return text_ascii("0.0");
 	Node *sq = flt_sqrt_arg(n);
@@ -5439,12 +6634,14 @@ static Node *ready_id[READY_MAX];
 static int ready_n;
 static int inline_ok_fn[FUN_MAX], inline_pure_fn[FUN_MAX];
 
+/* Drop expression wrappers that only hold one child. */
 static Node *bind_unwrap (Node *n) {
 	while (n && n->token == token_expression && n->value != token_operator && n->child_kind == CHILD_NODES
 			&& n->child.nodes && n->child.nodes->length == 1) n = n->child.nodes->items[0];
 	return n;
 }
 
+/* Find or create the binding record for an identifier. -1 when there is none. */
 static int bind_of (Node *id, int create) {
 	if (!id || id->token != token_identifier) return -1;
 	Node *frame = NULL;
@@ -5472,11 +6669,13 @@ static int bind_of (Node *id, int create) {
 	return i;
 }
 
+/* The reserved index of a function literal, or -1 when it has none. */
 static int64_t fun_lookup (Node *fn) {
 	for (int i = 0; i < fun_n; i++) if (fun_nodes[i] == fn) return i;
 	return -1;
 }
 
+/* Reserve an index for every function literal in the tree. */
 static void fun_reserve (Node *n) {
 	if (!n) return;
 	if (n->token == token_literal && n->value == token_function && fun_n < FUN_MAX) fun_nodes[fun_n++] = n;
@@ -5485,6 +6684,7 @@ static void fun_reserve (Node *n) {
 	}
 }
 
+/* Whether an operator writes its left operand. */
 static int assign_op (int64_t op) {
 	switch (op) {
 		case token_initialize: case token_assignment: case token_assignment_addition:
@@ -5500,6 +6700,7 @@ static int assign_op (int64_t op) {
 	}
 }
 
+/* Record a write to an identifier and whether it stores one function literal. */
 static void bind_write_id (Node *id, Node *rhs, int plain) {
 	int b = bind_of(id, 1);
 	if (b < 0) return;
@@ -5526,6 +6727,7 @@ static void bind_write_id (Node *id, Node *rhs, int plain) {
 	bind_from[b] = -1;
 }
 
+/* Record writes through an assignment target. */
 static void bind_write_lhs (Node *lhs, Node *rhs, int plain) {
 	lhs = bind_unwrap(lhs);
 	if (!lhs) return;
@@ -5542,6 +6744,7 @@ static void bind_write_lhs (Node *lhs, Node *rhs, int plain) {
 	}
 }
 
+/* Scan the tree for assignments, parameters, loop bindings and catch bindings. */
 static void bind_scan (Node *n) {
 	if (!n) return;
 	if (n->token == token_expression && n->value == token_operator && n->child_kind == CHILD_NODES && n->child.nodes) {
@@ -5578,16 +6781,19 @@ static void bind_scan (Node *n) {
 	}
 }
 
+/* Whether this call site is known to run after the callee's store. */
 static int call_ready (Node *id) {
 	for (int i = 0; i < ready_n; i++) if (ready_id[i] == id) return 1;
 	return 0;
 }
 
+/* Mark a call site as running after the callee's store. */
 static void ready_mark (Node *id) {
 	if (!id || ready_n == READY_MAX || call_ready(id)) return;
 	ready_id[ready_n++] = id;
 }
 
+/* The function a stable name holds, or NULL. */
 static Node *stable_callee (Node *callee) {
 	callee = bind_unwrap(callee);
 	if (!callee || callee->token != token_identifier) return NULL;
@@ -5596,6 +6802,7 @@ static Node *stable_callee (Node *callee) {
 	return bind_fn[b];
 }
 
+/* The function a top-level call was recorded as holding, or NULL. */
 static Node *flow_known (Node *id) {
 	for (int i = 0; i < flow_n; i++) if (flow_id[i] == id) return flow_fn[i];
 	return NULL;
@@ -5610,10 +6817,12 @@ static Node *known_callee (Node *callee) {
 	return flow_known(callee);
 }
 
+/* Whether a binding was stored once and never moved. */
 static int bind_fixed (int b) {
 	return b >= 0 && bind_held[b] && !bind_moved[b];
 }
 
+/* The value of a named entry in an object literal, or NULL. */
 static Node *lit_prop_value (Node *lit, Text *key) {
 	if (!lit || !key || lit->token != token_subroutine || lit->types != token_subroutine
 			|| lit->child_kind != CHILD_NODES || !lit->child.nodes) return NULL;
@@ -5625,12 +6834,14 @@ static Node *lit_prop_value (Node *lit, Text *key) {
 	return NULL;
 }
 
+/* Record that a property of a binding is written. */
 static void prop_mark (int b, Text *key) {
 	if (b < 0 || prop_n == PROP_MAX) return;
 	prop_bind[prop_n] = b;
 	prop_key[prop_n++] = key;
 }
 
+/* Whether a property of a binding, or any property, is written. */
 static int prop_written (int b, Text *key) {
 	for (int i = 0; i < prop_n; i++) {
 		if (prop_bind[i] != b) continue;
@@ -5639,6 +6850,7 @@ static int prop_written (int b, Text *key) {
 	return 0;
 }
 
+/* Whether the tree contains a call. Nested function literals are not entered. */
 static int hold_has_call (Node *n) {
 	if (!n) return 0;
 	if (n->token == token_expression && n->value == token_operator && n->props == token_expression) return 1;
@@ -5670,6 +6882,7 @@ static void hold_escape (Node *n, Node *parent, int64_t parent_props) {
 	if (n->superclass) hold_escape(n->superclass, n, 0);
 }
 
+/* Record property writes, and treat a write through a non-name as escaping every object. */
 static void hold_props (Node *n) {
 	if (!n) return;
 	if (n->token == token_expression && n->value == token_operator && n->child_kind == CHILD_NODES && n->child.nodes
@@ -5695,6 +6908,7 @@ static void hold_props (Node *n) {
 	if (n->superclass) hold_props(n->superclass);
 }
 
+/* Whether a method read on this receiver still holds the function from its object literal. */
 static int method_fixed (Node *recv, Node *key) {
 	recv = bind_unwrap(recv);
 	if (!recv || recv->token != token_identifier || !key || key->token != token_identifier) return 0;
@@ -5713,12 +6927,14 @@ static int method_fixed (Node *recv, Node *key) {
 static Node *flow_now[FLOW_SLOTS];
 static unsigned char flow_dirty[FLOW_SLOTS];
 
+/* Remember which function a top-level call holds. */
 static void flow_note (Node *id, Node *fn) {
 	if (!id || flow_n == FLOW_MAX) return;
 	flow_id[flow_n] = id;
 	flow_fn[flow_n++] = fn;
 }
 
+/* Mark globals that a function body may reassign. */
 static void flow_touch_dirty (Node *n) {
 	if (!n) return;
 	if (n->token == token_expression && n->value == token_operator && n->child_kind == CHILD_NODES && n->child.nodes
@@ -5739,13 +6955,17 @@ static void flow_touch_dirty (Node *n) {
 	if (n->superclass) flow_touch_dirty(n->superclass);
 }
 
+/* Forget the current function of every global a called function may reassign. */
 static void flow_clear_dirty (void) {
 	for (int i = 0; i < FLOW_SLOTS; i++) if (flow_dirty[i]) flow_now[i] = NULL;
 }
 
+/* Walk the program and record which function each top-level call holds. */
 static void flow_walk (Node *n);
+/* Forget globals written inside a loop, since the loop may run zero times. */
 static void flow_forget_writes (Node *n);
 
+/* Forget globals written inside a loop, since the loop may run zero times. */
 static void flow_forget_writes (Node *n) {
 	if (!n) return;
 	if (n->token == token_literal && n->value == token_function) return;
@@ -5760,11 +6980,13 @@ static void flow_forget_writes (Node *n) {
 	}
 }
 
+/* Walk each child of a node. */
 static void flow_walk_list (Node *n) {
 	if (!n || n->child_kind != CHILD_NODES || !n->child.nodes) return;
 	for (size_t i = 0; i < n->child.nodes->length; i++) flow_walk(n->child.nodes->items[i]);
 }
 
+/* Walk the program and record which function each top-level call holds. */
 static void flow_walk (Node *n) {
 	if (!n) return;
 	if (n->token == token_literal && n->value == token_function) {
@@ -5810,6 +7032,7 @@ static void flow_walk (Node *n) {
 	if (n->child_kind == CHILD_NODES && n->child.nodes) flow_walk_list(n);
 }
 
+/* Copy stability from an alias onto the name it was stored from. */
 static void bind_resolve (void) {
 	for (int pass = 0; pass < bind_n; pass++) {
 		int changed = 0;
@@ -5827,6 +7050,7 @@ static void bind_resolve (void) {
 
 static int bind_init_at[BIND_MAX];
 
+/* Record the first top-level statement that stores each binding. */
 static void bind_note_init (Node *n, int at) {
 	if (!n) return;
 	if (n->token == token_literal && n->value == token_function) return;
@@ -5842,6 +7066,7 @@ static void bind_note_init (Node *n, int at) {
 	}
 }
 
+/* Mark calls whose stable callee was stored before the first top-level call. */
 static void bind_late_ready (Node *n, int first_call) {
 	if (!n) return;
 	if (n->token == token_literal && n->value == token_function) {
@@ -5861,6 +7086,7 @@ static void bind_late_ready (Node *n, int first_call) {
 	}
 }
 
+/* Share escape and property writes between a name and the binding it aliases. */
 static void bind_share_aliases (void) {
 	for (int pass = 0; pass < bind_n; pass++) {
 		for (int i = 0; i < bind_n; i++) {
@@ -5874,13 +7100,16 @@ static void bind_share_aliases (void) {
 	}
 }
 
+/* Mark a binding as stored in the ready set. */
 static void init_mark_binding (Node *id, unsigned char *ready) {
 	int b = bind_of(id, 0);
 	if (b >= 0) ready[b] = 1;
 }
 
+/* Walk the tree in order and mark call sites that run after a stable store. */
 static void init_walk (Node *n, unsigned char *ready);
 
+/* Walk a function body with its own ready set, treating its name as stored when it is bound. */
 static void init_function (Node *fn, unsigned char *ready, Node *self) {
 	unsigned char inner[BIND_MAX];
 	memcpy(inner, ready, (size_t)bind_n);
@@ -5890,6 +7119,7 @@ static void init_function (Node *fn, unsigned char *ready, Node *self) {
 	}
 }
 
+/* Walk the tree in order and mark call sites that run after a stable store. */
 static void init_walk (Node *n, unsigned char *ready) {
 	if (!n) return;
 	if (n->token == token_literal && n->value == token_function) {
@@ -5938,6 +7168,7 @@ static void init_walk (Node *n, unsigned char *ready) {
 	}
 }
 
+/* Whether an identifier's target frame is this function. */
 static int inline_local_id (Node *id, Node *fn) {
 	if (!id || id->token != token_identifier || id->global || id->self) return 0;
 	Node *target = id->target ? id->target : id->frame;
@@ -5983,6 +7214,7 @@ static int inline_pure (Node *n, Node *fn) {
 	return 1;
 }
 
+/* Whether a function's parameters are plain names, at most eight, with no rest or self. */
 static int inline_params_ok (Node *fn) {
 	if (!fn || fn->child_kind != CHILD_NODES || !fn->child.nodes || fn->child.nodes->length != 2) return 0;
 	Node *params = fn->child.nodes->items[0];
@@ -5995,12 +7227,14 @@ static int inline_params_ok (Node *fn) {
 	return 1;
 }
 
+/* Whether a function was classified as inlinable. */
 static int inline_fn_ok (Node *fn) {
 	int64_t name = fun_lookup(fn);
 	if (name < 0 || name >= FUN_MAX || !inline_ok_fn[name]) return 0;
 	return 1;
 }
 
+/* Whether every call in the tree is to a function classified as pure. */
 static int inline_calls_pure (Node *n) {
 	if (!n) return 1;
 	if (n->token == token_expression && n->value == token_operator && n->props == token_expression
@@ -6015,6 +7249,7 @@ static int inline_calls_pure (Node *n) {
 	return 1;
 }
 
+/* How many argument-area slots the inlined body needs. */
 static int64_t inline_stack_need (Node *n, int64_t need) {
 	if (!n) return need;
 	if ((n->token == token_membership || (n->token == token_expression && n->props == token_membership))
@@ -6029,11 +7264,13 @@ static int64_t inline_stack_need (Node *n, int64_t need) {
 	return need;
 }
 
+/* Whether this function is already being inlined, so a recursive call stays a call. */
 static int inline_active_has (Node *fn) {
 	for (int i = 0; i < inline_depth; i++) if (inline_active[i] == fn) return 1;
 	return 0;
 }
 
+/* Classify which functions are pure and which calls can be inlined. */
 static void inline_classify (void) {
 	for (int i = 0; i < fun_n; i++) {
 		Node *fn = fun_nodes[i];
@@ -6061,6 +7298,7 @@ static void inline_classify (void) {
 	}
 }
 
+/* Analyze bindings, shapes and which functions can be inlined. */
 static void bind_analyze (Node *program) {
 	bind_n = 0;
 	fun_n = 0;
@@ -6112,6 +7350,7 @@ static Node shape_bad;
 static int shape_depth;
 static int prim_depth;
 
+/* Whether two object literals have the same keys in the same order. */
 static int shape_same (Node *a, Node *b) {
 	if (!a || !b || a == &shape_bad || b == &shape_bad) return 0;
 	if (!a->child.nodes || !b->child.nodes || a->child.nodes->length != b->child.nodes->length) return 0;
@@ -6122,14 +7361,17 @@ static int shape_same (Node *a, Node *b) {
 	return 1;
 }
 
+/* Merge two shapes, or the bad shape when they differ. */
 static Node *shape_merge (Node *a, Node *b) {
 	if (!a) return b;
 	if (!b || a == &shape_bad || b == &shape_bad) return &shape_bad;
 	return shape_same(a, b) ? a : &shape_bad;
 }
 
+/* The object literal whose shape a node always has, or NULL. */
 static Node *shape_of (Node *n);
 
+/* The shape every return of a function agrees on, or NULL. */
 static Node *shape_return (Node *n) {
 	if (!n) return NULL;
 	if (n->token == token_literal && n->value == token_function) return NULL;
@@ -6145,6 +7387,7 @@ static Node *shape_return (Node *n) {
 	return got;
 }
 
+/* The object literal whose shape a node always has, or NULL. */
 static Node *shape_of (Node *n) {
 	n = bind_unwrap(n);
 	if (!n || shape_depth > 8) return NULL;
@@ -6180,6 +7423,7 @@ static Node *shape_of (Node *n) {
 	return got && got != &shape_bad ? got : NULL;
 }
 
+/* Update each binding's shape from the values stored into it. */
 static void shape_scan (Node *n) {
 	if (!n) return;
 	if (n->token == token_expression && n->value == token_operator && n->child_kind == CHILD_NODES && n->child.nodes
@@ -6220,6 +7464,7 @@ static void shape_scan (Node *n) {
 	if (n->superclass) shape_scan(n->superclass);
 }
 
+/* Record the object shape each binding and array element still holds. */
 static void shape_analyze (Node *program) {
 	memset(bind_shape, 0, sizeof bind_shape);
 	memset(bind_elem, 0, sizeof bind_elem);
@@ -6227,6 +7472,7 @@ static void shape_analyze (Node *program) {
 	for (int pass = 0; pass < 4; pass++) shape_scan(program);
 }
 
+/* The field index of a key on an object of known shape, or -1. */
 static int shape_index (Node *obj, Text *key) {
 	Node *lit = shape_of(obj);
 	if (!lit || !key || !lit->child.nodes) return -1;
@@ -6241,14 +7487,121 @@ static int shape_index (Node *obj, Text *key) {
 	return -1;
 }
 
+/* Mark a binding as already stored, so later reads of a constant can fold. */
 static void prim_mark (Node *id) {
 	int b = bind_of(id, 0);
 	if (b >= 0) prim_ready[b] = 1;
 }
 
+/* C text for a folded decimal word, or null when it does not fit. */
+static Text *dec_emit (int64_t word) {
+	int64_t coef, exp;
+	if (!dec_fold_coef(dec_fold_norm(word), &coef, &exp)) return text_ascii("null");
+	Buf buf = buf_new();
+	put(&buf, "any_to_dec(");
+	put_i64(&buf, coef);
+	put(&buf, ",");
+	put_i64(&buf, exp);
+	put(&buf, ")");
+	return finish(&buf);
+}
+
+/* The decimal-folder code for an operator, or 0 when it is not one. */
+static int64_t dec_fold_code (int64_t op) {
+	if (op == token_addition) return 1;
+	if (op == token_subtract) return 2;
+	if (op == token_multiply) return 3;
+	if (op == token_division) return 4;
+	if (op == token_modulous) return 5;
+	if (op == token_less_than) return 10;
+	if (op == token_equal_less_than) return 11;
+	if (op == token_greater_than) return 12;
+	if (op == token_equal_greater_than) return 13;
+	if (op == token_compare) return 14;
+	if (op == token_uncompare) return 15;
+	return 0;
+}
+
+/* a decimal constant: a literal, a binding that still holds one, or arithmetic of those */
+static int const_dec (Node *n, int64_t *word) {
+	n = bind_unwrap(n);
+	if (!n || prim_depth > 12) return 0;
+	if (n->token == token_identifier) {
+		int b = bind_of(n, 0);
+		if (!bind_fixed(b)) return 0;
+		if (!prim_ready[b] && !(state_function_depth && prim_global_ok[b])) return 0;
+		if (n->declared == token_float || n->declared == token_integer) return 0;
+		prim_depth++;
+		int ok = const_dec(bind_hold[b], word);
+		prim_depth--;
+		return ok;
+	}
+	if (n->token == token_literal || n->token == token_operator) {
+		int64_t kind = n->token == token_operator ? n->props : n->value;
+		if (kind == token_identifier || kind == token_variable) kind = n->props;
+		if (kind == token_number && n->literal_exact == 1) {
+			*word = dec_fold_word(n->literal_coef, n->props);
+			return 1;
+		}
+	}
+	if (n->token != token_expression || n->value != token_operator || n->child_kind != CHILD_NODES || !n->child.nodes) return 0;
+	if (n->props == token_subtract && n->child.nodes->length == 1) {
+		int64_t inner;
+		if (!const_dec(n->child.nodes->items[0], &inner)) return 0;
+		*word = dec_fold_bin(2, dec_fold_word(0, 0), inner);
+		return 1;
+	}
+	if (n->child.nodes->length != 2) return 0;
+	Node *left = lf_arith(n->child.nodes->items[0]), *right = lf_arith(n->child.nodes->items[1]);
+	if (n->props == token_division && lf_arith_op(left, token_multiply)) {
+		Node *m = lf_arith(left);
+		int64_t a, b, c;
+		if (!const_dec(m->child.nodes->items[0], &a) || !const_dec(m->child.nodes->items[1], &b) || !const_dec(right, &c)) return 0;
+		*word = dec_fold_mul_div(a, b, c);
+		return 1;
+	}
+	if ((n->props == token_addition || n->props == token_subtract) && (lf_arith_op(left, token_multiply) || lf_arith_op(right, token_multiply))) {
+		int mul_left = lf_arith_op(left, token_multiply);
+		Node *m = lf_arith(mul_left ? left : right);
+		Node *other = mul_left ? right : left;
+		int64_t a, b, c;
+		if (!const_dec(m->child.nodes->items[0], &a) || !const_dec(m->child.nodes->items[1], &b) || !const_dec(other, &c)) return 0;
+		if (n->props == token_addition) *word = dec_fold_mul_add(a, b, c);
+		else if (mul_left) *word = dec_fold_mul_sub(a, b, c);
+		else *word = dec_fold_sub_mul(c, a, b);
+		return 1;
+	}
+	int64_t code = dec_fold_code(n->props), a, b;
+	if (!code || code >= 10) return 0;
+	if (!const_dec(n->child.nodes->items[0], &a) || !const_dec(n->child.nodes->items[1], &b)) return 0;
+	*word = dec_fold_bin(code, a, b);
+	return 1;
+}
+
+/* C text for a decimal constant, or NULL. */
+static Text *const_dec_text (Node *n) {
+	int64_t word;
+	if (!const_dec(n, &word)) return NULL;
+	return dec_emit(word);
+}
+
+/* true or false for a comparison of decimal constants, or NULL. */
+static Text *const_cmp_text (Node *n) {
+	if (!n || n->token != token_expression || n->value != token_operator || !n->child.nodes || n->child.nodes->length != 2) return NULL;
+	int64_t code = dec_fold_code(n->props), a, b;
+	if (code < 10) return NULL;
+	if (!const_dec(n->child.nodes->items[0], &a) || !const_dec(n->child.nodes->items[1], &b)) return NULL;
+	return text_ascii(dec_fold_cmp(code, a, b) ? "true" : "false");
+}
+
+/* Fold a constant expression to C text, or NULL when it is not constant. */
 static Text *prim_fold (Node *n) {
 	n = bind_unwrap(n);
 	if (!n || prim_depth > 12) return NULL;
+	Text *folded_cmp = const_cmp_text(n);
+	if (folded_cmp) return folded_cmp;
+	Text *folded_dec = const_dec_text(n);
+	if (folded_dec && n->token != token_literal && n->token != token_identifier) return folded_dec;
 	if (n->token == token_identifier) {
 		int b = bind_of(n, 0);
 		if (!bind_fixed(b)) return NULL;
@@ -6307,6 +7660,23 @@ static Text *prim_fold (Node *n) {
 			return finish(&buf);
 		}
 		if (op && n->child.nodes->length == 2) {
+			Node *left = lf_arith(n->child.nodes->items[0]), *right = lf_arith(n->child.nodes->items[1]);
+			if (n->props == token_division && lf_arith_op(left, token_multiply)) {
+				Node *m = lf_arith(left);
+				Text *a = prim_fold(m->child.nodes->items[0]), *b = prim_fold(m->child.nodes->items[1]), *c = prim_fold(right);
+				if (!a || !b || !c) return NULL;
+				return lf_call3("any_mul_div", a, b, c);
+			}
+			if ((n->props == token_addition || n->props == token_subtract) && (lf_arith_op(left, token_multiply) || lf_arith_op(right, token_multiply))) {
+				int mul_left = lf_arith_op(left, token_multiply);
+				Node *m = lf_arith(mul_left ? left : right);
+				Node *other = mul_left ? right : left;
+				Text *a = prim_fold(m->child.nodes->items[0]), *b = prim_fold(m->child.nodes->items[1]), *c = prim_fold(other);
+				if (!a || !b || !c) return NULL;
+				if (n->props == token_addition) return lf_call3("any_mul_add", a, b, c);
+				if (mul_left) return lf_call3("any_mul_sub", a, b, c);
+				return lf_call3("any_sub_mul", c, a, b);
+			}
 			Text *a = prim_fold(n->child.nodes->items[0]), *b = prim_fold(n->child.nodes->items[1]);
 			if (!a || !b) return NULL;
 			Buf buf = buf_new();
@@ -6322,10 +7692,12 @@ static Text *prim_fold (Node *n) {
 	return NULL;
 }
 
+/* Whether an identifier is a local of the function currently being inlined. */
 static int inline_local (Node *id) {
 	return inline_fn && inline_local_id(id, inline_fn);
 }
 
+/* Whether an argument list has this length and no rest argument. */
 static int args_plain (Node *args, size_t count) {
 	if (!args || args->child_kind != CHILD_NODES || !args->child.nodes || args->child.nodes->length != count) return 0;
 	for (size_t i = 0; i < count; i++) {
@@ -6335,6 +7707,7 @@ static int args_plain (Node *args, size_t count) {
 	return 1;
 }
 
+/* Whether a call of this function with these arguments can be inlined. */
 static int inline_call_ok (Node *fn, Node *args) {
 	if (!inline_fn_ok(fn) || !inline_params_ok(fn)) return 0;
 	if (inline_depth >= 16 || inline_active_has(fn)) return 0;
@@ -6342,6 +7715,7 @@ static int inline_call_ok (Node *fn, Node *args) {
 	return args_plain(args, params->child.nodes->length);
 }
 
+/* Call a known function directly, using its raw entry when every typed argument converted. */
 static Text *compile_stable_call (Node *callee, Node *args, Node *fn, Node *frame, int64_t stack, int64_t index) {
 	int64_t name = fun_lookup(fn);
 	Text *packed = NULL;
@@ -6377,6 +7751,7 @@ static Text *compile_stable_call (Node *callee, Node *args, Node *fn, Node *fram
 	return finish(&buf);
 }
 
+/* Expand a pure function into the caller, with its locals in a temporary array. */
 static Text *compile_inline_call (Node *fn, Node *args, Node *frame, int64_t stack, int64_t index) {
 	Node *params = fn->child.nodes->items[0];
 	Node *body = fn->child.nodes->items[1];
@@ -6480,6 +7855,7 @@ static Text *compile_inline_call (Node *fn, Node *args, Node *frame, int64_t sta
 	return finish(&buf);
 }
 
+/* The memo arity of a pure function: 1 or 2, or 0 when it is not memoized. */
 static int memo_arity (Node *fn) {
 	int64_t name = fun_lookup(fn);
 	if (name < 0 || name >= FUN_MAX || !inline_pure_fn[name]) return 0;
@@ -6488,6 +7864,7 @@ static int memo_arity (Node *fn) {
 	return n == 1 || n == 2 ? (int)n : 0;
 }
 
+/* Whether a function can take a raw entry: plain parameters, some of them flt or int. */
 static int direct_ok (Node *fn) {
 	if (!fn || fn->superclass || fn->types == token_subroutine || frame_has(fn, token_try) || node_suspends(fn) || node_yields(fn)) return 0;
 	if (fn->child_kind != CHILD_NODES || !fn->child.nodes || fn->child.nodes->length != 2) return 0;
@@ -6567,6 +7944,7 @@ static Text *direct_arg (int64_t value, Node *arg, int64_t kind, Node *frame, in
 	return finish(&buf);
 }
 
+/* Compile an operator expression, taking a typed or fused path when it fits. */
 static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	if (value == token_yield && (!child || !child->length)) {
 		Buf buf = buf_new();
@@ -6599,6 +7977,35 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 			put(&buf, "];else{i64 rbx=_so;p64 pbx=any_to_obj(rbx,1);");
 			put_text(&buf, compile_key(rhs->child.str));
 			put(&buf, "static i64 rsi;p64 slt;rax=any_to_key(rax,rbx,&slt,pbx,&rsi,rsi,0);}}");
+			return finish(&buf);
+		}
+	}
+	/* before the known-shape store, which writes a boxed value and would hide this path */
+	if (fast_on && fast_field(lhs) && fast_field_rhs(value, rhs)) {
+		const char *aop = NULL;
+		switch (value) {
+			case token_assignment: aop = ""; break;
+			case token_assignment_addition: aop = "+"; break;
+			case token_assignment_subtract: aop = "-"; break;
+			case token_assignment_multiply: aop = "*"; break;
+			case token_assignment_division: aop = "/"; break;
+		}
+		if (aop) {
+			Text *place = fast_field_place(lhs, frame, stack, index);
+			Buf buf = buf_new();
+			put(&buf, "{f64 _fv=");
+			if (*aop) {
+				put(&buf, "bits_to_f64(");
+				put_text(&buf, place);
+				put(&buf, ")");
+				put(&buf, aop);
+				put(&buf, "(");
+			}
+			put_text(&buf, compile_flt_expr(rhs, frame, stack, index));
+			if (*aop) put(&buf, ")");
+			put(&buf, ";");
+			put_text(&buf, place);
+			put(&buf, "=f64_to_bits(_fv);}");
 			return finish(&buf);
 		}
 	}
@@ -6690,34 +8097,6 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 		}
 	}
 	Node *field = flt_field_key(lhs);
-	if (fast_on && fast_field(lhs) && fast_field_rhs(value, rhs)) {
-		const char *aop = NULL;
-		switch (value) {
-			case token_assignment: aop = ""; break;
-			case token_assignment_addition: aop = "+"; break;
-			case token_assignment_subtract: aop = "-"; break;
-			case token_assignment_multiply: aop = "*"; break;
-			case token_assignment_division: aop = "/"; break;
-		}
-		if (aop) {
-			Text *place = fast_field_place(lhs, frame, stack, index);
-			Buf buf = buf_new();
-			put(&buf, "{f64 _fv=");
-			if (*aop) {
-				put(&buf, "bits_to_f64(");
-				put_text(&buf, place);
-				put(&buf, ")");
-				put(&buf, aop);
-				put(&buf, "(");
-			}
-			put_text(&buf, compile_flt_expr(rhs, frame, stack, index));
-			if (*aop) put(&buf, ")");
-			put(&buf, ";");
-			put_text(&buf, place);
-			put(&buf, "=f64_to_bits(_fv);}");
-			return finish(&buf);
-		}
-	}
 	if (field && is_flt_expr(rhs)) {
 		const char *aop = NULL;
 		switch (value) {
@@ -6839,6 +8218,25 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 		put_text(&buf, compile_dispatch(value, lhs, frame, stack, index));
 		put(&buf, "i64 rbx=rax;p64 pbx=pax;{i64 _ii=");
 		put_text(&buf, compile_int_expr(rhs, frame, stack, index));
+		if (value == token_membership && vl_exit >= 0 && vl_poly && vl_poly_arrays && vl_invariant(lhs) && !lhs->types) {
+			/* an array the polymorphic loop never reassigns: its storage and length are read once */
+			Text *place = compile_dispatch(value, lhs, frame, stack, index);
+			int a = 0;
+			while (a < vl_npoly_arrays && !text_equal(vl_poly_array[a], place)) a++;
+			if (a == vl_npoly_arrays && a < 16) {
+				vl_poly_array[vl_npoly_arrays++] = place;
+				put_fmt(&vl_loads, "p64 _pa%lld_%d=0;u64 _pn%lld_%d=0;{", (long long)vl_exit, a, (long long)vl_exit, a);
+				put_text(&vl_loads, place);
+				put_fmt(&vl_loads, "if(!any_is_mem(rax))goto _vg%lld;p64 _po=any_to_val(rax,p64);"
+					"_pa%lld_%d=mem_to_get(_po,p64);_pn%lld_%d=len_to_get(_po,u64);}",
+					(long long)vl_exit, (long long)vl_exit, a, (long long)vl_exit, a);
+			}
+			if (a < vl_npoly_arrays) {
+				put_fmt(&buf, ";if(__builtin_expect((u64)_ii>=_pn%lld_%d,0))goto _vg%lld;pax=&_pa%lld_%d[_ii];rax=*pax;}}",
+					(long long)vl_exit, a, (long long)vl_exit, (long long)vl_exit, a);
+				return finish(&buf);
+			}
+		}
 		if (value == token_membership && vl_exit >= 0) {
 			/* an element of an array of values within its length; anything else restarts the iteration
 			   in the general copy */
@@ -6971,6 +8369,102 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 		put(&buf, "}}");
 		return finish(&buf);
 	}
+	if (lhs && rhs && (value == token_addition || value == token_subtract || value == token_division)
+			&& !is_flt_expr(lhs) && !is_flt_expr(rhs)) {
+		Node *left = lf_arith(lhs), *right = lf_arith(rhs);
+		int64_t t = call_tmp++;
+		if (value == token_division && lf_arith_op(left, token_multiply)) {
+			Node *m = lf_arith(left);
+			Buf fused = buf_new();
+			put(&fused, "{");
+			put_text(&fused, compile_dispatch(0, m->child.nodes->items[0], frame, stack, index));
+			put(&fused, "i64 _fa");
+			put_i64(&fused, t);
+			put(&fused, "=rax;");
+			put_text(&fused, compile_dispatch(0, m->child.nodes->items[1], frame, stack, index));
+			put(&fused, "i64 _fb");
+			put_i64(&fused, t);
+			put(&fused, "=rax;");
+			put_text(&fused, compile_dispatch(0, right, frame, stack, index));
+			put(&fused, "rax=any_mul_div(_fa");
+			put_i64(&fused, t);
+			put(&fused, ",_fb");
+			put_i64(&fused, t);
+			put(&fused, ",rax);}");
+			return finish(&fused);
+		}
+		if (value == token_addition || value == token_subtract) {
+			int mul_left = lf_arith_op(left, token_multiply), mul_right = lf_arith_op(right, token_multiply);
+			if (mul_left || mul_right) {
+				Node *m = lf_arith(mul_left ? left : right);
+				Node *other = mul_left ? right : left;
+				Buf fused = buf_new();
+				put(&fused, "{");
+				if (!mul_left) {
+					put_text(&fused, compile_dispatch(0, other, frame, stack, index));
+					put(&fused, "i64 _fc");
+					put_i64(&fused, t);
+					put(&fused, "=rax;");
+				}
+				put_text(&fused, compile_dispatch(0, m->child.nodes->items[0], frame, stack, index));
+				put(&fused, "i64 _fa");
+				put_i64(&fused, t);
+				put(&fused, "=rax;");
+				put_text(&fused, compile_dispatch(0, m->child.nodes->items[1], frame, stack, index));
+				put(&fused, "i64 _fb");
+				put_i64(&fused, t);
+				put(&fused, "=rax;");
+				if (mul_left) {
+					put_text(&fused, compile_dispatch(0, other, frame, stack, index));
+					put(&fused, "i64 _fc");
+					put_i64(&fused, t);
+					put(&fused, "=rax;");
+				}
+				put(&fused, value == token_addition ? "rax=any_mul_add(_fa" : mul_left ? "rax=any_mul_sub(_fa" : "rax=any_sub_mul(_fc");
+				put_i64(&fused, t);
+				put(&fused, value == token_subtract && !mul_left ? ",_fa" : ",_fb");
+				put_i64(&fused, t);
+				put(&fused, value == token_subtract && !mul_left ? ",_fb" : ",_fc");
+				put_i64(&fused, t);
+				put(&fused, ");}");
+				return finish(&fused);
+			}
+		}
+	}
+	if (lhs && rhs && (value == token_assignment_addition || value == token_assignment_subtract)
+			&& lf_arith_op(rhs, token_multiply) && !is_flt_expr(rhs)) {
+		Node *m = lf_arith(rhs);
+		int64_t t = call_tmp++;
+		Buf fused = buf_new();
+		put(&fused, "{");
+		put_text(&fused, compile_dispatch(value, lhs, frame, stack, index));
+		put(&fused, "i64 _fc");
+		put_i64(&fused, t);
+		put(&fused, "=rax;p64 _fp");
+		put_i64(&fused, t);
+		put(&fused, "=pax;");
+		put_text(&fused, compile_dispatch(0, m->child.nodes->items[0], frame, stack, index));
+		put(&fused, "i64 _fa");
+		put_i64(&fused, t);
+		put(&fused, "=rax;");
+		put_text(&fused, compile_dispatch(0, m->child.nodes->items[1], frame, stack, index));
+		if (value == token_assignment_addition) {
+			put(&fused, "rax=any_mul_add(_fa");
+			put_i64(&fused, t);
+			put(&fused, ",rax,_fc");
+			put_i64(&fused, t);
+		} else {
+			put(&fused, "rax=any_sub_mul(_fc");
+			put_i64(&fused, t);
+			put(&fused, ",_fa");
+			put_i64(&fused, t);
+			put(&fused, ",rax");
+		}
+		put(&fused, ");*_fp");
+		put_i64(&fused, t);
+		put(&fused, "=rax;}");
+		return finish(&fused);
+	}
 	Text *args = NULL;
 	Buf buf = buf_new();
 	put(&buf, "{");
@@ -7025,6 +8519,7 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 	return finish(&buf);
 }
 
+/* Finish an operator: compile a remaining operand or property key when needed, then apply it. */
 static Text *compile_operator_epilogue (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	switch (value) {
 		case token_for_in:
@@ -7092,6 +8587,7 @@ static Text *compile_operator_epilogue (int64_t value, Node *child, Node *frame,
 	}
 }
 
+/* Apply a compound assignment: the operator, then the store. */
 static Text *compound (int64_t op, Node *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
 	put_text(&buf, compile_operator_dispatch(op, child, frame, stack, index));
@@ -7099,6 +8595,7 @@ static Text *compound (int64_t op, Node *child, Node *frame, int64_t stack, int6
 	return finish(&buf);
 }
 
+/* Apply an operator to the values already in rbx and rax, or leave a store address in pax. */
 static Text *compile_operator_dispatch (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	switch (value) {
 		case token_decimal: return text_ascii("rax=any_to_cast(rax,3);");
@@ -7204,6 +8701,7 @@ static Text *compile_operator_dispatch (int64_t value, Node *child, Node *frame,
 	}
 }
 
+/* Spread a rest argument, object entries, or array elements into the current frame. */
 static Text *compile_operator_iterable (int64_t value, int64_t index) {
 	switch (value) {
 		case token_parameters: {
@@ -7229,6 +8727,7 @@ static Text *compile_operator_iterable (int64_t value, int64_t index) {
 	}
 }
 
+/* Build a range value, and in a case also test that range against the switch value. */
 static Text *compile_operator_generate (Node *frame) {
 	if (node_req(frame)->props == token_case) {
 		Buf buf = buf_new();
@@ -7239,6 +8738,7 @@ static Text *compile_operator_generate (Node *frame) {
 	return text_ascii("rax=any_to_gen(rbx,rax);");
 }
 
+/* Emit the property name of an access into rax, or empty text when the key is computed. */
 static Text *compile_operator_property (Node *child) {
 	if (node_req(child)->token == token_identifier && child->child_kind == CHILD_STR) {
 		return compile_key(child->child.str);
@@ -7248,6 +8748,7 @@ static Text *compile_operator_property (Node *child) {
 
 /* ------------------------------------------------------------------ statement */
 
+/* Run an else branch when the matching if did not run. */
 static Text *compile_else (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	if (!child) return text_ascii("");
 	Buf buf = buf_new();
@@ -7257,6 +8758,7 @@ static Text *compile_else (int64_t value, Node *child, Node *frame, int64_t stac
 	return finish(&buf);
 }
 
+/* Compile an if, setting zfg from the condition and running the else when it is false. */
 static Text *compile_if (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 0), frame, stack, index));
@@ -7267,6 +8769,7 @@ static Text *compile_if (int64_t value, NodeList *child, Node *frame, int64_t st
 	return finish(&buf);
 }
 
+/* Compile a switch: evaluate the value, then the cases, and leave null if none matched. */
 static Text *compile_switch (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
 	put(&buf, "switch(0){default:");
@@ -7279,6 +8782,7 @@ static Text *compile_switch (int64_t value, NodeList *child, Node *frame, int64_
 	return finish(&buf);
 }
 
+/* Match one case, run its body when it matches, then the following case. */
 static Text *compile_case (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
 	put(&buf, "if(!cfg){");
@@ -7294,6 +8798,7 @@ static Text *compile_case (int64_t value, NodeList *child, Node *frame, int64_t 
 	return finish(&buf);
 }
 
+/* Walk a generated range and mark the switch matched when an element equals the switch value. */
 static Text *compile_range (void) {
 	return text_ascii("if(!cfg){i64 rbp=any_to_plain(rax);p64 rsp=mem_to_get(rbp,p64);i64 rdi=len_to_get(rbp,i64);i64 rbx=sfg;for(i64 rsi=0;rsi<rdi;rsi++){if(cfg)break;rax=rsp[rsi];rax=any_to_cmp(rbx,rax);if(rax==true)zfg=cfg=1;}}");
 }
@@ -7303,6 +8808,7 @@ static Text *compile_range (void) {
    next pass, behind lfg, so that continue reaches them. */
 static Text *compile_do_in (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
 
+/* Compile a do loop, nesting it so an outer versioned loop does not jump back into its fast copy. */
 static Text *compile_do (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	loop_nest++;
 	Text *code = compile_do_in(value, child, frame, stack, index);
@@ -7310,6 +8816,7 @@ static Text *compile_do (int64_t value, NodeList *child, Node *frame, int64_t st
 	return code;
 }
 
+/* Emit a do loop. When the body can continue, the condition runs at the top of the next pass. */
 static Text *compile_do_in (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
 	if (!frame_has(nodes_get(child, 0), token_continue)) {
@@ -7332,7 +8839,7 @@ static Text *compile_do_in (int64_t value, NodeList *child, Node *frame, int64_t
 	return finish(&buf);
 }
 
-/* one copy of a while loop */
+/* Emit one while loop: test the condition, then run the body. */
 static Text *compile_while_copy (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
 	put(&buf, "while(1){");
@@ -7385,7 +8892,7 @@ static Text *compile_for_of_copy (int64_t value, NodeList *child, Node *frame, i
 	return finish(&buf);
 }
 
-/* one copy of a for loop after its prologue */
+/* Emit one for loop after its prologue, including a for-of copy. */
 static Text *compile_for_copy (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Node *first = nodes_get(child, 0);
 	if (first && first->props == token_for_of) return compile_for_of_copy(value, child, frame, stack, index);
@@ -7399,6 +8906,7 @@ static Text *compile_for_copy (int64_t value, NodeList *child, Node *frame, int6
 
 typedef Text *(*LoopCopy) (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
 
+/* The index of an ASCII needle in text, or -1. */
 static int text_find (Text *t, size_t from, const char *s) {
 	size_t n = strlen(s);
 	for (size_t i = from; i + n <= t->length; i++) {
@@ -7409,6 +8917,7 @@ static int text_find (Text *t, size_t from, const char *s) {
 	return -1;
 }
 
+/* How many times an ASCII needle occurs in text. */
 static int text_count (Text *t, const char *s) {
 	int c = 0;
 	for (int i = text_find(t, 0, s); i >= 0; i = text_find(t, (size_t)i + 1, s)) c++;
@@ -7434,10 +8943,11 @@ static Text *text_replace (Text *t, const char *s, Text *r) {
    directly in C locals: it calls no user code and throws nothing, it leaves only at its end or at a
    jump to the general copy, where they are stored back, and globals are only read in it */
 #define VL_SLOTS 32
+/* Whether a fast copy calls only the listed helpers, so its locals can stay in C variables. */
 static int vl_plain_calls (Text *fast) {
 	static const char *plain[] = {"__builtin_expect", "any_is_mem", "any_is_sub", "any_to_bit", "any_to_val", "bits_to_f64",
 		"f64_to_bits", "if", "len_to_get", "mem_to_get", "sqrt", "var_to_any", "while", "for", "switch", "int_to_any", "any_to_int",
-		"any_is_int", "fun_to_get", "ally_math_sqrt", NULL};
+		"any_is_int", "fun_to_get", "ally_math_sqrt", "poly_match", "poly_any", "poly_pick", "poly_none", NULL};
 	for (size_t i = 0; i < fast->length; i++) {
 		if (fast->units[i] != '(') continue;
 		size_t b = i;
@@ -7454,6 +8964,7 @@ static int vl_plain_calls (Text *fast) {
 	return 1;
 }
 
+/* Keep directly addressed variables of a fast copy in C locals, storing them back on exit. */
 static Text *vl_locals (Text *fast, int64_t exit) {
 	char jump[48], slot[48], from[48];
 	snprintf(jump, sizeof(jump), "if(!_fg)goto _vg%lld;", (long long)exit);
@@ -7534,12 +9045,43 @@ static void vl_cold (Buf *buf, Text *t, const char *prefix) {
 	}
 }
 
+/* whether nothing in the loop stores into an indexed element, which could change an array's storage */
+static int vl_arrays_stable (Node *n) {
+	if (!n) return 1;
+	if (n->token == token_expression && n->value == token_operator && n->child_kind == CHILD_NODES && n->child.nodes) {
+		Node *x = nodes_get(n->child.nodes, 0);
+		while (x && x->token == token_expression && x->value != token_operator && x->child_kind == CHILD_NODES
+				&& x->child.nodes && x->child.nodes->length == 1) x = x->child.nodes->items[0];
+		if (x && x->token == token_expression && x->value == token_operator
+				&& (x->props == token_membership || x->props == token_assignment_membership)) {
+			int64_t op = n->props;
+			int read = op == token_membership || op == token_properties || op == token_expression || op == token_separator
+				|| op == token_addition || op == token_subtract || op == token_multiply || op == token_division
+				|| op == token_modulous || op == token_bitwise_or || op == token_bitwise_xor || op == token_bitwise_and
+				|| op == token_shift_arithmetic_left || op == token_shift_arithmetic_right || op == token_shift_logical_left
+				|| op == token_shift_logical_right || op == token_less_than || op == token_equal_less_than
+				|| op == token_greater_than || op == token_equal_greater_than || op == token_compare
+				|| op == token_uncompare || op == token_logical_not || op == token_logical_and || op == token_logical_or
+				|| op == token_float || op == token_integer;
+			if (!read) return 0;
+		}
+	}
+	if (n->child_kind != CHILD_NODES || !n->child.nodes) return 1;
+	for (size_t i = 0; i < n->child.nodes->length; i++) if (!vl_arrays_stable(n->child.nodes->items[i])) return 0;
+	return 1;
+}
+
 /* the loop as its fast copy, when exit names one, in front of its general copy */
 static Text *vl_versions (int64_t exit, LoopCopy copy, int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	if (exit < 0) return copy(value, child, frame, stack, index);
 	Node *outer_body = vl_body, *outer_loop = vl_loop;
 	int64_t outer_exit = vl_body_exit;
 	Buf outer_loads = vl_loads;
+	int outer_poly = vl_poly, outer_arrays = vl_poly_arrays, outer_narrays = vl_npoly_arrays;
+	Text *outer_array[16];
+	memcpy(outer_array, vl_poly_array, sizeof outer_array);
+	Buf outer_ready = vl_poly_ready;
+	vl_poly = 0;
 	vl_loop = frame;
 	vl_body = nodes_get(child, 1);
 	vl_body_exit = exit;
@@ -7556,11 +9098,37 @@ static Text *vl_versions (int64_t exit, LoopCopy copy, int64_t value, NodeList *
 	vl_cold(&cold_buf, fast, "_lk");
 	put(&cold_buf, ")");
 	Text *cold = finish(&cold_buf);
+
+	/* a second fast copy for loops whose objects have several cached shapes */
+	Text *poly = NULL, *poly_loads = NULL, *ready = NULL;
+	if (text_find(loads, 0, "i64 _fc") >= 0) {
+		vl_poly = 1;
+		vl_poly_arrays = vl_arrays_stable(frame);
+		vl_npoly_arrays = 0;
+		vl_poly_ready = buf_new();
+		put(&vl_poly_ready, "(0");
+		vl_loads = buf_new();
+		poly = copy(value, child, frame, stack, index);
+		if (p == whole) poly = vl_locals(poly, exit);
+		poly_loads = finish(&vl_loads);
+		put(&vl_poly_ready, ")");
+		ready = finish(&vl_poly_ready);
+		vl_poly = 0;
+		char from[48], to[48];
+		snprintf(from, sizeof from, "goto _vg%lld;", (long long)exit);
+		snprintf(to, sizeof to, "goto _vpf%lld;", (long long)exit);
+		Text *target = text_ascii(to);
+		poly = text_replace(poly, from, target);
+		poly_loads = text_replace(poly_loads, from, target);
+	}
+
 	/* an inner loop warms its caches over its first runs, and going back would make the C of its
 	   enclosing loop a loop more, which costs more than it gains */
 	int back_to_fast = loop_nest == 1;
+	long long e = (long long)exit;
 	Buf buf = buf_new();
 	put(&buf, "{");
+	if (poly) put_fmt(&buf, "i64 _vpr%lld=0,_vpn%lld=0;", e, e);
 	if (back_to_fast) {
 		put(&buf, "i64 _vr");
 		put_i64(&buf, exit);
@@ -7577,13 +9145,39 @@ static Text *vl_versions (int64_t exit, LoopCopy copy, int64_t value, NodeList *
 	vl_loop = outer_loop;
 	vl_body_exit = outer_exit;
 	vl_loads = outer_loads;
+	vl_poly = outer_poly;
+	vl_poly_arrays = outer_arrays;
+	vl_npoly_arrays = outer_narrays;
+	memcpy(vl_poly_array, outer_array, sizeof outer_array);
+	vl_poly_ready = outer_ready;
 	put_vl_label(&buf, "_vg", exit);
-	if (back_to_fast) {
+	if (poly) {
+		put_fmt(&buf, "if(_vpn%lld<8&&", e);
+		put_text(&buf, ready);
+		put_fmt(&buf, ")goto _vp%lld;if(_vpn%lld<8)_vpr%lld=2;", e, e, e);
+		if (back_to_fast) {
+			put_fmt(&buf, "_vr%lld=", e);
+			put_text(&buf, cold);
+			put_fmt(&buf, ";if(_vr%lld)_vpr%lld=2;", e, e);
+		}
+	} else if (back_to_fast) {
 		put(&buf, "_vr");
 		put_i64(&buf, exit);
 		put(&buf, "=");
 		put_text(&buf, cold);
 		put(&buf, "?2:0;");
+	}
+	if (poly) {
+		put_fmt(&buf, "goto _vps%lld;", e);
+		put_vl_label(&buf, "_vp", exit);
+		put(&buf, "{");
+		put_text(&buf, poly_loads);
+		put_text(&buf, poly);
+		put_fmt(&buf, "}goto _vd%lld;", e);
+		put_vl_label(&buf, "_vpf", exit);
+		put_fmt(&buf, "_vpn%lld++;_vpr%lld=_vpn%lld<8?2:0;", e, e, e);
+		if (back_to_fast) put_fmt(&buf, "_vr%lld=0;", e);
+		put_vl_label(&buf, "_vps", exit);
 	}
 	vl_off++;
 	Text *general = copy(value, child, frame, stack, index);
@@ -7591,13 +9185,27 @@ static Text *vl_versions (int64_t exit, LoopCopy copy, int64_t value, NodeList *
 	/* the fast copy leaves at its first iteration when a site cache is still empty, so the general copy
 	   goes back to it once, at the top of its next iteration, when one iteration has filled them */
 	const char *top = "while(1){";
-	if (back_to_fast && text_find(general, 0, top) == 0) {
-		char back[80];
-		snprintf(back, sizeof(back), "while(1){if(_vr%lld&&!--_vr%lld&&!", (long long)exit, (long long)exit);
-		put(&buf, back);
-		put_text(&buf, cold);
-		snprintf(back, sizeof(back), ")goto _vt%lld;", (long long)exit);
-		put(&buf, back);
+	if ((back_to_fast || poly) && text_find(general, 0, top) == 0) {
+		put(&buf, top);
+		if (poly) {
+			/* one countdown for both fast copies keeps the general loop's check small */
+			put_fmt(&buf, "if(_vpr%lld&&!--_vpr%lld){if(_vpn%lld<8&&", e, e, e);
+			put_text(&buf, ready);
+			put_fmt(&buf, ")goto _vp%lld;", e);
+			if (back_to_fast) {
+				put_fmt(&buf, "if(_vr%lld&&!", e);
+				put_text(&buf, cold);
+				put_fmt(&buf, ")goto _vt%lld;", e);
+			}
+			put(&buf, "}");
+		} else if (back_to_fast) {
+			char back[80];
+			snprintf(back, sizeof(back), "if(_vr%lld&&!--_vr%lld&&!", (long long)exit, (long long)exit);
+			put(&buf, back);
+			put_text(&buf, cold);
+			snprintf(back, sizeof(back), ")goto _vt%lld;", (long long)exit);
+			put(&buf, back);
+		}
 		Text rest = {general->units + strlen(top), general->length - strlen(top)};
 		put_text(&buf, &rest);
 	} else {
@@ -7608,6 +9216,7 @@ static Text *vl_versions (int64_t exit, LoopCopy copy, int64_t value, NodeList *
 	return finish(&buf);
 }
 
+/* Compile a while loop, with a fast copy and a versioned copy when each fits. */
 static Text *compile_while (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	int hoisting = hoist_begin(frame);
 	int64_t exit = vl_fits(frame, nodes_get(child, 1)) ? vl_counter++ : -1;
@@ -7618,6 +9227,7 @@ static Text *compile_while (int64_t value, NodeList *child, Node *frame, int64_t
 	return hoisting ? hoist_end(code) : code;
 }
 
+/* Compile a for loop, with a fast copy and a versioned copy when each fits. */
 static Text *compile_for (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	int hoisting = hoist_begin(frame);
 	Node *first = nodes_get(child, 0);
@@ -7635,6 +9245,7 @@ static Text *compile_for (int64_t value, NodeList *child, Node *frame, int64_t s
 	return hoisting ? hoist_end(code) : code;
 }
 
+/* Declare loop registers and run a C-style for header's initializers. */
 static Text *compile_for_prologue (int64_t value, Node *child, Node *frame, int64_t stack) {
 	node_req(child);
 	if (child->props == token_for_in || child->props == token_for_of || child->props != token_separator) {
@@ -7650,6 +9261,7 @@ static Text *compile_for_prologue (int64_t value, Node *child, Node *frame, int6
 	return finish(&buf);
 }
 
+/* Run one for iteration: the condition, the body, and the step. */
 static Text *compile_for_epilogue (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Node *first = node_req(nodes_get(child, 0));
 	if (first->props == token_for_in || first->props == token_for_of) {
@@ -7678,6 +9290,7 @@ static Text *compile_for_epilogue (int64_t value, NodeList *child, Node *frame, 
 	return finish(&buf);
 }
 
+/* Evaluate a for condition and break when it is false. */
 static Text *compile_for_condition (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	Node *target = child;
 	if (child->props == token_separator) {
@@ -7690,6 +9303,7 @@ static Text *compile_for_condition (int64_t value, Node *child, Node *frame, int
 	return finish(&buf);
 }
 
+/* Compile the step of a C-style for, if the head has one. */
 static Text *compile_for_iteration (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	if (child->props != token_separator) return text_ascii("");
 	NodeList *entries = nodes_req(child);
@@ -7697,6 +9311,7 @@ static Text *compile_for_iteration (int64_t value, Node *child, Node *frame, int
 	return compile_dispatch(value, nodes_get(entries, (long)entries->length - 1), frame, stack, index);
 }
 
+/* Compile an optional break value, then break. */
 static Text *compile_break (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 0), frame, stack, index));
@@ -7704,6 +9319,7 @@ static Text *compile_break (int64_t value, NodeList *child, Node *frame, int64_t
 	return finish(&buf);
 }
 
+/* Compile an optional continue value, then continue. */
 static Text *compile_continue (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 0), frame, stack, index));
@@ -7711,6 +9327,7 @@ static Text *compile_continue (int64_t value, NodeList *child, Node *frame, int6
 	return finish(&buf);
 }
 
+/* Compile a return value and return it, or jump to the inline-call exit. */
 static Text *compile_return (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 0), frame, stack, index));
@@ -7724,6 +9341,7 @@ static Text *compile_return (int64_t value, NodeList *child, Node *frame, int64_
 	return finish(&buf);
 }
 
+/* Compile a throw value and raise it. */
 static Text *compile_throw (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 0), frame, stack, index));
@@ -7731,6 +9349,7 @@ static Text *compile_throw (int64_t value, NodeList *child, Node *frame, int64_t
 	return finish(&buf);
 }
 
+/* Make return inside a try longjmp to that try, or restore a plain return. */
 static void put_try_return (Buf *buf, int64_t depth) {
 	put(buf, "\n#undef return\n");
 	if (depth) {
@@ -7740,6 +9359,7 @@ static void put_try_return (Buf *buf, int64_t depth) {
 	}
 }
 
+/* Compile a try with setjmp, then its catch or finally, and rethrow or return as needed. */
 static Text *compile_try (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	state_try = 1;
 	int64_t depth = ++state_try_depth;
@@ -7771,6 +9391,7 @@ static Text *compile_try (int64_t value, NodeList *child, Node *frame, int64_t s
 	return finish(&buf);
 }
 
+/* Bind the thrown value when the try failed, then run the catch body. */
 static Text *compile_catch (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
 	put(&buf, "if(tfg>0){");
@@ -7781,6 +9402,7 @@ static Text *compile_catch (int64_t value, NodeList *child, Node *frame, int64_t
 	return finish(&buf);
 }
 
+/* Store the thrown value in the catch binding, using a default when the throw is null. */
 static Text *compile_catch_binding (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	if (child && child->token == token_expression && child->props == token_assignment) {
 		Buf buf = buf_new();
@@ -7797,6 +9419,7 @@ static Text *compile_catch_binding (int64_t value, Node *child, Node *frame, int
 	return finish(&buf);
 }
 
+/* Run a catch body, or only when its guard is true, and clear the throw flag. */
 static Text *compile_catch_body (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	Node *guard = NULL;
 	if (child && child->props == token_if && child->child_kind == CHILD_NODES && child->child.nodes && child->child.nodes->length == 1) {
@@ -7818,6 +9441,7 @@ static Text *compile_catch_body (int64_t value, Node *child, Node *frame, int64_
 	return finish(&buf);
 }
 
+/* Compile the two parts of a finally clause. */
 static Text *compile_finally (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 0), frame, stack, index));
@@ -7825,6 +9449,7 @@ static Text *compile_finally (int64_t value, NodeList *child, Node *frame, int64
 	return finish(&buf);
 }
 
+/* Load a module and bind the imported names. */
 static Text *compile_imports (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Node *first = node_req(nodes_get(child, 0));
 	Buf load = buf_new();
@@ -7848,6 +9473,7 @@ static Text *compile_imports (int64_t value, NodeList *child, Node *frame, int64
 	return finish(&buf);
 }
 
+/* Bind one imported name, or each named import, from the module in pbx. */
 static Text *compile_imports_binding (int64_t value, Node *child, Node *frame, int64_t stack) {
 	if (node_req(child)->token == token_identifier) {
 		Buf buf = buf_new();
@@ -7868,6 +9494,7 @@ static Text *compile_imports_binding (int64_t value, Node *child, Node *frame, i
 	return finish(&buf);
 }
 
+/* Evaluate an export and store it when pbx names a slot. */
 static Text *compile_export (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
 	put(&buf, "{");
@@ -7890,6 +9517,7 @@ static void put_shape_decls (Buf *buf, const char *linkage) {
 	}
 }
 
+/* Emit each interned string as a static character array and string object. */
 static void put_strings (Buf *buf, const char *linkage) {
 	for (size_t i = 0; state_strings && i < state_strings->length; i++) {
 		put(buf, linkage);
@@ -7909,8 +9537,69 @@ static void put_strings (Buf *buf, const char *linkage) {
 	}
 }
 
+/* Emit each compiled regex as its source, flags, bytecode and object. */
+static void put_regexes (Buf *buf, const char *linkage) {
+	for (size_t i = 0; state_regex_source && i < state_regex_source->length; i++) {
+		put(buf, linkage);
+		put(buf, "c32 _rc");
+		put_i64(buf, (int64_t)i);
+		put(buf, "[]=");
+		put_raw_units(buf, state_regex_source->items[i]);
+		put(buf, ";");
+		put(buf, linkage);
+		put(buf, "c32 _rk");
+		put_i64(buf, (int64_t)i);
+		put(buf, "[]=");
+		put_raw_units(buf, state_regex_flags->items[i]);
+		put(buf, ";");
+		put(buf, linkage);
+		put(buf, "i64 _rb");
+		put_i64(buf, (int64_t)i);
+		put(buf, "[]={");
+		for (size_t k = 0; k < state_regex_code_len[i]; k++) {
+			put_i64(buf, state_regex_code[i][k]);
+			put(buf, ",");
+		}
+		put(buf, "0};\n");
+		put(buf, linkage);
+		put(buf, "i64 _rm");
+		put_i64(buf, (int64_t)i);
+		put(buf, "[]={");
+		for (size_t k = 0; k < state_regex_meta_len[i]; k++) {
+			put_i64(buf, state_regex_meta[i][k]);
+			put(buf, ",");
+		}
+		put(buf, "0};\n");
+		put(buf, linkage);
+		put(buf, "i64 _r");
+		put_i64(buf, (int64_t)i);
+		put(buf, "[10]={(i64)_rc");
+		put_i64(buf, (int64_t)i);
+		put(buf, ",(i64)(sizeof(_rc");
+		put_i64(buf, (int64_t)i);
+		put(buf, ")/sizeof(c32)-1),(i64)_rk");
+		put_i64(buf, (int64_t)i);
+		put(buf, ",(i64)(sizeof(_rk");
+		put_i64(buf, (int64_t)i);
+		put(buf, ")/sizeof(c32)-1),(i64)_rb");
+		put_i64(buf, (int64_t)i);
+		put(buf, ",");
+		put_i64(buf, (int64_t)state_regex_code_len[i]);
+		put(buf, ",");
+		put_i64(buf, state_regex_ncap[i]);
+		put(buf, ",");
+		put_i64(buf, state_regex_bits[i]);
+		put(buf, ",");
+		put_i64(buf, state_regex_nquant[i]);
+		put(buf, ",(i64)_rm");
+		put_i64(buf, (int64_t)i);
+		put(buf, "};\n");
+	}
+}
+
+/* Emit main, which sets the runtime pointers and runs the program body. */
 static void put_main (Buf *buf, Text *body) {
-	put(buf, "\n#include \"cold.h\"\n");
+	put(buf, "\n#include \"runtime-noinline.h\"\n");
 	put(buf, "int main(int argc, char** argv){");
 	if (!state_try) put(buf, local_registers);
 	put(buf, "_argc=argc;_argv=argv;art=(p64)_re;ars=(p64)_rs;ars_end=ars+sizeof(_rs)/sizeof(i64);are=(p64)_re;arv=ars+");
@@ -7954,12 +9643,18 @@ Text *compile_part (size_t part, size_t parts) {
 		put_i64(&buf, state_files->length ? (int64_t)state_files->length : 1);
 		put(&buf, "];\nstatic i64 _rs[8388608];\n");
 		put_strings(&buf, "");
+		put_regexes(&buf, "");
 		put_shape_decls(&buf, "");
 	} else {
 		for (size_t i = 0; state_strings && i < state_strings->length; i++) {
 			put(&buf, "extern i64 _s");
 			put_i64(&buf, (int64_t)i);
 			put(&buf, "[4];");
+		}
+		for (size_t i = 0; state_regex_source && i < state_regex_source->length; i++) {
+			put(&buf, "extern i64 _r");
+			put_i64(&buf, (int64_t)i);
+			put(&buf, "[10];");
 		}
 		put(&buf, "\n");
 		put_shape_decls(&buf, "extern ");
@@ -7997,12 +9692,14 @@ Text *compile_part (size_t part, size_t parts) {
 	return finish(&buf);
 }
 
+/* Assemble one C file: runtime, strings, regexes, functions and main. */
 static Text *compile_assemble (Text *body) {
 	Buf buf = buf_new();
 	put(&buf, "#include \"runtime.h\"\nstatic i64 _re[");
 	put_i64(&buf, state_files->length ? (int64_t)state_files->length : 1);
 	put(&buf, "];\nstatic i64 _rs[8388608];\n");
 	put_strings(&buf, "static ");
+	put_regexes(&buf, "static ");
 	for (size_t i = 0; i < state_stack->length; i++) {
 		put(&buf, "static i64 fun");
 		put_i64(&buf, (int64_t)i);

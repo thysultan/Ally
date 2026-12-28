@@ -1,0 +1,2 @@
+exit 1
+tests/parity/errors/regex_named_group.ally:1:3: ally: named groups are not supported

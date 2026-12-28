@@ -24,7 +24,7 @@ function run (command, args, timeout, env) {
 
 function find (dir) {
 	return readdirSync(dir).flatMap(entry => {
-		// tests/parity holds golden files for the C port, tests/perf benchmarks run with npm run perf, and
+		// tests/parity holds golden files for the C port, tests/perf and tests/props benchmarks run with npm run perf, and
 		// tests/clbg benchmarks against Node run with npm run clbg
 		if (dir === here && (entry === 'parity' || entry === 'perf' || entry === 'clbg' || entry === 'props' || entry === 'url-fixtures')) return []
 		const path = join(dir, entry)
@@ -40,9 +40,9 @@ async function compile (program, env) {
 	const expected = readFileSync(expectedPath, 'utf8')
 
 	// these programs check behavior, not speed: tcc builds them many times faster than cc, and
-	// without a tcc (make -C src tcc) cc -O0 does
+	// without a tcc (make tcc) cc -O0 does
 	const build = await run(ally, ['--name', name, '--tcc', '-O0', program], undefined, env)
-	if (build.error) return {short: 'did not compile', long: `cannot run ${ally} (run make -C src): ${build.error.message}`}
+	if (build.error) return {short: 'did not compile', long: `cannot run ${ally} (run make): ${build.error.message}`}
 	if (build.status !== 0) return {short: 'did not compile', long: build.stderr.replace(/\n$/, '')}
 	return {binary: build.stdout.replace(/\n$/, ''), expected}
 }

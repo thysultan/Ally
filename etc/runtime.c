@@ -7,6 +7,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include "runtime.h"
+#include "runtime-regex.h"
 #include <ctype.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -67,18 +68,23 @@ static i64 span_count = 0, span_next = 0, span_cap = 0;
 // bytes handed to the bump pointer since the last collection, which runs once they pass the threshold
 static i64 gc_granted = 0, gc_threshold = GC_FLOOR;
 static int gc_stress = -1;
+// Mark live heap blocks and sweep the rest; runs when granted bytes pass the threshold.
 static void gc_collect (void);
+// Marks promises, queued reactions, fetch jobs, and an unhandled rejection so collection keeps them.
 static void promise_scan (void);
+// Marks fiber promises, results, frames, and register stacks so collection keeps them.
 static void fiber_scan (void);
 static i64 dummy_slot;
 // the slot a read of a raw f64 field points at: it holds the box the read returned
 static i64 flt_scratch;
 
+// Prints msg on stderr and exits the process.
 static void ally_fail (const char *msg) {
 	fprintf(stderr, "ally: %s\n", msg);
 	exit(1);
 }
 
+// Allocates a zeroed heap chunk of bytes; large chunks hold one block and skip the starts bitmap.
 static i64 heap_chunk (i64 bytes, int large) {
 	p08 start = calloc(1, bytes);
 	if (!start) ally_fail("out of memory");
@@ -101,6 +107,7 @@ static i64 heap_chunk (i64 bytes, int large) {
 // the bit of the 16 bytes at p in a chunk's bitmap
 #define heap_bit(c, p) ((u64)((p08)(p) - (c)->start) >> 4)
 
+// Clears bits from..to in a chunk bitmap.
 static void heap_bits_clear (u64 *bits, u64 from, u64 to) {
 	for (; from < to && (from & 63); from++) bits[from >> 6] &= ~(1ULL << (from & 63));
 	for (; from + 64 <= to; from += 64) bits[from >> 6] = 0;
@@ -109,7 +116,8 @@ static void heap_bits_clear (u64 *bits, u64 from, u64 to) {
 
 // makes at..end of chunk c, a run of whole blocks, one free block
 static void heap_free_run (heap_chunk_t *c, p08 at, p08 end) {
-	if (end - at < 16) return;
+	// a free block needs two 8-byte header words; a 16-byte remainder is merged by a later sweep
+	if (end - at < 32) return;
 	p64 b = (p64)(at + 16);
 	b[-2] = (end - at - 16) | GC_FREE;
 	b[-1] = 0;
@@ -129,6 +137,7 @@ static void heap_leave_span (void) {
 	span_chunk = -1;
 }
 
+// Starts bumping through start..end of chunk, recording dirty as the first byte that may hold leftover data.
 static void heap_enter_span (i64 chunk, p08 start, p08 end, p08 dirty) {
 	heap_top = start;
 	heap_dirty = dirty;
@@ -150,6 +159,7 @@ static int heap_take_span (i64 need) {
 	return 0;
 }
 
+// Slow allocation: maybe collect, then bump through a free span or a new chunk; large requests get their own chunk.
 p08 heap_alloc_slow (i64 need) {
 	if (gc_stress < 0) {
 		gc_stress = getenv("ALLY_GC_STRESS") != NULL;
@@ -195,6 +205,7 @@ static i64 heap_size (const void *p) {
 	return 0;
 }
 
+// Key slots of an object memory block sit just past the value slots; null mem stays null.
 static p64 sub_keys (p64 mem) { return mem ? mem + mem[-2] / 16 : mem; }
 
 // an array of raw f64s or integers goes back to holding values
@@ -216,6 +227,7 @@ p64 any_to_plain (i64 v) {
 
 // key and value of entry i, the value boxed when the field holds a raw f64
 static i64 sub_key (p64 mem, i64 i) { return key_raw(sub_keys(mem)[i]); }
+// Value of entry i, boxed when that field holds a raw f64.
 static i64 sub_val (p64 mem, i64 i) {
 	return key_is_flt(sub_keys(mem)[i]) ? flt_to_any(bits_to_f64(mem[i])) : mem[i];
 }
@@ -246,6 +258,7 @@ p64 frame_to_heap (p64 frame) {
 	return obj;
 }
 
+// Returns pax unchanged. Collection reclaims the heap, so this does not free the block.
 p64 new_to_del (i64 rax, i64 rbx, p64 pax) {
 	return pax;
 }
@@ -253,6 +266,41 @@ p64 new_to_del (i64 rax, i64 rbx, p64 pax) {
 // growable character buffer used to build strings
 typedef struct { c32 *data; i64 len; i64 cap; } sbuf;
 
+// Grows b so it can hold n more characters, aborting if realloc fails.
+static __attribute__((noinline)) void sb_grow (sbuf *b, i64 n) {
+	i64 cap = b->cap ? b->cap : 32, need = b->len + n;
+	while (cap < need) cap *= 2;
+	c32 *data = realloc(b->data, (size_t)cap * sizeof(c32));
+	if (!data) ally_fail("out of memory");
+	b->data = data;
+	b->cap = cap;
+}
+
+// Grows b when fewer than n characters of capacity remain.
+static inline __attribute__((always_inline)) void sb_reserve (sbuf *b, i64 n) {
+	if (__builtin_expect(b->cap - b->len < n, 0)) sb_grow(b, n);
+}
+
+// Appends n characters from src, growing b first.
+static inline __attribute__((always_inline)) void sb_copy (sbuf *b, const c32 *src, i64 n) {
+	sb_reserve(b, n);
+	c32 *d = b->data + b->len;
+	if (n <= 8) {
+		for (i64 i = 0; i < n; i++) d[i] = src[i];
+	} else memcpy(d, src, (size_t)n * sizeof(c32));
+	b->len += n;
+}
+
+#define SB_LIT(b, text) do { \
+	sbuf *lb_ = (b); \
+	i64 ln_ = (i64)sizeof(text) - 1; \
+	sb_reserve(lb_, ln_); \
+	c32 *ld_ = lb_->data + lb_->len; \
+	for (i64 li_ = 0; li_ < ln_; li_++) ld_[li_] = (c32)(unsigned char)(text)[li_]; \
+	lb_->len += ln_; \
+} while (0)
+
+// Appends one character, growing b when it is full.
 static void sb_push (sbuf *b, c32 ch) {
 	if (b->len == b->cap) {
 		b->cap = b->cap ? b->cap * 2 : 32;
@@ -262,20 +310,56 @@ static void sb_push (sbuf *b, c32 ch) {
 	b->data[b->len++] = ch;
 }
 
+// Appends the ASCII bytes of s as characters.
 static void sb_ascii (sbuf *b, const char *s) {
 	while (*s) sb_push(b, (c32)(unsigned char)*s++);
 }
 
+// Call target stored on numbers; a call returns null.
 i64 fun_of_num (i64 arc, p64 arv, p64 are) { return IS_NIL; }
+// Call target stored on strings; a call returns null.
 i64 fun_of_str (i64 arc, p64 arv, p64 are) { return IS_NIL; }
+// Call target stored on arrays; a call returns null.
 i64 fun_of_mem (i64 arc, p64 arv, p64 are) { return IS_NIL; }
+// Call target stored on objects; a call returns null.
 i64 fun_of_sub (i64 arc, p64 arv, p64 are) { return IS_NIL; }
 
-// string from characters: new object, copies the characters
+// string from characters: new object, copies the characters without first clearing the bytes it overwrites
 static i64 mkstr (const c32 *chars, i64 len) {
 	p64 obj = new_to_get(4, sizeof(i64));
+	i64 bytes = (len + 1) * (i64)sizeof(c32);
+	if (bytes < 32) bytes = 32;
+	bytes = (bytes + 15) & ~15LL;
+	i64 need = bytes + 16;
+	p08 at;
+	if (__builtin_expect(heap_end - heap_top >= need && need <= ALLY_CHUNK_BYTES / 4, 1)) {
+		at = heap_top;
+		heap_top += need;
+		u64 i = (u64)(at + 16 - heap_base) >> 4;
+		heap_bits[i >> 6] |= 1ULL << (i & 63);
+	} else {
+		at = heap_alloc_slow(need);
+	}
+	p64 block = (p64)(at + 16);
+	s32 mem = (s32)block;
+	block[-2] = bytes;
+	block[-1] = len * (i64)sizeof(c32);
+	if (len) memcpy(mem, chars, (size_t)len * sizeof(c32));
+	if (__builtin_expect(at < heap_dirty, 0)) memset(mem + len, 0, (size_t)(bytes - len * (i64)sizeof(c32)));
+	else mem[len] = 0;
+	len_to_set(obj, len);
+	mem_to_set(obj, mem);
+	fun_to_set(obj, &fun_of_str);
+	return str_to_any(obj);
+}
+
+// String value copied from a C string of bytes.
+static i64 mkcstr (const char *s) {
+	i64 len = (i64)strlen(s);
+	p64 obj = new_to_get(4, sizeof(i64));
 	s32 mem = (s32)new_to_get(len + 1, sizeof(c32));
-	if (len) memcpy(mem, chars, len * sizeof(c32));
+	for (i64 i = 0; i < len; i++) mem[i] = (c32)(unsigned char)s[i];
+	mem[len] = 0;
 	((p64)mem)[-1] = len * (i64)sizeof(c32);
 	len_to_set(obj, len);
 	mem_to_set(obj, mem);
@@ -283,12 +367,61 @@ static i64 mkstr (const c32 *chars, i64 len) {
 	return str_to_any(obj);
 }
 
-static i64 mkcstr (const char *s) {
-	sbuf b = {0};
-	sb_ascii(&b, s);
-	i64 r = mkstr(b.data, b.len);
-	free(b.data);
-	return r;
+// Shared strings for fixed runtime property names and values.
+static i64 *const_strings;
+static i64 const_strings_cap, const_strings_count;
+
+// FNV-1a hash of a C string.
+static u64 const_string_hash (const char *s) {
+	u64 h = 1469598103934665603ULL;
+	for (; *s; s++) { h ^= (unsigned char)*s; h *= 1099511628211ULL; }
+	return h;
+}
+
+// FNV-1a hash of a string value's characters.
+static u64 const_value_hash (i64 v) {
+	p64 obj = any_to_val(v, p64);
+	s32 chars = mem_to_get(obj, s32);
+	i64 n = len_to_get(obj, i64);
+	u64 h = 1469598103934665603ULL;
+	for (i64 i = 0; i < n; i++) { h ^= (unsigned char)chars[i]; h *= 1099511628211ULL; }
+	return h;
+}
+
+// Interns s: returns the existing string value with those bytes, or makes and stores a new one.
+static i64 const_str (const char *s) {
+	if (const_strings_count * 2 >= const_strings_cap) {
+		i64 cap = const_strings_cap ? const_strings_cap * 2 : 128;
+		i64 *grown = calloc((size_t)cap, sizeof(i64));
+		if (!grown) ally_fail("out of memory");
+		for (i64 i = 0; i < const_strings_cap; i++) {
+			i64 v = const_strings[i];
+			if (!v) continue;
+			u64 at = const_value_hash(v) & (u64)(cap - 1);
+			while (grown[at]) at = (at + 1) & (u64)(cap - 1);
+			grown[at] = v;
+		}
+		free(const_strings);
+		const_strings = grown;
+		const_strings_cap = cap;
+	}
+	u64 at = const_string_hash(s) & (u64)(const_strings_cap - 1);
+	size_t n = strlen(s);
+	while (const_strings[at]) {
+		i64 v = const_strings[at];
+		p64 obj = any_to_val(v, p64);
+		if (len_to_get(obj, i64) == (i64)n) {
+			s32 chars = mem_to_get(obj, s32);
+			size_t i = 0;
+			while (i < n && chars[i] == (c32)(unsigned char)s[i]) i++;
+			if (i == n) return v;
+		}
+		at = (at + 1) & (u64)(const_strings_cap - 1);
+	}
+	i64 v = mkcstr(s);
+	const_strings[at] = v;
+	const_strings_count++;
+	return v;
 }
 
 // array: new object holding n slots, filled with null
@@ -317,6 +450,7 @@ const __int128 dec_p10_table[39] = {
 	(__int128)10000000000000000000ULL * 10000000000000ULL, (__int128)10000000000000000000ULL * 100000000000000ULL, (__int128)10000000000000000000ULL * 1000000000000000ULL, (__int128)10000000000000000000ULL * 10000000000000000ULL,
 	(__int128)10000000000000000000ULL * 100000000000000000ULL, (__int128)10000000000000000000ULL * 1000000000000000000ULL, (__int128)10000000000000000000ULL * 10000000000000000000ULL};
 
+// 10^d as a 128-bit integer, from the table when d is 0..38.
 static __int128 dec_p10 (i64 d) {
 	if (d >= 0 && d <= 38) return dec_p10_table[d];
 	__int128 x = 1;
@@ -383,6 +517,7 @@ __int128 dec_round_at[2][20];
 unsigned __int128 dec_recip[20];
 int dec_recip_shift[20];
 
+// Fills dec_round_at and the reciprocal tables used to round a coefficient in one division.
 __attribute__((constructor)) static void dec_round_init (void) {
 	for (int neg = 0; neg < 2; neg++) {
 		__int128 top = DEC_HI + neg;
@@ -441,6 +576,8 @@ static inline __attribute__((always_inline)) i64 dec_pack (__int128 c, i64 e) {
 	return dec_pack_slow(c, e);
 }
 
+// General packing: drop trailing zeros only while the value cannot be stored, then round half away from zero.
+// Overflow of the exponent yields nan; underflow yields zero.
 __attribute__((noinline)) i64 dec_pack_slow (__int128 c, i64 e) {
 	// drop trailing zeros only while the coefficient or exponent cannot be stored; a value that then
 	// fits DEC64 keeps any zeros that remain
@@ -480,7 +617,9 @@ __attribute__((noinline)) i64 dec_pack_slow (__int128 c, i64 e) {
 	return (i64)(((u64)(i64)c << 8) | ((u64)e & 0xFF));
 }
 
+// Signed coefficient of a DEC64 number, widened to 128 bits.
 static __int128 dec_c (i64 v) { return (__int128)get_to_cof(v); }
+// Signed exponent of a DEC64 number.
 static i64 dec_e (i64 v) { return (i64)(i08)(v & 0xFF); }
 
 
@@ -539,36 +678,57 @@ static int num_align (i64 a, i64 b, __int128 *x, __int128 *y, i64 *e) {
 
 
 
+// Out-of-line wrapper so generated code can call num_add (add or subtract) instead of inlining it.
 i64 num_add_cold (i64 a, i64 b, i64 sign) { return num_add(a, b, sign); }
+// Out-of-line wrapper so generated code can call num_cmp (compare two numbers) instead of inlining it.
 i64 num_cmp_cold (i64 a, i64 b) { return num_cmp(a, b); }
+// Out-of-line wrapper so generated code can call val_order (order two values) instead of inlining it.
 int val_order_cold (i64 a, i64 b) { return val_order(a, b); }
+// Out-of-line wrapper so generated code can call any_truthy instead of inlining it.
 i64 any_truthy_cold (i64 v) { return any_truthy(v); }
+// Out-of-line wrapper so generated code can call any_to_add (plus, including string concat) instead of inlining it.
 i64 any_to_add_cold (i64 a, i64 b) { return any_to_add(a, b); }
+// Out-of-line wrapper so generated code can call any_to_sub instead of inlining it.
 i64 any_to_sub_cold (i64 a, i64 b) { return any_to_sub(a, b); }
+// Out-of-line wrapper so generated code can call any_to_ltn (less-than) instead of inlining it.
 i64 any_to_ltn_cold (i64 a, i64 b) { return any_to_ltn(a, b); }
+// Out-of-line wrapper so generated code can call any_to_gtn (greater-than) instead of inlining it.
 i64 any_to_gtn_cold (i64 a, i64 b) { return any_to_gtn(a, b); }
+// Out-of-line wrapper so generated code can call any_to_lte (less-or-equal) instead of inlining it.
 i64 any_to_lte_cold (i64 a, i64 b) { return any_to_lte(a, b); }
+// Out-of-line wrapper so generated code can call any_to_gte (greater-or-equal) instead of inlining it.
 i64 any_to_gte_cold (i64 a, i64 b) { return any_to_gte(a, b); }
+// Out-of-line wrapper so generated code can call val_eq instead of inlining it.
 int val_eq_cold (i64 a, i64 b) { return val_eq(a, b); }
+// Out-of-line wrapper so generated code can call any_to_cmp (equality as a boolean) instead of inlining it.
 i64 any_to_cmp_cold (i64 a, i64 b) { return any_to_cmp(a, b); }
+// Out-of-line wrapper so generated code can call any_to_ump (inequality as a boolean) instead of inlining it.
 i64 any_to_ump_cold (i64 a, i64 b) { return any_to_ump(a, b); }
+// Out-of-line wrapper so generated code can call any_to_mul instead of inlining it.
 i64 any_to_mul_cold (i64 a, i64 b) { return any_to_mul(a, b); }
+// Out-of-line wrapper so generated code can call any_to_div instead of inlining it.
 i64 any_to_div_cold (i64 a, i64 b) { return any_to_div(a, b); }
+// Out-of-line wrapper so generated code can call any_to_mod instead of inlining it.
 i64 any_to_mod_cold (i64 a, i64 b) { return any_to_mod(a, b); }
+// Out-of-line wrapper so generated code can call any_to_obj instead of inlining it.
 p64 any_to_obj_cold (i64 v, i64 writable) { return any_to_obj(v, writable); }
+// Out-of-line wrapper so generated code can call any_to_key (object property) instead of inlining it.
 i64 any_to_key_cold (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 hint, i64 writable) {
 	return any_to_key(key, container, slot, obj, pos, hint, writable);
 }
+// Out-of-line wrapper so generated code can call any_to_idx (element access) instead of inlining it.
 i64 any_to_idx_cold (i64 index, i64 container, p64 *slot, p64 writable) { return any_to_idx(index, container, slot, writable); }
 
 static const i64 dec_pow10[18] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000,
 	1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000,
 	1000000000000000, 10000000000000000, 100000000000000000};
 
+// Packs a 64-bit coefficient and exponent through dec_pack.
 i64 num_pack64_slow (i64 c, i64 e) {
 	return dec_pack(c, e);
 }
 
+// Packs c * 10^e when it already fits DEC64; otherwise hands it to dec_pack.
 static i64 num_pack64_rt (i64 c, i64 e) {
 	if (!c) return 0;
 	if (c >= (i64)DEC_LO && c <= (i64)DEC_HI && e >= -127 && e <= 127)
@@ -599,6 +759,7 @@ i64 num_add_mixed (i64 a, i64 b, i64 sign) {
 	return num_add_wide(a, b, sign);
 }
 
+// Compares two numbers whose exponents may differ, using 64-bit scaling when it does not overflow.
 i64 num_cmp_mixed (i64 a, i64 b) {
 	i64 ea = dec_e(a), eb = dec_e(b);
 	if (ea != -128 && eb != -128) {
@@ -620,6 +781,7 @@ i64 num_cmp_mixed (i64 a, i64 b) {
 	return num_cmp_wide(a, b);
 }
 
+// Adds or subtracts two numbers in 128 bits, and when the exponents are too far apart keeps a sticky remainder.
 i64 num_add_wide (i64 a, i64 b, i64 sign) {
 	if (dec_c(a) == 0) return dec_pack(sign * dec_c(b), dec_e(b));
 	if (dec_c(b) == 0) return dec_pack(dec_c(a), dec_e(a));
@@ -647,16 +809,19 @@ i64 num_add_wide (i64 a, i64 b, i64 sign) {
 	return dec_pack(sum, eb - 21);
 }
 
+// Product of two numbers: coefficients multiply and exponents add, then pack.
 static i64 num_mul (i64 a, i64 b) {
 	return dec_pack(dec_c(a) * dec_c(b), dec_e(a) + dec_e(b));
 }
 
+// Decimal digit count of a positive 64-bit coefficient.
 static i64 dec_udigits (u64 m) {
 	i64 bits = m ? 64 - __builtin_clzll(m) : 1;
 	i64 d = (((bits - 1) * 1233) >> 12) + 1;
 	return d < 20 && m >= (u64)dec_p10_table[d] ? d + 1 : d;
 }
 
+// Divides two numbers to enough digits that packing rounds once; division by zero is nan.
 static i64 num_div (i64 a, i64 b);
 
 // exported for tcc builds and for runtime.c, which declares it because ALLY_RUNTIME skips the header inline
@@ -670,10 +835,12 @@ i64 num_div_finish (u64 q, i64 e, int neg) {
 	return dec_pack_slow(c, e);
 }
 
+// Slow divide used when the fast 64-bit path cannot finish; calls num_div.
 i64 num_div_slow (i64 a, i64 b) {
 	return num_div(a, b);
 }
 
+// Divides two numbers to enough digits that packing rounds once; division by zero is nan.
 static i64 num_div (i64 a, i64 b) {
 	i64 xa = get_to_cof(a), xb = get_to_cof(b);
 	if (xb == 0) return IS_NIL; // division by zero is nan
@@ -712,6 +879,7 @@ static i64 num_div (i64 a, i64 b) {
 	return dec_pack_slow(c, e);
 }
 
+// Remainder of two numbers; nan when the divisor is zero.
 static i64 num_mod (i64 a, i64 b) {
 	if (dec_c(b) == 0) return IS_NIL;
 	__int128 x, y;
@@ -730,6 +898,7 @@ static i64 num_mod (i64 a, i64 b) {
 
 
 
+// Compares two numbers in 128 bits, returning -1, 0, or 1.
 i64 num_cmp_wide (i64 a, i64 b) {
 	__int128 x, y;
 	i64 e;
@@ -753,6 +922,7 @@ static i64 dec_int (i64 v) {
 	return (i64)c;
 }
 
+// DEC64 number as a double.
 f64 dec_to_f64 (i64 v) {
 	i64 c = get_to_cof(v), e = dec_e(v);
 	if (c == 0) return 0.0;
@@ -762,6 +932,7 @@ f64 dec_to_f64 (i64 v) {
 	return (f64)c * pow(10.0, (f64)e);
 }
 
+// Convert a finite double to a dec64 through 17 significant digits; NaN and infinities become null.
 i64 f64_to_dec (f64 v) {
 	if (isnan(v) || isinf(v)) return IS_NIL;
 	if (v == 0.0) return 0;
@@ -781,6 +952,7 @@ i64 f64_to_dec (f64 v) {
 	return dec_pack(neg ? -(__int128)c : (__int128)c, e);
 }
 
+// Orders two values as doubles: -1, 0, or 1.
 int flt_order (i64 a, i64 b) {
 	f64 x = any_to_f64(a), y = any_to_f64(b);
 	if (x < y) return -1;
@@ -796,6 +968,7 @@ typedef struct { u128 hi, lo; } u256;
 
 #define WD_MAX_E ((i64)1 << 40) // an exponent this large marks overflow, which packs to nan
 
+// 10^k as a 128-bit integer.
 static u128 wd_p10 (int k) {
 	if (k >= 0 && k <= 38) return (u128)dec_p10_table[k];
 	u128 x = 1;
@@ -803,6 +976,7 @@ static u128 wd_p10 (int k) {
 	return x;
 }
 
+// Product of two 128-bit integers as a 256-bit value.
 static u256 u256_mul (u128 a, u128 b) {
 	u128 a0 = (u64)a, a1 = a >> 64, b0 = (u64)b, b1 = b >> 64;
 	u128 p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
@@ -813,6 +987,7 @@ static u256 u256_mul (u128 a, u128 b) {
 	return r;
 }
 
+// True when 256-bit a is at least b.
 static int u256_ge (u256 a, u256 b) { return a.hi != b.hi ? a.hi > b.hi : a.lo >= b.lo; }
 
 // n / d for d < 2^127 when the quotient fits in 128 bits
@@ -847,11 +1022,17 @@ static wd wd_make (int neg, u256 m, i64 e) {
 	return (wd){neg ? -(__int128)c : (__int128)c, e};
 }
 
+// Wide decimal from a 128-bit integer n times 10^e.
 static wd wd_small (__int128 n, i64 e) { return wd_make(n < 0, (u256){0, (u128)(n < 0 ? -n : n)}, e); }
+// Wide decimal of integer n.
 static wd wd_int (i64 n) { return wd_small(n, 0); }
+// Packs a wide decimal into DEC64; exponents past +/-400 become nan or zero.
 static i64 wd_to_dec (wd w) { return w.e > 400 ? IS_NIL : w.e < -400 ? 0 : dec_pack(w.c, w.e); }
+// Sign of a wide decimal: -1, 0, or 1.
 static int wd_sign (wd a) { return a.c < 0 ? -1 : a.c > 0; }
+// Negated wide decimal.
 static wd wd_neg (wd a) { return (wd){-a.c, a.e}; }
+// Absolute value of a wide decimal.
 static wd wd_abs (wd a) { return a.c < 0 ? wd_neg(a) : a; }
 
 // a decimal string of up to 38 significant digits, for the constants
@@ -869,12 +1050,14 @@ static wd wd_text (const char *t) {
 	return wd_make(neg, (u256){0, c}, e);
 }
 
+// Product of two wide decimals.
 static wd wd_mul (wd a, wd b) {
 	if (a.c == 0 || b.c == 0) return (wd){0, 0};
 	u128 x = (u128)(a.c < 0 ? -a.c : a.c), y = (u128)(b.c < 0 ? -b.c : b.c);
 	return wd_make((a.c < 0) != (b.c < 0), u256_mul(x, y), a.e + b.e);
 }
 
+// Quotient of two wide decimals; a zero operand yields zero.
 static wd wd_div (wd a, wd b) {
 	if (a.c == 0 || b.c == 0) return (wd){0, 0};
 	u128 x = (u128)(a.c < 0 ? -a.c : a.c), y = (u128)(b.c < 0 ? -b.c : b.c), r;
@@ -885,6 +1068,7 @@ static wd wd_div (wd a, wd b) {
 	return wd_make((a.c < 0) != (b.c < 0), m, a.e - b.e - 36);
 }
 
+// Sum of two wide decimals.
 static wd wd_add (wd a, wd b) {
 	if (a.c == 0) return b;
 	if (b.c == 0) return a;
@@ -903,9 +1087,13 @@ static wd wd_add (wd a, wd b) {
 	return wd_make(sum < 0, (u256){0, (u128)(sum < 0 ? -sum : sum)}, a.e - up);
 }
 
+// Difference of two wide decimals.
 static wd wd_sub (wd a, wd b) { return wd_add(a, wd_neg(b)); }
+// Compares two wide decimals: -1, 0, or 1.
 static int wd_cmp (wd a, wd b) { return wd_sign(wd_sub(a, b)); }
+// Wide decimal divided by integer n.
 static wd wd_divi (wd a, i64 n) { return wd_div(a, wd_int(n)); }
+// Wide decimal multiplied by integer n.
 static wd wd_muli (wd a, i64 n) { return wd_mul(a, wd_int(n)); }
 // a term too small to change a 34-digit sum
 static int wd_tiny (wd term, wd sum) { return term.c == 0 || (sum.c != 0 && term.e < sum.e - 35); }
@@ -918,6 +1106,7 @@ static f64 wd_est (wd a) {
 	return e >= 0 ? c * pow(10.0, (f64)e) : c / pow(10.0, (f64)-e);
 }
 
+// Wide decimal from a double, used as a starting guess.
 static wd wd_guess (f64 d) {
 	char buf[64];
 	snprintf(buf, sizeof buf, "%.17e", d);
@@ -929,9 +1118,11 @@ static wd wd_guess (f64 d) {
 	return w;
 }
 
+// Wide decimal from a DEC64 value, initializing the wide constants first.
 static wd wd_from_dec (i64 v);
 static wd W_PI, W_PI2, W_LN2, W_LN10, W_HALF, W_ONE, W_P1, W_P2, W_P3;
 
+// Fills the wide-decimal constants (pi, ln 2, ln 10, and the split pi/2) once.
 static void wd_init (void) {
 	static int done = 0;
 	if (done) return;
@@ -948,12 +1139,13 @@ static void wd_init (void) {
 	W_P3 = wd_text("0.000000000000000000000000000000051442098584699687552910487472296154");
 }
 
-// every entry from DEC64 passes here, so the constants are ready for any function
+// Wide decimal from a DEC64 value, initializing the wide constants first.
 static wd wd_from_dec (i64 v) {
 	wd_init();
 	return wd_small(dec_c(v), dec_e(v));
 }
 
+// e^x in wide decimal.
 static wd wd_exp (wd x) {
 	wd_init();
 	if (x.c == 0) return W_ONE;
@@ -974,6 +1166,7 @@ static wd wd_exp (wd x) {
 	return sum;
 }
 
+// e^x - 1 in wide decimal, using the series when |x| is small.
 static wd wd_expm1 (wd x) {
 	if (fabs(wd_est(x)) >= 0.5) return wd_sub(wd_exp(x), W_ONE);
 	wd sum = x, term = x;
@@ -1013,11 +1206,13 @@ static wd wd_ln (wd x) {
 	return wd_add(wd_add(wd_muli(W_LN10, p), wd_muli(W_LN2, j)), series);
 }
 
+// ln(1 + x) in wide decimal, using the series when |x| is small.
 static wd wd_log1p (wd x) {
 	if (fabs(wd_est(x)) >= 0.5) return wd_ln(wd_add(W_ONE, x));
 	return wd_atanh2(wd_div(x, wd_add(wd_int(2), x)));
 }
 
+// Square root in wide decimal; a non-positive x yields zero.
 static wd wd_sqrt (wd x) {
 	if (x.c <= 0) return (wd){0, 0};
 	// even exponent, so the root of 10^e is exact
@@ -1101,6 +1296,7 @@ static void dec_sincos_big (i64 v, wd *sn, wd *cs) {
 	if (neg) *sn = wd_neg(*sn);
 }
 
+// Arctangent in wide decimal.
 static wd wd_atan (wd x) {
 	wd_init();
 	if (x.c == 0) return x;
@@ -1178,8 +1374,10 @@ typedef struct {
 	int nr_digits, nr_zeros;
 } numout;
 
+// Appends digit at of the coefficient, or '0' when at is out of range.
 static void num_digit (numout *o, int at) { sb_push(o->b, at < 0 || at >= o->nr_digits ? '0' : (c32)o->digits[at]); }
 
+// Appends digits from..to of the coefficient.
 static void num_digits (numout *o, int from, int to) {
 	for (int at = from; at < to; at++) num_digit(o, at);
 }
@@ -1197,8 +1395,10 @@ static void num_separated (numout *o, int from, int to) {
 	}
 }
 
+// Appends the format's decimal point when it has one.
 static void num_point (numout *o) { if (o->f->point) sb_push(o->b, o->f->point); }
 
+// Appends e and the exponent when it is not zero.
 static void num_exponent (numout *o, i64 exponent) {
 	if (exponent == 0) return;
 	char eb[24];
@@ -1206,6 +1406,7 @@ static void num_exponent (numout *o, i64 exponent) {
 	sb_ascii(o->b, eb);
 }
 
+// Writes scientific notation: one digit, a fraction, then the exponent.
 static void num_scientific (numout *o, i64 e) {
 	i64 exponent = e + o->nr_digits;
 	int to = o->nr_digits - o->nr_zeros;
@@ -1217,6 +1418,7 @@ static void num_scientific (numout *o, i64 e) {
 	num_exponent(o, exponent - 1);
 }
 
+// Writes engineering notation: 1 to 3 digits before the point, exponent a multiple of three.
 static void num_engineering (numout *o, i64 e) {
 	i64 exponent = e + o->nr_digits;
 	int to = o->nr_digits - o->nr_zeros;
@@ -1230,6 +1432,7 @@ static void num_engineering (numout *o, i64 e) {
 	num_exponent(o, exponent - trine);
 }
 
+// Writes standard notation, switching to scientific when the text would be too long.
 static void num_standard (numout *o, i64 e) {
 	int places = o->f->places;
 	if (e >= 0) {
@@ -1260,15 +1463,121 @@ static void num_standard (numout *o, i64 e) {
 	}
 }
 
+// two decimal digits per entry, "00" through "99"
+static const char num_pairs[201] =
+	"0001020304050607080910111213141516171819"
+	"2021222324252627282930313233343536373839"
+	"4041424344454647484950515253545556575859"
+	"6061626364656667686970717273747576777879"
+	"8081828384858687888990919293949596979899";
+
+// writes the digits of a nonzero coefficient and returns how many there are
+static inline __attribute__((always_inline)) int num_write_digits (char *out, u64 c) {
+	int bits = 64 - __builtin_clzll(c);
+	int n = (((bits - 1) * 1233) >> 12) + 1;
+	if (n <= 18 && c >= (u64)dec_ten[n]) n++;
+	int p = n;
+	while (c >= 10000) {
+		u64 q = c / 10000;
+		u32 r = (u32)(c - q * 10000);
+		u32 hi = r / 100, lo = r - hi * 100;
+		p -= 4;
+		memcpy(out + p, num_pairs + hi * 2, 2);
+		memcpy(out + p + 2, num_pairs + lo * 2, 2);
+		c = q;
+	}
+	while (c >= 100) {
+		u32 q = (u32)c / 100, r = (u32)c - q * 100;
+		p -= 2;
+		memcpy(out + p, num_pairs + r * 2, 2);
+		c = q;
+	}
+	if (c >= 10) {
+		p -= 2;
+		memcpy(out + p, num_pairs + c * 2, 2);
+	} else out[--p] = (char)('0' + c);
+	return n;
+}
+
+// standard decimal text, written into space reserved once for the whole number
+static void sb_dec_plain (sbuf *b, i64 v) {
+	i64 s = get_to_cof(v);
+	sb_reserve(b, 48);
+	c32 *d = b->data + b->len;
+	if (s == 0) {
+		*d++ = '0';
+		b->len++;
+		return;
+	}
+	if (s < 0) *d++ = '-';
+	u64 c = s < 0 ? -(u64)s : (u64)s;
+	char digits[24];
+	int n = num_write_digits(digits, c);
+	i64 e = dec_e(v);
+	int end = n;
+	int scientific = 0;
+	if (e >= 0) {
+		if (n + e > 20) scientific = 1;
+		else {
+			for (int i = 0; i < n; i++) *d++ = (c32)digits[i];
+			for (i64 i = 0; i < e; i++) *d++ = '0';
+		}
+	} else {
+		while (end > 1 && digits[end - 1] == '0') end--;
+		int from = (int)e + n;
+		if (from <= 0) {
+			if (end - from > 18) scientific = 1;
+			else {
+				*d++ = '0';
+				*d++ = '.';
+				for (int i = from; i < 0; i++) *d++ = '0';
+				for (int i = 0; i < end; i++) *d++ = (c32)digits[i];
+			}
+		} else {
+			for (int i = 0; i < from; i++) *d++ = (c32)digits[i];
+			if (end > from) {
+				*d++ = '.';
+				for (int i = from; i < end; i++) *d++ = (c32)digits[i];
+			}
+		}
+	}
+	if (scientific) {
+		while (end > 1 && digits[end - 1] == '0') end--;
+		*d++ = (c32)digits[0];
+		if (end > 1) {
+			*d++ = '.';
+			for (int i = 1; i < end; i++) *d++ = (c32)digits[i];
+		}
+		int ex = (int)e + n - 1;
+		if (ex) {
+			*d++ = 'e';
+			if (ex < 0) { *d++ = '-'; ex = -ex; }
+			if (ex >= 100) {
+				*d++ = (c32)('0' + ex / 100);
+				ex %= 100;
+				*d++ = (c32)num_pairs[ex * 2];
+				*d++ = (c32)num_pairs[ex * 2 + 1];
+			} else if (ex >= 10) {
+				*d++ = (c32)num_pairs[ex * 2];
+				*d++ = (c32)num_pairs[ex * 2 + 1];
+			} else *d++ = (c32)('0' + ex);
+		}
+	}
+	b->len = d - b->data;
+}
+
+// Appends number v in format f; the plain format uses the unpadded path.
 static void sb_dec (sbuf *b, i64 v, const numfmt *f) {
+	if (f == &num_plain) { sb_dec_plain(b, v); return; }
 	i64 s = get_to_cof(v);
 	if (s == 0) { sb_push(b, '0'); return; }
-	numout o = {b, f, {0}, 0, 0};
+	numout o;
+	o.b = b;
+	o.f = f;
+	o.nr_zeros = 0;
 	if (s < 0) sb_push(b, '-');
 	u64 c = s < 0 ? -(u64)s : (u64)s;
-	char rev[24];
-	while (c > 0) { rev[o.nr_digits++] = (char)('0' + (int)(c % 10)); c /= 10; }
-	for (int i = 0; i < o.nr_digits; i++) o.digits[i] = rev[o.nr_digits - 1 - i];
+	o.nr_digits = num_write_digits(o.digits, c);
 	while (o.nr_zeros < o.nr_digits - 1 && o.digits[o.nr_digits - 1 - o.nr_zeros] == '0') o.nr_zeros++;
 	i64 e = dec_e(v);
 	if (f->mode == NUM_SCIENTIFIC) num_scientific(&o, e);
@@ -1277,8 +1586,10 @@ static void sb_dec (sbuf *b, i64 v, const numfmt *f) {
 }
 
 // strings: characters are appended to a buffer, values are rendered by sb_value
+// Appends number v in plain decimal.
 static void sb_num (sbuf *b, i64 v) { sb_dec(b, v, &num_plain); }
 
+// Appends the printed form of any value.
 static void sb_value (sbuf *b, i64 v) {
 	if (!any_is_nan(v)) { sb_num(b, v); return; }
 	switch (any_to_tag(v, i64)) {
@@ -1340,7 +1651,7 @@ static void sb_value (sbuf *b, i64 v) {
 	}
 }
 
-// string value of anything
+// Convert any value to a string, printing it when it is not already a string.
 i64 any_to_str (i64 v) {
 	if (any_is_chr(v)) {
 		c32 ch = (c32)(-any_to_val(v, i64));
@@ -1354,7 +1665,6 @@ i64 any_to_str (i64 v) {
 	return r;
 }
 
-// concatenation of two values as strings
 // characters of a string value; a character is copied into one
 static s32 str_chars (i64 v, c32 *one, i64 *len) {
 	if (any_is_chr(v)) {
@@ -1392,6 +1702,7 @@ static i64 str_cat (i64 a, i64 b) {
 	return str_to_any(obj);
 }
 
+// Concatenates two values as strings; two strings use the in-place join.
 i64 any_to_seq (i64 a, i64 b) {
 	if (any_is_str(a) && any_is_str(b)) return str_cat(a, b);
 	static sbuf s;
@@ -1433,8 +1744,10 @@ static i64 str_to_num (i64 v) {
 }
 
 // type casts i.e dec(x), kind: 3 dec, 5 str, 6 obj, 7 var, 8 nil
+// Prototype of the header's truthiness test: null, false, and zero are falsy.
 static i64 any_truthy (i64 v);
 
+// Packs an i64 into DEC64, dropping low digits until the coefficient fits 56 bits.
 i64 int_to_any_wide (i64 v) {
 	i64 e = 0;
 	while (v != (i64)((u64)v << 8) >> 8) {
@@ -1445,12 +1758,14 @@ i64 int_to_any_wide (i64 v) {
 	return any_to_dec(v, e);
 }
 
+// Clamps a 128-bit integer into the i64 range.
 static i64 int_saturate (__int128 c) {
 	if (c > INT64_MAX) return INT64_MAX;
 	if (c < INT64_MIN) return INT64_MIN;
 	return (i64)c;
 }
 
+// Converts any value to i64: numbers truncate, floats truncate, strings parse, otherwise 0.
 i64 any_to_int_wide (i64 v) {
 	if (!any_is_nan(v)) {
 		__int128 c = dec_c(v);
@@ -1476,17 +1791,20 @@ i64 any_to_int_wide (i64 v) {
 	}
 }
 
+// Stores v at integer index i of container.
 void idx_put_i (i64 container, i64 i, i64 v) {
 	p64 slt;
 	any_to_idx_i(i, container, &slt, &container);
 	*slt = v;
 }
 
+// Throws "integer division by zero" and returns 0 if the throw is caught.
 i64 int_div_zero (void) {
 	ally_throw(mkcstr("integer division by zero"));
 	return 0;
 }
 
+// Casts v to kind: 9 int, 3 number, 4 float, 5 string, 8 boolean, 6 array of that length.
 i64 any_to_cast (i64 v, i64 kind) {
 	switch (kind) {
 		case 9: return int_to_any(any_to_int(v));
@@ -1530,6 +1848,7 @@ i64 any_to_cast (i64 v, i64 kind) {
 	}
 }
 
+// True when two string or character values have the same characters.
 int str_eq (i64 a, i64 b) {
 	if (!any_is_chr(a) && !any_is_chr(b)) {
 		p64 x = any_to_val(a, p64), y = any_to_val(b, p64);
@@ -1546,6 +1865,7 @@ int str_eq (i64 a, i64 b) {
 	return n == 0 || memcmp(mem_to_get(x, s32), mem_to_get(y, s32), n * sizeof(c32)) == 0;
 }
 
+// Orders two strings by code units: -1, 0, or 1; 0 when either is not a string.
 int str_order (i64 a, i64 b) {
 	if (any_is_str(a) && any_is_str(b)) {
 		p64 x = str_obj(a), y = str_obj(b);
@@ -1592,6 +1912,17 @@ static int val_deq (i64 a, i64 b) {
 }
 
 
+// a regex static holds source spelling, flags, and compiled bytecode:
+// [0] source chars, [1] source length, [2] flags chars, [3] flags length,
+// [4] bytecode, [5] bytecode length, [6] capture count, [7] flag bits, [8] quantifier slots,
+// [9] compile-time analysis metadata
+static p64 rex_data (i64 v) {
+	if (!any_is_sub(v)) return NULL;
+	p64 obj = any_to_val(v, p64);
+	if (!heap_size(obj)) return NULL;
+	return (p64)obj[-1];
+}
+
 // object for a value; primitives are boxed in a one-slot object
 p64 any_to_box (i64 v, i64 kind) {
 	p64 obj = new_to_get(4, sizeof(i64));
@@ -1606,6 +1937,7 @@ p64 any_to_box (i64 v, i64 kind) {
 // operators: numbers
 
 
+// Multiplies two values; floats use IEEE multiply, otherwise DEC64. Non-numbers yield nan.
 i64 any_to_mul_wide (i64 a, i64 b) {
 	if (any_is_flt(a) || any_is_flt(b)) {
 		if ((any_is_flt(a) || !any_is_nan(a)) && (any_is_flt(b) || !any_is_nan(b)))
@@ -1616,6 +1948,7 @@ i64 any_to_mul_wide (i64 a, i64 b) {
 	return num_mul(a, b);
 }
 
+// Divides two values; floats use IEEE divide. Division by zero and non-numbers yield nan.
 i64 any_to_div_wide (i64 a, i64 b) {
 	if (any_is_flt(a) || any_is_flt(b)) {
 		if ((any_is_flt(a) || !any_is_nan(a)) && (any_is_flt(b) || !any_is_nan(b)))
@@ -1626,6 +1959,7 @@ i64 any_to_div_wide (i64 a, i64 b) {
 	return num_div(a, b);
 }
 
+// Remainder of two values; floats use fmod. A zero divisor and non-numbers yield nan.
 i64 any_to_mod_wide (i64 a, i64 b) {
 	if (any_is_flt(a) || any_is_flt(b)) {
 		if ((any_is_flt(a) || !any_is_nan(a)) && (any_is_flt(b) || !any_is_nan(b)))
@@ -1636,6 +1970,7 @@ i64 any_to_mod_wide (i64 a, i64 b) {
 	return num_mod(a, b);
 }
 
+// a raised to b. Integer exponents multiply exactly; others go through wide decimal.
 i64 any_to_pow (i64 a, i64 b) {
 	if (any_is_flt(a) || any_is_flt(b)) {
 		if ((any_is_flt(a) || !any_is_nan(a)) && (any_is_flt(b) || !any_is_nan(b)))
@@ -1665,51 +2000,61 @@ i64 any_to_pow (i64 a, i64 b) {
 }
 
 // operators: bitwise on the integer part
+// Shift count from b, or -1 when it is outside 0..63.
 static i64 shift_count (i64 b) {
 	i64 s = dec_int(b);
 	return (s < 0 || s > 63) ? -1 : s;
 }
 
+// Bitwise OR of the integer parts; nan when either operand is not a number.
 i64 any_to_nor_wide (i64 a, i64 b) {
 	if (any_is_nan(a) || any_is_nan(b)) return IS_NIL;
 	return dec_pack(dec_int(a) | dec_int(b), 0);
 }
 
+// Bitwise XOR of the integer parts; nan when either operand is not a number.
 i64 any_to_xor_wide (i64 a, i64 b) {
 	if (any_is_nan(a) || any_is_nan(b)) return IS_NIL;
 	return dec_pack(dec_int(a) ^ dec_int(b), 0);
 }
 
+// Bitwise AND of the integer parts; nan when either operand is not a number.
 i64 any_to_and_wide (i64 a, i64 b) {
 	if (any_is_nan(a) || any_is_nan(b)) return IS_NIL;
 	return dec_pack(dec_int(a) & dec_int(b), 0);
 }
 
+// 32-bit left shift of a by b; nan when a is not a number or the count is invalid.
 i64 any_to_sal_wide (i64 a, i64 b) {
 	i64 s = shift_count(b);
 	if (any_is_nan(a) || s < 0) return IS_NIL;
 	return dec_pack((i64)(int32_t)((uint32_t)(int32_t)dec_int(a) << (s & 31)), 0);
 }
 
+// 32-bit arithmetic right shift of a by b; nan when a is not a number or the count is invalid.
 i64 any_to_sar_wide (i64 a, i64 b) {
 	i64 s = shift_count(b);
 	if (any_is_nan(a) || s < 0) return IS_NIL;
 	return dec_pack((i64)((int32_t)dec_int(a) >> (s & 31)), 0);
 }
 
+// 32-bit logical right shift of a by b; nan when a is not a number or the count is invalid.
 i64 any_to_slr_wide (i64 a, i64 b) {
 	i64 s = shift_count(b);
 	if (any_is_nan(a) || s < 0) return IS_NIL;
 	return dec_pack((i64)((uint32_t)(int32_t)dec_int(a) >> (s & 31)), 0);
 }
 
+// Bitwise NOT of the integer part of a; nan when a is not a number. b is unused.
 i64 any_to_not_wide (i64 a, i64 b) {
 	if (any_is_nan(a)) return IS_NIL;
 	return dec_pack(~dec_int(a), 0);
 }
 
 // comparisons return booleans
+// True when a and b are deeply equal, as a boolean value.
 i64 any_to_cmq (i64 a, i64 b) { return var_to_any(val_deq(a, b)); }
+// True when a and b are not deeply equal, as a boolean value.
 i64 any_to_umq (i64 a, i64 b) { return var_to_any(!val_deq(a, b)); }
 
 // sizeof, keyof, typeof
@@ -1721,6 +2066,7 @@ i64 any_to_len (i64 a, i64 b) {
 	return any_to_dec(len_to_get(any_to_plain(b), i64), 0);
 }
 
+// keyof: keys of an object, or indexes of an array; nan otherwise.
 i64 any_to_map (i64 a, i64 b) {
 	if (any_is_sub(a)) {
 		p64 obj = any_to_val(a, p64);
@@ -1739,6 +2085,7 @@ i64 any_to_map (i64 a, i64 b) {
 	return IS_NIL;
 }
 
+// typeof: a constant string naming the kind of a.
 i64 any_to_tof (i64 a, i64 b) {
 	const char *name = "number";
 	if (any_is_nan(a)) {
@@ -1752,11 +2099,13 @@ i64 any_to_tof (i64 a, i64 b) {
 			case IS_FLT: name = "float"; break;
 		}
 	}
-	return mkcstr(name);
+	return const_str(name);
 }
 
 // membership and classes
+// Position of key among an object's entries, or -1 when absent.
 static i64 obj_find (p64 obj, i64 key);
+// True when a is in b: a substring, an array element, or an object key.
 i64 any_to_has (i64 a, i64 b) {
 	if (any_is_str(b)) {
 		if (!any_is_str(a)) return var_to_any(0);
@@ -1782,6 +2131,7 @@ i64 any_to_has (i64 a, i64 b) {
 	return var_to_any(0);
 }
 
+// The function word of v's object, used as a class identity.
 static i64 class_of (i64 v) {
 	return fun_to_get(any_to_obj(v, 0), i64);
 }
@@ -1791,6 +2141,7 @@ typedef struct { i64 sub, sup; } class_edge;
 static class_edge *class_edges = 0;
 static i64 class_edges_len = 0, class_edges_cap = 0;
 
+// Records that class sub inherits from sup, replacing an earlier parent of sub.
 static void class_link (i64 sub, i64 sup) {
 	if (!sub || !sup || sub == sup) return;
 	for (i64 i = 0; i < class_edges_len; i++) {
@@ -1803,6 +2154,7 @@ static void class_link (i64 sub, i64 sup) {
 	class_edges[class_edges_len++] = (class_edge){sub, sup};
 }
 
+// Parent of class cls, or 0 when none was recorded.
 static i64 class_parent (i64 cls) {
 	for (i64 i = 0; i < class_edges_len; i++) {
 		if (class_edges[i].sub == cls) return class_edges[i].sup;
@@ -1894,6 +2246,7 @@ static u64 key_hash (i64 key) {
 #define OBJ_POS ((1LL << 40) - 1)
 #define obj_tag(h) ((i64)((h) >> 40) << 40)
 
+// Builds or extends the hash index of object memory mem covering n entries.
 static p64 obj_index (p64 mem, i64 n) {
 	p64 idx = (p64)(mem[-1] & ~1LL), keys = sub_keys(mem);
 	if (!idx || idx[0] > n || idx[1] + 1 < n * 2) {
@@ -1916,13 +2269,34 @@ static p64 obj_index (p64 mem, i64 n) {
 	return idx;
 }
 
+// key equality, with strings handled directly so the compiler does not prepare numeric conversions
+// before scanning string keys
+static __attribute__((noinline)) int key_eq_slow (i64 a, i64 b) { return val_eq(a, b); }
+// True when two keys are equal; strings compare by content.
+static inline int key_eq (i64 a, i64 b) {
+	if (a == b) return 1;
+	if (any_is_str(a) && any_is_str(b)) {
+		if (!any_is_chr(a) && !any_is_chr(b)) {
+			p64 x = any_to_val(a, p64), y = any_to_val(b, p64);
+			i64 n = len_to_get(x, i64);
+			if (n != len_to_get(y, i64)) return 0;
+			s32 p = mem_to_get(x, s32), q = mem_to_get(y, s32);
+			for (i64 i = 0; i < n; i++) if (p[i] != q[i]) return 0;
+			return 1;
+		}
+		return str_eq(a, b);
+	}
+	if (any_is_str(a) || any_is_str(b)) return 0;
+	return key_eq_slow(a, b);
+}
+
 // position of key among an object's entries, -1 when absent
 static i64 obj_find (p64 obj, i64 key) {
 	i64 n = len_to_get(obj, i64);
 	p64 mem = mem_to_get(obj, p64), keys = sub_keys(mem);
 	p64 idx = n >= OBJ_INDEXED && heap_size(mem) ? obj_index(mem, n) : 0;
 	if (!idx || idx[2] < 0) {
-		for (i64 i = 0; i < n; i++) if (val_eq(key, key_raw(keys[i]))) return i;
+		for (i64 i = 0; i < n; i++) if (key_eq(key, key_raw(keys[i]))) return i;
 		return -1;
 	}
 	i64 found = -1;
@@ -1930,13 +2304,43 @@ static i64 obj_find (p64 obj, i64 key) {
 	i64 tag = obj_tag(full);
 	for (u64 h = full & (u64)idx[1]; idx[3 + OBJ_ZEROS + h]; h = (h + 1) & (u64)idx[1]) {
 		i64 slot = idx[3 + OBJ_ZEROS + h], pos = (slot & OBJ_POS) - 1;
-		if ((slot & ~OBJ_POS) == tag && val_eq(key, key_raw(keys[pos]))) { found = pos; break; }
+		if ((slot & ~OBJ_POS) == tag && key_eq(key, key_raw(keys[pos]))) { found = pos; break; }
 	}
 	for (i64 z = 0; z < idx[2]; z++) {
 		i64 pos = idx[3 + z];
-		if ((found < 0 || pos < found) && val_eq(key, key_raw(keys[pos]))) found = pos;
+		if ((found < 0 || pos < found) && key_eq(key, key_raw(keys[pos]))) found = pos;
 	}
 	return found;
+}
+
+// reserve room for at least cap entries, keeping the positions of existing entries
+static void obj_reserve (p64 obj, i64 cap) {
+	if (cap <= sub_cap(obj)) return;
+	i64 n = len_to_get(obj, i64);
+	p64 mem = mem_to_get(obj, p64);
+	p64 grown = new_to_get(cap * 2, sizeof(i64)), keys = sub_keys(mem), gkeys = sub_keys(grown);
+	for (i64 i = 0; i < n; i++) {
+		grown[i] = mem[i];
+		gkeys[i] = keys[i];
+	}
+	if (mem) grown[-1] = sub_closed(mem);
+	mem_to_set(obj, grown);
+}
+
+// append a key already known to be absent
+static inline i64 obj_append (p64 obj, i64 key, i64 val) {
+	i64 n = len_to_get(obj, i64);
+	sub_reshape(obj);
+	if (n + 1 > sub_cap(obj)) {
+		i64 cap = (n + 1) * 2;
+		if (cap < 4) cap = 4;
+		obj_reserve(obj, cap);
+	}
+	p64 mem = mem_to_get(obj, p64);
+	mem[n] = val;
+	sub_keys(mem)[n] = key;
+	len_to_set(obj, n + 1);
+	return n + 1;
 }
 
 // set key to val on an object, appending the key when it is new; returns the object length.
@@ -1953,23 +2357,7 @@ static i64 obj_put (p64 obj, i64 key, i64 val) {
 		}
 		return n;
 	}
-	sub_reshape(obj);
-	if (n + 1 > sub_cap(obj)) {
-		i64 cap = (n + 1) * 2;
-		if (cap < 4) cap = 4;
-		p64 grown = new_to_get(cap * 2, sizeof(i64)), keys = sub_keys(mem), gkeys = sub_keys(grown);
-		for (i64 i = 0; i < n; i++) {
-			grown[i] = mem[i];
-			gkeys[i] = keys[i];
-		}
-		if (mem) grown[-1] = sub_closed(mem);
-		mem_to_set(obj, grown);
-		mem = grown;
-	}
-	mem[n] = val;
-	sub_keys(mem)[n] = key;
-	len_to_set(obj, n + 1);
-	return n + 1;
+	return obj_append(obj, key, val);
 }
 
 // dictionary entry [key, value] of an object literal
@@ -1986,7 +2374,7 @@ i64 any_to_dic (p64 obj, i64 pair) {
 i64 any_to_key_wide (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 hint, i64 writable) {
 	if (!obj) obj = any_to_obj(container, 1);
 	p64 mem = mem_to_get(obj, p64);
-	i64 at = hint >= 0 && hint < len_to_get(obj, i64) && val_eq(key, sub_key(mem, hint)) ? hint : obj_find(obj, key);
+	i64 at = hint >= 0 && hint < len_to_get(obj, i64) && key_eq(key, sub_key(mem, hint)) ? hint : obj_find(obj, key);
 	if (at >= 0) {
 		*pos = at;
 		if (key_is_flt(sub_keys(mem)[at])) {
@@ -2005,7 +2393,7 @@ i64 any_to_key_wide (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 h
 		return mem[at];
 	}
 	if (writable) {
-		i64 len = obj_put(obj, key, IS_NIL);
+		i64 len = obj_append(obj, key, IS_NIL);
 		p64 grown = mem_to_get(obj, p64);
 		*pos = len - 1;
 		*slot = &grown[len - 1];
@@ -2020,12 +2408,14 @@ i64 any_to_key_wide (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 h
 static p64 *shapes;
 static i64 shape_mask = -1, shape_count;
 
+// Hash of n keys, used to intern object shapes.
 static u64 shape_hash (p64 keys, i64 n) {
 	u64 h = (u64)n * 0x9E3779B97F4A7C15ULL;
 	for (i64 i = 0; i < n; i++) h = (h ^ (u64)keys[i]) * 0x100000001B3ULL;
 	return h ^ (h >> 29);
 }
 
+// Inserts shape into the intern table.
 static void shape_insert (p64 shape) {
 	u64 h = shape_hash(shape + 1, shape[0]) & (u64)shape_mask;
 	while (shapes[h]) h = (h + 1) & (u64)shape_mask;
@@ -2066,6 +2456,7 @@ static i64 sub_shape (p64 obj) {
 
 pcache_e pcache[1 << PCACHE_BITS];
 
+// Looks up key on shape, stores the result in the property cache, and returns the packed position.
 i64 pc_fill (i64 shape, i64 key) {
 	p64 s = (p64)(shape & ~1LL);
 	i64 at = -1;
@@ -2082,11 +2473,13 @@ i64 pc_fill (i64 shape, i64 key) {
 	return at;
 }
 
+// fast_link when v is an object with a shape; otherwise nan.
 i64 fast_link_wide (i64 v, i64 key) {
 	if (!any_is_sub(v) || !sub_shape(any_to_val(v, p64))) return IS_NIL;
 	return fast_link(v, key);
 }
 
+// fast_link, and when the field is not a raw f64 records shape and position in site.
 i64 fast_link_fill (i64 v, i64 key, p64 site) {
 	i64 r = fast_link(v, key);
 	if (any_is_sub(v)) {
@@ -2186,6 +2579,7 @@ static inline void gc_mark (i64 w) {
 	if ((w & 3) == 1 && gc_in(w & ~1LL)) gc_push((u64)w & ~1ULL);
 }
 
+// Marks every aligned word in lo..hi that looks like a heap pointer.
 static void gc_scan (const void *lo, const void *hi) {
 	for (const i64 *p = (const i64 *)(((u64)lo + 7) & ~7ULL); (const void *)(p + 1) <= hi; p++) {
 		if (!((u64)p & 63) && (const void *)(p + 8) <= hi && !(p[0] | p[1] | p[2] | p[3] | p[4] | p[5] | p[6] | p[7])) {
@@ -2200,6 +2594,7 @@ static void gc_scan (const void *lo, const void *hi) {
 // first long run of zero words. C callbacks from promises and serve use the reserved tail at ars_end.
 #define GC_RS_GAP 65536
 #define ALLY_CALL_STACK 65536
+// Marks the used part of the register stack, stopping after a long run of zeros.
 static void gc_scan_rs (void) {
 	i64 zeros = 0;
 	p64 limit = ars_end;
@@ -2220,8 +2615,10 @@ static void gc_scan_rs (void) {
 	if (limit < ars_end) gc_scan(limit, ars_end);
 }
 
+// Scans the C stacks of the running fiber, the main stack, and every live fiber.
 static void fiber_scan_stacks (void);
 
+// Scans C stacks through fiber_scan_stacks; kept out of line from the collector.
 static __attribute__((noinline)) void gc_scan_stack (void) {
 	fiber_scan_stacks();
 }
@@ -2250,11 +2647,13 @@ static void gc_drain (void) {
 	}
 }
 
+// qsort compare: chunks by start address.
 static int gc_by_start (const void *a, const void *b) {
 	p08 x = (*(heap_chunk_t *const *)a)->start, y = (*(heap_chunk_t *const *)b)->start;
 	return x < y ? -1 : x > y;
 }
 
+// Records a free span of at least 64 bytes for the next allocation.
 static void gc_add_span (p08 start, p08 end, i64 chunk) {
 	if (end - start < 64) return;
 	if (span_count == span_cap) {
@@ -2272,6 +2671,7 @@ static void gc_free (heap_chunk_t *c, p08 at, p08 end, i64 chunk) {
 	gc_add_span(at, end, chunk);
 }
 
+// Frees unmarked blocks, drops empty large chunks, and rebuilds the free-span list.
 static void gc_sweep (void) {
 	gc_live = 0;
 	span_count = span_next = 0;
@@ -2308,12 +2708,14 @@ static void gc_sweep (void) {
 	heap_count = kept;
 }
 
+// Monotonic time in milliseconds, for GC debug timings.
 static double gc_now (void) {
 	struct timespec t;
 	clock_gettime(CLOCK_MONOTONIC, &t);
 	return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
 }
 
+// Collects: mark from stacks, static data, and runtime roots, then sweep and set the next threshold.
 static void gc_collect (void) {
 	jmp_buf regs;
 	__builtin_unwind_init();
@@ -2342,6 +2744,7 @@ static void gc_collect (void) {
 	gc_scan_data();
 	if (ars_end) gc_scan_rs();
 	if (shapes) gc_scan(shapes, shapes + shape_mask + 1);
+	if (const_strings) gc_scan(const_strings, const_strings + const_strings_cap);
 	if (class_edges) gc_scan(class_edges, class_edges + class_edges_len);
 	promise_scan();
 	fiber_scan();
@@ -2394,6 +2797,7 @@ i64 fast_learn (i64 v, i64 key, i64 *pos) {
 	return 1;
 }
 
+// Reads an f64 field or element, filling site when the container is an object.
 f64 key_get_f64_wide (i64 key, i64 container, fsite *site) {
 	if (any_is_sub(container) && any_is_str(key)) {
 		p64 obj = any_to_val(container, p64);
@@ -2440,6 +2844,232 @@ int arr_int_ready (i64 v) {
 	return 1;
 }
 
+// SIMD pair path: AVX2, NEON, or SSE2. Other targets use portable C that the compiler can vectorize.
+#if !defined(__TINYC__) && defined(__AVX2__)
+#include <immintrin.h>
+#define DEC_SIMD 1
+#define DEC_SIMD_AVX2 1
+#elif defined(ALLY_NEON)
+#define DEC_SIMD 1
+#elif !defined(__TINYC__) && defined(__SSE2__)
+#include <emmintrin.h>
+#define DEC_SIMD 1
+#elif !defined(__TINYC__) && (defined(__clang__) || defined(__GNUC__))
+#define DEC_SIMD 1
+#define DEC_SIMD_GENERIC 1
+#endif
+
+// one decimal add or subtract, matching the operators generated loops already use
+static i64 dec_add_one (i64 a, i64 b, i64 sign) {
+	return sign > 0 ? any_to_add(a, b) : any_to_sub(a, b);
+}
+
+// two equal-exponent number adds or subtracts. 0 when either lane needs the ordinary path
+static int dec_add_pair (i64 a0, i64 a1, i64 b0, i64 b1, i64 *r0, i64 *r1, i64 sign) {
+	if (__builtin_expect(((a0 ^ b0) & 0xFF) != 0 || ((a1 ^ b1) & 0xFF) != 0, 0)) return 0;
+	if (__builtin_expect((i08)a0 == -128 || (i08)a1 == -128 || (i08)b0 == -128 || (i08)b1 == -128, 0)) return 0;
+	i64 x0 = a0 & ~0xFFLL, x1 = a1 & ~0xFFLL, y0 = b0 & ~0xFFLL, y1 = b1 & ~0xFFLL, s0, s1;
+	int over0, over1;
+	if (sign > 0) {
+		over0 = __builtin_add_overflow(x0, y0, &s0);
+		over1 = __builtin_add_overflow(x1, y1, &s1);
+	} else {
+		over0 = __builtin_sub_overflow(x0, y0, &s0);
+		over1 = __builtin_sub_overflow(x1, y1, &s1);
+	}
+	if (__builtin_expect(over0 || over1, 0)) return 0;
+	*r0 = s0 ? s0 | (a0 & 0xFF) : 0;
+	*r1 = s1 ? s1 | (a1 & 0xFF) : 0;
+	return 1;
+}
+
+#if defined(DEC_SIMD_AVX2)
+// four equal-exponent lanes. Overflow or a mixed exponent falls back
+static int dec_add_quad_simd (const i64 *a, const i64 *b, i64 *r, i64 sign) {
+	__m256i va = _mm256_loadu_si256((const __m256i *)a), vb = _mm256_loadu_si256((const __m256i *)b);
+	__m256i expmask = _mm256_set1_epi64x(0xFF);
+	__m256i expdiff = _mm256_and_si256(_mm256_xor_si256(va, vb), expmask);
+	if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(expdiff, _mm256_setzero_si256())) != (int)0xFFFFFFFF) return 0;
+	__m256i exp = _mm256_and_si256(va, expmask);
+	if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(exp, _mm256_set1_epi8((char)0x80))) & 0x01010101) return 0;
+	__m256i mask = _mm256_set1_epi64x(~0xFFLL);
+	__m256i xa = _mm256_and_si256(va, mask), yb = _mm256_and_si256(vb, mask);
+	__m256i sum = sign > 0 ? _mm256_add_epi64(xa, yb) : _mm256_sub_epi64(xa, yb);
+	__m256i ov = sign > 0
+		? _mm256_and_si256(_mm256_xor_si256(sum, xa), _mm256_xor_si256(sum, yb))
+		: _mm256_and_si256(_mm256_xor_si256(xa, yb), _mm256_xor_si256(sum, xa));
+	if (_mm256_movemask_pd(_mm256_castsi256_pd(ov))) return 0;
+	__m256i zero = _mm256_cmpeq_epi64(sum, _mm256_setzero_si256());
+	__m256i kept = _mm256_or_si256(sum, exp);
+	_mm256_storeu_si256((__m256i *)r, _mm256_andnot_si256(zero, kept));
+	return 1;
+}
+#endif
+
+#if defined(DEC_SIMD)
+// the same pair on two SIMD lanes. Overflow or a mixed exponent falls back
+static int dec_add_pair_simd (const i64 *a, const i64 *b, i64 *r, i64 sign) {
+#if defined(ALLY_NEON)
+	int64x2_t va = vld1q_s64(a), vb = vld1q_s64(b);
+	uint64x2_t ua = vreinterpretq_u64_s64(va), ub = vreinterpretq_u64_s64(vb);
+	uint64x2_t expdiff = vandq_u64(veorq_u64(ua, ub), vdupq_n_u64(0xFF));
+	if (vgetq_lane_u64(expdiff, 0) | vgetq_lane_u64(expdiff, 1)) return 0;
+	uint64x2_t exp = vandq_u64(ua, vdupq_n_u64(0xFF));
+	uint64x2_t nan = ally_neon_eq64(exp, vdupq_n_u64(0x80));
+	if (vgetq_lane_u64(nan, 0) | vgetq_lane_u64(nan, 1)) return 0;
+	int64x2_t mask = vdupq_n_s64(~0xFFLL);
+	int64x2_t xa = vandq_s64(va, mask), yb = vandq_s64(vb, mask);
+	int64x2_t sum = sign > 0 ? vaddq_s64(xa, yb) : vsubq_s64(xa, yb);
+	int64x2_t ov = sign > 0
+		? vandq_s64(veorq_s64(sum, xa), veorq_s64(sum, yb))
+		: vandq_s64(veorq_s64(xa, yb), veorq_s64(sum, xa));
+	if ((vgetq_lane_s64(ov, 0) | vgetq_lane_s64(ov, 1)) < 0) return 0;
+	int64x2_t zero = ally_neon_eq64s(sum, vdupq_n_s64(0));
+	int64x2_t kept = vorrq_s64(sum, vandq_s64(va, vdupq_n_s64(0xFF)));
+	vst1q_s64(r, vbslq_s64(vreinterpretq_u64_s64(zero), vdupq_n_s64(0), kept));
+	return 1;
+#elif defined(DEC_SIMD_GENERIC)
+	u64 va[2], vb[2], out[2], bad = 0;
+	memcpy(va, a, sizeof va); memcpy(vb, b, sizeof vb);
+	for (int k = 0; k < 2; k++) {
+		u64 x = va[k] & ~0xFFULL, y = vb[k] & ~0xFFULL;
+		u64 sum = sign > 0 ? x + y : x - y;
+		u64 ov = sign > 0 ? (sum ^ x) & (sum ^ y) : (x ^ y) & (sum ^ x);
+		bad |= ((va[k] ^ vb[k]) & 0xFF) | (u64)((va[k] & 0xFF) == 0x80) | (ov >> 63);
+		out[k] = sum ? sum | (va[k] & 0xFF) : 0;
+	}
+	if (bad) return 0;
+	memcpy(r, out, sizeof out);
+	return 1;
+#else
+	__m128i va = _mm_loadu_si128((const __m128i *)a), vb = _mm_loadu_si128((const __m128i *)b);
+	__m128i expmask = _mm_set1_epi64x(0xFF);
+	__m128i expdiff = _mm_and_si128(_mm_xor_si128(va, vb), expmask);
+	if (_mm_movemask_epi8(_mm_cmpeq_epi8(expdiff, _mm_setzero_si128())) != 0xFFFF) return 0;
+	__m128i exp = _mm_and_si128(va, expmask);
+	if (_mm_movemask_epi8(_mm_cmpeq_epi8(exp, _mm_set1_epi8((char)0x80))) & 0x0101) return 0;
+	__m128i mask = _mm_set1_epi64x(~0xFFLL);
+	__m128i xa = _mm_and_si128(va, mask), yb = _mm_and_si128(vb, mask);
+	__m128i sum = sign > 0 ? _mm_add_epi64(xa, yb) : _mm_sub_epi64(xa, yb);
+	__m128i ov = sign > 0
+		? _mm_and_si128(_mm_xor_si128(sum, xa), _mm_xor_si128(sum, yb))
+		: _mm_and_si128(_mm_xor_si128(xa, yb), _mm_xor_si128(sum, xa));
+	if (_mm_movemask_pd(_mm_castsi128_pd(ov))) return 0;
+	__m128i z32 = _mm_cmpeq_epi32(sum, _mm_setzero_si128());
+	__m128i zero = _mm_and_si128(z32, _mm_shuffle_epi32(z32, _MM_SHUFFLE(2, 3, 0, 1)));
+	__m128i kept = _mm_or_si128(sum, exp);
+	_mm_storeu_si128((__m128i *)r, _mm_andnot_si128(zero, kept));
+	return 1;
+#endif
+}
+#endif
+
+// Clamps [from, to) to the shortest of the three array lengths.
+static i64 dec_map_limit (u64 nx, u64 ny, u64 nz, i64 from, i64 to) {
+	if (from < 0 || to < from) return from;
+	u64 n = nx;
+	if (ny < n) n = ny;
+	if (nz < n) n = nz;
+	if ((u64)from >= n) return from;
+	if (to < 0 || (u64)to > n) to = (i64)n;
+	return to;
+}
+
+// z[i] = x[i] +/- y[i] for i in [from, to), stopping at the shortest array
+i64 num_add_map (p64 x, u64 nx, p64 y, u64 ny, p64 z, u64 nz, i64 from, i64 to, i64 sign) {
+	i64 i = from, end = dec_map_limit(nx, ny, nz, from, to);
+	if (!x || !y || !z) return from;
+#if defined(DEC_SIMD_AVX2)
+	while (i + 4 <= end) {
+		if (!dec_add_quad_simd(x + i, y + i, z + i, sign)) break;
+		i += 4;
+	}
+#elif defined(DEC_SIMD)
+	while (i + 4 <= end) {
+		if (!dec_add_pair_simd(x + i, y + i, z + i, sign) || !dec_add_pair_simd(x + i + 2, y + i + 2, z + i + 2, sign)) break;
+		i += 4;
+	}
+#endif
+	while (i + 2 <= end) {
+		i64 a0 = x[i], a1 = x[i + 1], b0 = y[i], b1 = y[i + 1], r0, r1;
+		int same = ((a0 ^ b0) & 0xFF) == 0 && ((a1 ^ b1) & 0xFF) == 0
+			&& (i08)a0 != -128 && (i08)a1 != -128 && (i08)b0 != -128 && (i08)b1 != -128;
+		if (same) {
+#if defined(DEC_SIMD)
+			if (dec_add_pair_simd(x + i, y + i, z + i, sign)) {
+				i += 2;
+				continue;
+			}
+#endif
+			if (dec_add_pair(a0, a1, b0, b1, &r0, &r1, sign)) {
+				z[i] = r0;
+				z[i + 1] = r1;
+				i += 2;
+				continue;
+			}
+		}
+		z[i] = dec_add_one(a0, b0, sign);
+		z[i + 1] = dec_add_one(a1, b1, sign);
+		i += 2;
+	}
+	if (i < end) {
+		z[i] = dec_add_one(x[i], y[i], sign);
+		i++;
+	}
+	return i;
+}
+
+// z[i] = x[i] +/- y, or y +/- x[i] when scalar_left
+i64 num_add_map_scalar (p64 x, u64 nx, i64 y, p64 z, u64 nz, i64 from, i64 to, i64 sign, i64 scalar_left) {
+	i64 i = from, end = dec_map_limit(nx, nx, nz, from, to);
+	if (!x || !z) return from;
+#if defined(DEC_SIMD)
+	while (i + 4 <= end) {
+		i64 a0[2] = {scalar_left ? y : x[i], scalar_left ? y : x[i + 1]};
+		i64 b0[2] = {scalar_left ? x[i] : y, scalar_left ? x[i + 1] : y};
+		i64 a1[2] = {scalar_left ? y : x[i + 2], scalar_left ? y : x[i + 3]};
+		i64 b1[2] = {scalar_left ? x[i + 2] : y, scalar_left ? x[i + 3] : y};
+#if defined(DEC_SIMD_AVX2)
+		i64 aa[4] = {a0[0], a0[1], a1[0], a1[1]}, bb[4] = {b0[0], b0[1], b1[0], b1[1]};
+		if (!dec_add_quad_simd(aa, bb, z + i, sign)) break;
+#else
+		if (!dec_add_pair_simd(a0, b0, z + i, sign) || !dec_add_pair_simd(a1, b1, z + i + 2, sign)) break;
+#endif
+		i += 4;
+	}
+#endif
+	while (i + 2 <= end) {
+		i64 a0 = scalar_left ? y : x[i], b0 = scalar_left ? x[i] : y;
+		i64 a1 = scalar_left ? y : x[i + 1], b1 = scalar_left ? x[i + 1] : y;
+		i64 pair_a[2] = {a0, a1}, pair_b[2] = {b0, b1}, r0, r1;
+		int same = ((a0 ^ b0) & 0xFF) == 0 && ((a1 ^ b1) & 0xFF) == 0
+			&& (i08)a0 != -128 && (i08)a1 != -128 && (i08)b0 != -128 && (i08)b1 != -128;
+		if (same) {
+#if defined(DEC_SIMD)
+			if (dec_add_pair_simd(pair_a, pair_b, z + i, sign)) {
+				i += 2;
+				continue;
+			}
+#endif
+			if (dec_add_pair(a0, a1, b0, b1, &r0, &r1, sign)) {
+				z[i] = r0;
+				z[i + 1] = r1;
+				i += 2;
+				continue;
+			}
+		}
+		z[i] = dec_add_one(a0, b0, sign);
+		z[i + 1] = dec_add_one(a1, b1, sign);
+		i += 2;
+	}
+	if (i < end) {
+		i64 a = scalar_left ? y : x[i], b = scalar_left ? x[i] : y;
+		z[i] = dec_add_one(a, b, sign);
+		i++;
+	}
+	return i;
+}
+
 // for a fast loop: stores the integer v raw at i past the cached length of an array of raw integers when
 // the general path would store it there, growing it at its end or counting from the end; 0 otherwise
 int idx_put_raw_i (i64 container, i64 i, i64 v) {
@@ -2465,6 +3095,7 @@ int idx_put_raw_i (i64 container, i64 i, i64 v) {
 	return 1;
 }
 
+// Reads an array element or object field as f64.
 f64 idx_get_f64_wide (i64 index, i64 container) {
 	if (any_is_sub(container) && any_is_str(index)) {
 		p64 obj = any_to_val(container, p64);
@@ -2551,7 +3182,7 @@ i64 any_to_idx_wide (i64 index, i64 container, p64 *slot, p64 writable) {
 			return **slot;
 		}
 		i64 pos;
-		return any_to_key(index, container, slot, obj, &pos, 0, writable != 0);
+		return any_to_key(index, container, slot, obj, &pos, -1, writable != 0);
 	}
 	i64 n = len_to_get(obj, i64);
 	i64 i = dec_int(index);
@@ -2663,7 +3294,37 @@ i64 any_to_sat (i64 src, p64 obj) {
 	if (!any_is_sub(src)) return len_to_get(obj, i64);
 	p64 s = any_to_val(src, p64);
 	i64 m = len_to_get(s, i64);
+	if (!m) return len_to_get(obj, i64);
 	p64 smem = mem_to_get(s, p64), skeys = sub_keys(smem);
+	i64 n = len_to_get(obj, i64);
+	if (s != obj) obj_reserve(obj, n + m);
+	if (!n && s != obj) {
+		int unique = 1;
+		if (m <= 8) {
+			for (i64 i = 1; i < m && unique; i++)
+				for (i64 j = 0; j < i; j++)
+					if (val_eq(key_raw(skeys[i]), key_raw(skeys[j]))) { unique = 0; break; }
+		} else if (heap_size(smem)) {
+			p64 idx = obj_index(smem, m);
+			if (idx[2] != 0) unique = 0;
+			else {
+				// each distinct key occupies one hash slot; compare with the first matching position
+				for (i64 i = 0; i < m; i++) {
+					if (obj_find(s, key_raw(skeys[i])) != i) { unique = 0; break; }
+				}
+			}
+		} else unique = 0;
+		if (unique) {
+			p64 mem = mem_to_get(obj, p64), keys = sub_keys(mem);
+			for (i64 i = 0; i < m; i++) {
+				mem[i] = sub_val(smem, i);
+				keys[i] = key_raw(skeys[i]);
+			}
+			sub_reshape(obj);
+			len_to_set(obj, m);
+			return m;
+		}
+	}
 	for (i64 i = 0; i < m; i++) obj_put(obj, key_raw(skeys[i]), sub_val(smem, i));
 	return len_to_get(obj, i64);
 }
@@ -2685,8 +3346,10 @@ i64 any_to_rst (i64 src, p64 keys, i64 n) {
 	return sub_to_any(out);
 }
 
+// Yields value from the running generator.
 i64 any_to_yield (i64 value);
 
+// Compiled jump that yields a; b is unused.
 i64 any_to_jmp (i64 a, i64 b) {
 	(void)b;
 	return any_to_yield(a);
@@ -2694,6 +3357,7 @@ i64 any_to_jmp (i64 a, i64 b) {
 
 #define GEN_MARK 0x00676e656c6c7941LL
 
+// True when v is a generator object.
 int any_is_gen (i64 v) {
 	return any_is_sub(v) && fun_to_get(any_to_val(v, p64), i64) == GEN_MARK;
 }
@@ -2708,6 +3372,7 @@ i64 key_in_obj (p64 obj, i64 i, i64 v) {
 	return any_is_sub(v) ? sub_key(mem_to_get(obj, p64), i) : any_to_dec(i, 0);
 }
 
+// Value at index i for for-of: an object field or an array element.
 i64 key_of_obj (p64 obj, i64 i, i64 v) {
 	if (any_is_sub(v)) return sub_val(mem_to_get(obj, p64), i);
 	return mem_to_get(obj, p64)[i];
@@ -2746,6 +3411,7 @@ static size_t units_to_utf8 (const c32 *u, i64 n, char *buf) {
 }
 
 
+// Writes the printed form of v to stdout as UTF-8.
 static void out_value (i64 v) {
 	sbuf b = {0};
 	sb_value(&b, v);
@@ -2756,6 +3422,7 @@ static void out_value (i64 v) {
 	free(b.data);
 }
 
+// Longjmps to the current try handler, or prints val and exits when nothing catches it.
 void ally_throw (i64 val) {
 	if (ally_jmp) {
 		ally_err = val;
@@ -2770,6 +3437,7 @@ void ally_throw (i64 val) {
 	exit(1);
 }
 
+// console.print: writes the arguments separated by spaces, then a newline.
 static i64 con_print (i64 arc, p64 arv, p64 art) {
 	for (i64 i = 0; i < arc; i++) {
 		if (i) putchar(' ');
@@ -2779,6 +3447,7 @@ static i64 con_print (i64 arc, p64 arv, p64 art) {
 	return IS_NIL;
 }
 
+// console.write: writes the arguments separated by spaces, with no newline.
 static i64 con_write (i64 arc, p64 arv, p64 art) {
 	for (i64 i = 0; i < arc; i++) {
 		if (i) putchar(' ');
@@ -2787,6 +3456,7 @@ static i64 con_write (i64 arc, p64 arv, p64 art) {
 	return IS_NIL;
 }
 
+// console.clear: returns null and writes nothing.
 static i64 con_clear (i64 arc, p64 arv, p64 art) {
 	return IS_NIL;
 }
@@ -2807,9 +3477,9 @@ i64 sys_console (void) {
 	mem[0] = fun_native(con_print);
 	mem[1] = fun_native(con_write);
 	mem[2] = fun_native(con_clear);
-	keys[0] = mkcstr("print");
-	keys[1] = mkcstr("write");
-	keys[2] = mkcstr("clear");
+	keys[0] = const_str("print");
+	keys[1] = const_str("write");
+	keys[2] = const_str("clear");
 	len_to_set(obj, 3);
 	mem_to_set(obj, mem);
 	fun_to_set(obj, &fun_of_sub);
@@ -2820,6 +3490,7 @@ i64 sys_console (void) {
 int _argc = 0;
 char **_argv = NULL;
 
+// String value decoded from UTF-8 bytes; invalid sequences become U+FFFD.
 static i64 mkutf8 (const unsigned char *bytes, size_t count) {
 	sbuf b = {0};
 	size_t i = 0;
@@ -2854,6 +3525,7 @@ static i64 mkutf8 (const unsigned char *bytes, size_t count) {
 	return r;
 }
 
+// Malloc'd UTF-8 of a string value, or NULL when v is not a string.
 static char *str_to_utf8 (i64 v, size_t *out_len) {
 	if (!any_is_str(v)) return NULL;
 	p64 obj = str_obj(v);
@@ -2867,6 +3539,7 @@ static char *str_to_utf8 (i64 v, size_t *out_len) {
 	return buf;
 }
 
+// Command-line arguments after the program name, as an array of strings.
 static i64 sys_args (void) {
 	i64 n = _argc > 1 ? _argc - 1 : 0;
 	p64 obj = mkarr_obj(n);
@@ -2878,6 +3551,7 @@ static i64 sys_args (void) {
 	return mem_to_any(obj);
 }
 
+// sys.read(path): file contents as a string, or null on failure.
 static i64 sys_read (i64 arc, p64 arv, p64 self) {
 	(void)self;
 	if (arc < 1) return IS_NIL;
@@ -2898,6 +3572,7 @@ static i64 sys_read (i64 arc, p64 arv, p64 self) {
 	return res;
 }
 
+// sys.write(path, text): true when the whole string was written.
 static i64 sys_write (i64 arc, p64 arv, p64 self) {
 	(void)self;
 	if (arc < 2) return var_to_any(0);
@@ -2915,12 +3590,14 @@ static i64 sys_write (i64 arc, p64 arv, p64 self) {
 	return var_to_any(wrote == len);
 }
 
+// sys.exit(code): ends the process; a missing or nan code is 0.
 static i64 sys_exit (i64 arc, p64 arv, p64 self) {
 	(void)self;
 	int code = (arc > 0 && !any_is_nan(arv[0])) ? (int)dec_int(arv[0]) : 0;
 	exit(code);
 }
 
+// sys.exists(path): true when the path exists.
 static i64 sys_exists (i64 arc, p64 arv, p64 self) {
 	(void)self;
 	if (arc < 1) return var_to_any(0);
@@ -2931,6 +3608,7 @@ static i64 sys_exists (i64 arc, p64 arv, p64 self) {
 	return var_to_any(ok);
 }
 
+// sys.mkdir(path): true when the directory was created or already exists.
 static i64 sys_mkdir (i64 arc, p64 arv, p64 self) {
 	(void)self;
 	if (arc < 1) return var_to_any(0);
@@ -2941,6 +3619,7 @@ static i64 sys_mkdir (i64 arc, p64 arv, p64 self) {
 	return var_to_any(ok);
 }
 
+// sys.run(cmd): shell exit status, or -1 when the command could not run.
 static i64 sys_run (i64 arc, p64 arv, p64 self) {
 	(void)self;
 	if (arc < 1) return any_to_dec(-1, 0);
@@ -2953,6 +3632,7 @@ static i64 sys_run (i64 arc, p64 arv, p64 self) {
 }
 
 // builtin module objects: import X as ... binds from mod_X()
+// The sys module object: console, args, and the file and process helpers.
 i64 mod_sys (void) {
 	static i64 module = 0;
 	if (module) return module;
@@ -2966,14 +3646,14 @@ i64 mod_sys (void) {
 	mem[5] = fun_native(&sys_exists);
 	mem[6] = fun_native(&sys_mkdir);
 	mem[7] = fun_native(&sys_run);
-	keys[0] = mkcstr("console");
-	keys[1] = mkcstr("args");
-	keys[2] = mkcstr("read");
-	keys[3] = mkcstr("write");
-	keys[4] = mkcstr("exit");
-	keys[5] = mkcstr("exists");
-	keys[6] = mkcstr("mkdir");
-	keys[7] = mkcstr("run");
+	keys[0] = const_str("console");
+	keys[1] = const_str("args");
+	keys[2] = const_str("read");
+	keys[3] = const_str("write");
+	keys[4] = const_str("exit");
+	keys[5] = const_str("exists");
+	keys[6] = const_str("mkdir");
+	keys[7] = const_str("run");
 	len_to_set(obj, 8);
 	mem_to_set(obj, mem);
 	fun_to_set(obj, &fun_of_sub);
@@ -2987,7 +3667,7 @@ static i64 mod_object (i64 n, const char **names, x64 *natives) {
 	p64 mem = new_to_get(n * 2, sizeof(i64)), keys = sub_keys(mem);
 	for (i64 i = 0; i < n; i++) {
 		mem[i] = fun_native(natives[i]);
-		keys[i] = mkcstr(names[i]);
+		keys[i] = const_str(names[i]);
 	}
 	len_to_set(obj, n);
 	mem_to_set(obj, mem);
@@ -3014,23 +3694,32 @@ static i64 dec_round_mode (i64 v, int mode) {
 	return dec_pack(q, 0);
 }
 
+// math.abs: absolute value of a number; nan when the argument is not a number.
 static i64 math_abs (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return dec_c(arv[0]) < 0 ? dec_pack(-dec_c(arv[0]), dec_e(arv[0])) : arv[0]; }
+// math.trunc: integer part toward zero.
 static i64 math_trunc (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return dec_round_mode(arv[0], 0); }
+// math.floor: greatest integer not above the argument.
 static i64 math_floor (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return dec_round_mode(arv[0], 1); }
+// math.ceil: least integer not below the argument.
 static i64 math_ceil (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return dec_round_mode(arv[0], 2); }
+// math.round: nearest integer, halves toward +infinity.
 static i64 math_round (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return dec_round_mode(arv[0], 3); }
+// math.sign: -1, 0, or 1 from the coefficient.
 static i64 math_sign (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return dec_pack(dec_c(arv[0]) > 0 ? 1 : dec_c(arv[0]) < 0 ? -1 : 0, 0); }
 
+// math.sqrt: square root; a float argument uses the C sqrt.
 static i64 math_sqrt (i64 arc, p64 arv, p64 art) {
 	if (arc >= 1 && any_is_flt(arv[0])) return flt_to_any(sqrt(flt_to_val(arv[0])));
 	MATH_ARG(1);
 	return ally_sqrt_dec(arv[0]);
 }
 
+// Square root of v: a float uses libm, a number uses the DEC64 root, anything else is nan.
 i64 ally_math_sqrt (i64 v) {
 	return ally_math_sqrt_inline(v);
 }
 
+// math.cbrt: cube root, computed in wide decimal.
 static i64 math_cbrt (i64 arc, p64 arv, p64 art) {
 	MATH_ARG(1);
 	wd x = wd_from_dec(arv[0]), a = wd_abs(x);
@@ -3041,15 +3730,19 @@ static i64 math_cbrt (i64 arc, p64 arv, p64 art) {
 	return wd_to_dec(x.c < 0 ? wd_neg(y) : y);
 }
 
+// math.exp: e raised to the argument.
 static i64 math_exp (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return wd_to_dec(wd_exp(wd_from_dec(arv[0]))); }
+// math.expm1: e^x - 1.
 static i64 math_expm1 (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return wd_to_dec(wd_expm1(wd_from_dec(arv[0]))); }
 
+// math.log: natural log; nan when the argument is not positive.
 static i64 math_log (i64 arc, p64 arv, p64 art) {
 	MATH_ARG(1);
 	if (dec_c(arv[0]) <= 0) return IS_NIL;
 	return wd_to_dec(wd_ln(wd_from_dec(arv[0])));
 }
 
+// math.log1p: ln(1 + x); nan when x <= -1.
 static i64 math_log1p (i64 arc, p64 arv, p64 art) {
 	MATH_ARG(1);
 	wd x = wd_from_dec(arv[0]);
@@ -3057,6 +3750,7 @@ static i64 math_log1p (i64 arc, p64 arv, p64 art) {
 	return wd_to_dec(wd_log1p(x));
 }
 
+// math.log2: base-2 log; nan when the argument is not positive.
 static i64 math_log2 (i64 arc, p64 arv, p64 art) {
 	MATH_ARG(1);
 	if (dec_c(arv[0]) <= 0) return IS_NIL;
@@ -3064,6 +3758,7 @@ static i64 math_log2 (i64 arc, p64 arv, p64 art) {
 	return wd_to_dec(wd_div(wd_ln(wd_from_dec(arv[0])), W_LN2));
 }
 
+// math.log10: base-10 log; a power of ten is exact, otherwise nan when not positive.
 static i64 math_log10 (i64 arc, p64 arv, p64 art) {
 	MATH_ARG(1);
 	__int128 c = dec_c(arv[0]);
@@ -3085,10 +3780,14 @@ static i64 math_trig (i64 arc, p64 arv, int which) {
 	return wd_to_dec(which == 0 ? s : c);
 }
 
+// math.sin of a number, in radians.
 static i64 math_sin (i64 arc, p64 arv, p64 art) { return math_trig(arc, arv, 0); }
+// math.cos of a number, in radians.
 static i64 math_cos (i64 arc, p64 arv, p64 art) { return math_trig(arc, arv, 1); }
+// math.tan of a number; nan when the cosine is zero.
 static i64 math_tan (i64 arc, p64 arv, p64 art) { return math_trig(arc, arv, 2); }
 
+// math.atan: arctangent of a number.
 static i64 math_atan (i64 arc, p64 arv, p64 art) { MATH_ARG(1); return wd_to_dec(wd_atan(wd_from_dec(arv[0]))); }
 
 // asin x = atan(x / sqrt(1 - x^2)), with the endpoints exact
@@ -3099,6 +3798,7 @@ static wd wd_asin (wd x) {
 	return wd_atan(wd_div(x, wd_sqrt(d)));
 }
 
+// math.asin: arcsine; nan when |x| > 1.
 static i64 math_asin (i64 arc, p64 arv, p64 art) {
 	MATH_ARG(1);
 	wd x = wd_from_dec(arv[0]);
@@ -3106,6 +3806,7 @@ static i64 math_asin (i64 arc, p64 arv, p64 art) {
 	return wd_to_dec(wd_asin(x));
 }
 
+// math.acos: arccosine; nan when |x| > 1.
 static i64 math_acos (i64 arc, p64 arv, p64 art) {
 	MATH_ARG(1);
 	wd_init();
@@ -3115,6 +3816,7 @@ static i64 math_acos (i64 arc, p64 arv, p64 art) {
 	return wd_to_dec(wd_sub(W_PI2, wd_asin(x)));
 }
 
+// math.atan2(y, x): angle of the point (x, y).
 static i64 math_atan2 (i64 arc, p64 arv, p64 art) {
 	MATH_ARG(2);
 	wd_init();
@@ -3125,6 +3827,7 @@ static i64 math_atan2 (i64 arc, p64 arv, p64 art) {
 	return wd_to_dec(a);
 }
 
+// math.sinh; nan when the result overflows DEC64.
 static i64 math_sinh (i64 arc, p64 arv, p64 art) {
 	MATH_ARG(1);
 	// (e^x - e^-x) / 2 = (u + u / (u + 1)) / 2 with u = e^x - 1, which keeps small x exact
@@ -3134,6 +3837,7 @@ static i64 math_sinh (i64 arc, p64 arv, p64 art) {
 	return wd_to_dec(x.c < 0 ? wd_neg(r) : r);
 }
 
+// math.cosh; nan when the result overflows DEC64.
 static i64 math_cosh (i64 arc, p64 arv, p64 art) {
 	MATH_ARG(1);
 	wd_init();
@@ -3142,6 +3846,7 @@ static i64 math_cosh (i64 arc, p64 arv, p64 art) {
 	return wd_to_dec(wd_mul(wd_add(t, wd_div(W_ONE, t)), W_HALF));
 }
 
+// math.tanh; |x| past 40 is +/-1 to every DEC64 digit.
 static i64 math_tanh (i64 arc, p64 arv, p64 art) {
 	MATH_ARG(1);
 	wd_init();
@@ -3153,6 +3858,7 @@ static i64 math_tanh (i64 arc, p64 arv, p64 art) {
 	return wd_to_dec(x.c < 0 ? wd_neg(r) : r);
 }
 
+// math.asinh: inverse hyperbolic sine of a number.
 static i64 math_asinh (i64 arc, p64 arv, p64 art) {
 	MATH_ARG(1);
 	wd_init();
@@ -3166,6 +3872,7 @@ static i64 math_asinh (i64 arc, p64 arv, p64 art) {
 	return wd_to_dec(x.c < 0 ? wd_neg(r) : r);
 }
 
+// math.acosh; nan when x < 1.
 static i64 math_acosh (i64 arc, p64 arv, p64 art) {
 	MATH_ARG(1);
 	wd_init();
@@ -3177,6 +3884,7 @@ static i64 math_acosh (i64 arc, p64 arv, p64 art) {
 	return wd_to_dec(wd_log1p(wd_add(t, wd_sqrt(wd_add(wd_mul(t, t), wd_muli(t, 2))))));
 }
 
+// math.atanh; nan when |x| >= 1.
 static i64 math_atanh (i64 arc, p64 arv, p64 art) {
 	MATH_ARG(1);
 	wd_init();
@@ -3186,6 +3894,7 @@ static i64 math_atanh (i64 arc, p64 arv, p64 art) {
 	return wd_to_dec(wd_mul(wd_log1p(wd_div(wd_muli(x, 2), wd_sub(W_ONE, x))), W_HALF));
 }
 
+// math.pow(x, y); nan on a domain error.
 static i64 math_pow (i64 arc, p64 arv, p64 art) {
 	MATH_ARG(2);
 	int bad;
@@ -3193,6 +3902,7 @@ static i64 math_pow (i64 arc, p64 arv, p64 art) {
 	return bad ? IS_NIL : wd_to_dec(r);
 }
 
+// math.hypot: square root of the sum of squares of the arguments.
 static i64 math_hypot (i64 arc, p64 arv, p64 art) {
 	wd sum = {0, 0};
 	for (i64 i = 0; i < arc; i++) {
@@ -3222,7 +3932,9 @@ static i64 math_extreme (i64 arc, p64 arv, int sign) {
 	return best;
 }
 
+// math.max of the arguments; nan with no arguments or a non-number.
 static i64 math_max (i64 arc, p64 arv, p64 art) { return math_extreme(arc, arv, 1); }
+// math.min of the arguments; nan with no arguments or a non-number.
 static i64 math_min (i64 arc, p64 arv, p64 art) { return math_extreme(arc, arv, -1); }
 
 // ToUint32: the integer part modulo 2^32, computed from the coefficient so no digit is lost
@@ -3271,6 +3983,7 @@ static const char *math_constants[] = {
 	"1.414213562373095048801688724209698079",  // SQRT2
 };
 
+// The math module object: functions and constants, created once.
 i64 mod_math (void) {
 	static i64 module = 0;
 	if (module) return module;
@@ -3290,7 +4003,7 @@ i64 mod_math (void) {
 	p64 mem = new_to_get(n * 2, sizeof(i64));
 	for (i64 i = 0; i < fns; i++) mem[i] = fun_native(natives[i]);
 	for (i64 i = 0; i < consts; i++) mem[fns + i] = wd_to_dec(wd_text(math_constants[i]));
-	for (i64 i = 0; i < n; i++) sub_keys(mem)[i] = mkcstr(names[i]);
+	for (i64 i = 0; i < n; i++) sub_keys(mem)[i] = const_str(names[i]);
 	len_to_set(obj, n);
 	mem_to_set(obj, mem);
 	fun_to_set(obj, &fun_of_sub);
@@ -3299,109 +4012,311 @@ i64 mod_math (void) {
 }
 
 // builtin net module: stringify writes a value as JSON, functions are left out
-static void sb_json_str (sbuf *b, i64 v) {
-	sbuf s = {0};
-	sb_value(&s, v);
-	sb_push(b, '"');
-	for (i64 i = 0; i < s.len; i++) {
-		c32 ch = s.data[i];
-		switch (ch) {
-			case '"': sb_ascii(b, "\\\""); break;
-			case '\\': sb_ascii(b, "\\\\"); break;
-			case '\n': sb_ascii(b, "\\n"); break;
-			case '\r': sb_ascii(b, "\\r"); break;
-			case '\t': sb_ascii(b, "\\t"); break;
-			default:
-				if (ch < 32) {
-					char hex[8];
-					snprintf(hex, sizeof hex, "\\u%04x", (unsigned)ch);
-					sb_ascii(b, hex);
-				} else {
-					sb_push(b, ch);
-				}
-		}
-	}
-	sb_push(b, '"');
-	free(s.data);
+// Appends one character to a JSON buffer.
+static inline __attribute__((always_inline)) void json_put (sbuf *b, c32 ch) {
+	sb_reserve(b, 1);
+	b->data[b->len++] = ch;
 }
 
+// True when ch must be escaped in a JSON string.
+static inline __attribute__((always_inline)) int json_needs_escape (c32 ch) {
+	return ch < 32 || ch == '"' || ch == '\\';
+}
+
+// Writes s as a quoted JSON string, escaping controls, quotes, and backslashes.
+static void json_chars (sbuf *b, const c32 *s, i64 n) {
+	sb_reserve(b, n + 2);
+	c32 *d = b->data + b->len;
+	*d++ = '"';
+	i64 i = 0;
+	while (i < n) {
+#if !defined(__TINYC__) && defined(__AVX2__)
+		while (n - i >= 8) {
+			__m256i x = _mm256_loadu_si256((const __m256i *)(s + i));
+			__m256i m = _mm256_cmpgt_epi32(_mm256_set1_epi32(32), x);
+			m = _mm256_or_si256(m, _mm256_cmpeq_epi32(x, _mm256_set1_epi32('"')));
+			m = _mm256_or_si256(m, _mm256_cmpeq_epi32(x, _mm256_set1_epi32('\\')));
+			if (__builtin_expect(_mm256_movemask_epi8(m) != 0, 0)) break;
+			_mm256_storeu_si256((__m256i *)d, x);
+			d += 8;
+			i += 8;
+		}
+#elif defined(ALLY_NEON)
+		while (n - i >= 4) {
+			uint32x4_t x = vld1q_u32((const uint32_t *)(s + i));
+			uint32x4_t m = vcltq_u32(x, vdupq_n_u32(32));
+			m = vorrq_u32(m, vceqq_u32(x, vdupq_n_u32('"')));
+			m = vorrq_u32(m, vceqq_u32(x, vdupq_n_u32('\\')));
+			if (__builtin_expect(ally_neon_any32(m) != 0, 0)) break;
+			vst1q_u32((uint32_t *)d, x);
+			d += 4;
+			i += 4;
+		}
+#elif !defined(__TINYC__) && defined(__SSE2__)
+		while (n - i >= 4) {
+			__m128i x = _mm_loadu_si128((const __m128i *)(s + i));
+			__m128i m = _mm_cmpgt_epi32(_mm_set1_epi32(32), x);
+			m = _mm_or_si128(m, _mm_cmpeq_epi32(x, _mm_set1_epi32('"')));
+			m = _mm_or_si128(m, _mm_cmpeq_epi32(x, _mm_set1_epi32('\\')));
+			if (__builtin_expect(_mm_movemask_epi8(m) != 0, 0)) break;
+			_mm_storeu_si128((__m128i *)d, x);
+			d += 4;
+			i += 4;
+		}
+#elif !defined(__TINYC__) && (defined(__clang__) || defined(__GNUC__))
+		while (n - i >= 4) {
+			c32 x[4];
+			int escape = 0;
+			memcpy(x, s + i, sizeof x);
+			for (int k = 0; k < 4; k++) escape |= json_needs_escape(x[k]);
+			if (__builtin_expect(escape, 0)) break;
+			memcpy(d, x, sizeof x);
+			d += 4;
+			i += 4;
+		}
+#endif
+		if (i == n) break;
+		// finish the vector that held an escape, or the tail, one character at a time
+		do {
+			c32 ch = s[i++];
+			if (__builtin_expect(!json_needs_escape(ch), 1)) {
+				*d++ = ch;
+				continue;
+			}
+			char esc[6] = {'\\', 0, 0, 0, 0, 0};
+			int len = 2;
+			switch (ch) {
+				case '"': esc[1] = '"'; break;
+				case '\\': esc[1] = '\\'; break;
+				case '\n': esc[1] = 'n'; break;
+				case '\r': esc[1] = 'r'; break;
+				case '\t': esc[1] = 't'; break;
+				default:
+					esc[1] = 'u';
+					esc[2] = '0';
+					esc[3] = '0';
+					esc[4] = "0123456789abcdef"[ch >> 4];
+					esc[5] = "0123456789abcdef"[ch & 15];
+					len = 6;
+			}
+			b->len = d - b->data;
+			sb_reserve(b, len + (n - i) + 1);
+			d = b->data + b->len;
+			for (int k = 0; k < len; k++) *d++ = (c32)(unsigned char)esc[k];
+			break;
+		} while (i < n);
+	}
+	*d++ = '"';
+	b->len = d - b->data;
+}
+
+// Writes v as a JSON string; a non-string is first rendered as text.
+static void sb_json_str (sbuf *b, i64 v) {
+	c32 one;
+	i64 n;
+	if (__builtin_expect(any_is_str(v), 1)) {
+		s32 s = str_chars(v, &one, &n);
+		json_chars(b, s, n);
+		return;
+	}
+	sbuf tmp = {0};
+	sb_value(&tmp, v);
+	json_chars(b, tmp.data, tmp.len);
+	free(tmp.data);
+}
+
+// encoded object keys for interned shapes, including a leading comma and the trailing colon
+#define JSON_CACHE_BITS 7
+#define JSON_CACHE_SIZE (1 << JSON_CACHE_BITS)
+typedef struct { u32 enc, enc_len; } json_key_part;
+typedef struct {
+	i64 shape;
+	u64 version;
+	i64 seen;
+	json_key_part *parts;
+	c32 *data;
+} json_key_cache;
+typedef struct {
+	json_key_cache slots[JSON_CACHE_SIZE];
+	u64 version;
+} json_key_caches;
+static __thread json_key_caches json_caches;
+
+// Cached encoded keys for a shaped object, or NULL when this object should encode keys itself.
+static json_key_cache *json_keys_get (p64 obj, p64 keys, i64 len) {
+	i64 shape = obj[0];
+	if (!(shape & 1) || len <= 0 || len > 32) return NULL;
+	json_key_caches *all = &json_caches;
+	u64 h = (u64)shape * 0x9E3779B97F4A7C15ULL;
+	json_key_cache *c = &all->slots[h >> (64 - JSON_CACHE_BITS)];
+	if (c->shape == shape) return c;
+
+	// build an entry when the same shape is seen again, so one-off objects skip the extra work
+	if (c->seen != shape) {
+		c->seen = shape;
+		return NULL;
+	}
+
+	i64 raw_total = 0;
+	for (i64 i = 0; i < len; i++) {
+		i64 k = key_raw(keys[i]);
+		if (!any_is_str(k)) return NULL;
+		c32 one;
+		i64 n;
+		str_chars(k, &one, &n);
+		raw_total += n;
+		if (raw_total > 512) return NULL;
+	}
+	i64 capacity = raw_total * 6 + len * 4;
+	json_key_part *parts = malloc((size_t)len * sizeof(json_key_part) + (size_t)capacity * sizeof(c32));
+	if (!parts) ally_fail("out of memory");
+	c32 *data = (c32 *)(parts + len);
+	sbuf enc = {data, 0, capacity};
+	for (i64 i = 0; i < len; i++) {
+		c32 one;
+		i64 n;
+		c32 *s = str_chars(key_raw(keys[i]), &one, &n);
+		parts[i].enc = (u32)enc.len;
+		enc.data[enc.len++] = ',';
+		json_chars(&enc, s, n);
+		enc.data[enc.len++] = ':';
+		parts[i].enc_len = (u32)enc.len - parts[i].enc;
+	}
+	// release the unused worst-case escape space
+	json_key_part *fit = realloc(parts, (size_t)len * sizeof(json_key_part) + (size_t)enc.len * sizeof(c32));
+	if (fit) {
+		parts = fit;
+		data = (c32 *)(parts + len);
+	}
+	free(c->parts);
+	c->shape = shape;
+	c->parts = parts;
+	c->data = data;
+	c->version = ++all->version;
+	return c;
+}
+
+// Appends the JSON form of v; functions and depth past 512 become null.
 static void sb_json (sbuf *b, i64 v, int depth) {
-	if (!any_is_nan(v)) { sb_num(b, v); return; }
-	if (depth > 512) { sb_ascii(b, "null"); return; }
+	if (!any_is_nan(v)) { sb_dec_plain(b, v); return; }
+	if (depth > 512) { SB_LIT(b, "null"); return; }
 	switch (any_to_tag(v, i64)) {
 		case IS_STR:
 			sb_json_str(b, v);
 			return;
 		case IS_NIL:
+			SB_LIT(b, "null");
+			return;
 		case IS_VAR:
-			sb_value(b, v);
+			if (any_to_val(v, i64)) SB_LIT(b, "true");
+			else SB_LIT(b, "false");
 			return;
 		case IS_MEM: {
 			p64 obj = any_to_val(v, p64);
-			arr_plain(obj);
-			i64 len = len_to_get(obj, i64);
 			p64 mem = mem_to_get(obj, p64);
-			sb_push(b, '[');
-			for (i64 i = 0; i < len; i++) {
-				if (i) sb_push(b, ',');
-				i64 val = mem[i];
-				if (any_is_nan(val) && any_to_tag(val, i64) == IS_FUN) sb_ascii(b, "null");
-				else sb_json(b, val, depth + 1);
+			json_put(b, '[');
+			if (arr_is_raw(obj)) {
+				i64 len = arr_raw_len(obj);
+				if (arr_is_int(obj)) {
+					for (i64 i = 0; i < len; i++) {
+						if (i) json_put(b, ',');
+						sb_dec_plain(b, cof_to_dec(mem[i]));
+					}
+				} else {
+					for (i64 i = 0; i < len; i++) {
+						if (i) json_put(b, ',');
+						SB_LIT(b, "null");
+					}
+				}
+			} else {
+				i64 len = len_to_get(obj, i64);
+				for (i64 i = 0; i < len; i++) {
+					if (i) json_put(b, ',');
+					i64 val = mem[i];
+					if (any_is_nan(val) && any_to_tag(val, i64) == IS_FUN) SB_LIT(b, "null");
+					else sb_json(b, val, depth + 1);
+				}
 			}
-			sb_push(b, ']');
+			json_put(b, ']');
 			return;
 		}
 		case IS_SUB: {
-			if (any_is_gen(v)) { sb_ascii(b, "null"); return; }
+			if (any_is_gen(v)) { SB_LIT(b, "null"); return; }
 			p64 obj = any_to_val(v, p64);
 			i64 len = len_to_get(obj, i64);
 			p64 mem = mem_to_get(obj, p64);
+			p64 keys = len ? sub_keys(mem) : NULL;
+			json_key_cache *cache = json_keys_get(obj, keys, len);
+			u64 version = cache ? cache->version : 0;
 			int first = 1;
-			sb_push(b, '{');
+			json_put(b, '{');
 			for (i64 i = 0; i < len; i++) {
-				i64 val = sub_val(mem, i);
-				if (any_is_nan(val) && any_to_tag(val, i64) == IS_FUN) continue;
-				if (!first) sb_push(b, ',');
+				i64 key = keys[i];
+				int raw_flt = key_is_flt(key);
+				i64 val = mem[i];
+				if (!raw_flt && any_is_nan(val) && any_to_tag(val, i64) == IS_FUN) continue;
+				if (cache && __builtin_expect(cache->version != version, 0)) cache = NULL;
+				if (cache) {
+					json_key_part *p = &cache->parts[i];
+					sb_copy(b, cache->data + p->enc + first, p->enc_len - first);
+				} else {
+					if (!first) json_put(b, ',');
+					sb_json_str(b, key_raw(key));
+					json_put(b, ':');
+				}
 				first = 0;
-				sb_json_str(b, sub_key(mem, i));
-				sb_push(b, ':');
-				sb_json(b, val, depth + 1);
+				if (raw_flt) SB_LIT(b, "null");
+				else sb_json(b, val, depth + 1);
 			}
-			sb_push(b, '}');
+			json_put(b, '}');
 			return;
 		}
 		default:
-			sb_ascii(b, "null");
+			SB_LIT(b, "null");
 	}
 }
 
+// the output buffer stays with the thread for the next call, up to 1 MB
+static __thread sbuf json_saved;
+
+// net.stringify: JSON text of the first argument.
 static i64 net_stringify (i64 arc, p64 arv, p64 art) {
-	sbuf b = {0};
+	sbuf b = json_saved;
+	json_saved = (sbuf){0};
+	b.len = 0;
 	sb_json(&b, arc > 0 ? arv[0] : IS_NIL, 0);
 	i64 s = mkstr(b.data, b.len);
-	free(b.data);
+	if (b.cap <= 262144 && b.cap > json_saved.cap) {
+		free(json_saved.data);
+		json_saved = b;
+	} else free(b.data);
 	return s;
 }
 
 // JSON.parse-strict reader for net.parse. Strings stay UTF-16 units, matching mkutf8.
 typedef struct { s32 s; i64 n, i; } jparse;
 
+// Throws "invalid JSON".
 static void json_fail (void) {
 	ally_throw(mkcstr("invalid JSON"));
 }
 
+// True for JSON whitespace.
 static int json_ws (c32 c) {
 	return c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D;
 }
 
+// Advances p past JSON whitespace.
 static void json_skip (jparse *p) {
 	while (p->i < p->n && json_ws(p->s[p->i])) p->i++;
 }
 
+// Current character, or 0 at the end.
 static c32 json_peek (jparse *p) {
 	return p->i < p->n ? p->s[p->i] : 0;
 }
 
+// Hex digit value of c, or -1.
 static int json_hex (c32 c) {
 	if (c >= '0' && c <= '9') return (int)(c - '0');
 	if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
@@ -3409,6 +4324,7 @@ static int json_hex (c32 c) {
 	return -1;
 }
 
+// Empty object used while parsing JSON.
 static p64 json_object (void) {
 	p64 obj = new_to_get(4, sizeof(i64));
 	p64 mem = new_to_get(8, sizeof(i64));
@@ -3418,6 +4334,7 @@ static p64 json_object (void) {
 	return obj;
 }
 
+// Appends val to a JSON array, growing its memory when needed.
 static void json_push (p64 obj, i64 val) {
 	i64 n = len_to_get(obj, i64);
 	p64 mem = mem_to_get(obj, p64);
@@ -3433,8 +4350,10 @@ static void json_push (p64 obj, i64 val) {
 	len_to_set(obj, n + 1);
 }
 
+// Parses one JSON value; throws on invalid input or nesting past 512.
 static i64 json_value (jparse *p, int depth);
 
+// Parses a JSON string, including escapes.
 static i64 json_string (jparse *p) {
 	if (json_peek(p) != '"') json_fail();
 	p->i++;
@@ -3474,6 +4393,7 @@ static i64 json_string (jparse *p) {
 	return IS_NIL;
 }
 
+// Parses a JSON number into DEC64.
 static i64 json_number (jparse *p) {
 	int neg = 0;
 	if (json_peek(p) == '-') { neg = 1; p->i++; }
@@ -3522,6 +4442,7 @@ static i64 json_number (jparse *p) {
 	return dec_pack(neg ? -c : c, e);
 }
 
+// True when the upcoming characters spell word; a mismatch leaves the index on the first bad character.
 static int json_word (jparse *p, const char *word) {
 	for (const char *w = word; *w; w++) {
 		if (p->i >= p->n || p->s[p->i] != (c32)(unsigned char)*w) return 0;
@@ -3530,6 +4451,7 @@ static int json_word (jparse *p, const char *word) {
 	return 1;
 }
 
+// Parses a JSON array.
 static i64 json_array (jparse *p, int depth) {
 	p->i++;
 	p64 arr = mkarr_obj(0);
@@ -3547,6 +4469,7 @@ static i64 json_array (jparse *p, int depth) {
 	}
 }
 
+// Parses a JSON object.
 static i64 json_object_value (jparse *p, int depth) {
 	p->i++;
 	p64 obj = json_object();
@@ -3569,6 +4492,7 @@ static i64 json_object_value (jparse *p, int depth) {
 	}
 }
 
+// Parses one JSON value; throws on invalid input or nesting past 512.
 static i64 json_value (jparse *p, int depth) {
 	if (depth > 512) json_fail();
 	json_skip(p);
@@ -3593,6 +4517,7 @@ static i64 json_value (jparse *p, int depth) {
 	return IS_NIL;
 }
 
+// net.parse: the value of a JSON string; throws when the argument is missing, not a string, or not JSON.
 static i64 net_parse (i64 arc, p64 arv, p64 art) {
 	(void)art;
 	if (arc < 1 || !any_is_str(arv[0])) json_fail();
@@ -3608,6 +4533,7 @@ static i64 net_parse (i64 arc, p64 arv, p64 art) {
 
 extern char **environ;
 
+// Marks promise and fetch roots so collection keeps them.
 static void promise_scan (void);
 
 enum { PROMISE_PENDING, PROMISE_FULFILLED, PROMISE_REJECTED };
@@ -3653,6 +4579,7 @@ static int loop_listen_fd = -1;
 static int unhandled_rejection = 0;
 static i64 unhandled_reason = 0;
 
+// Marks promise and fetch roots so collection keeps them.
 static void promise_scan (void) {
 	for (promise_state *p = promises; p; p = p->link) {
 		gc_mark(p->promise);
@@ -3675,6 +4602,7 @@ static void promise_scan (void) {
 	if (unhandled_rejection) gc_mark(unhandled_reason);
 }
 
+// Runtime state of promise, or NULL when it is not a live promise.
 static promise_state *promise_find (i64 promise) {
 	if (!any_is_promise(promise)) return NULL;
 	p64 obj = any_to_obj(promise, 0);
@@ -3684,12 +4612,15 @@ static promise_state *promise_find (i64 promise) {
 	return NULL;
 }
 
+// Waits for I/O, fetch jobs, or the listen socket, then handles ready events.
 static void loop_step (int timeout_ms);
+// Creates the kqueue if needed; false when that fails.
 static int loop_ensure (void) {
 	if (loop_kq < 0) loop_kq = kqueue();
 	return loop_kq >= 0;
 }
 
+// Copies argv onto the reserved tail of the register stack when there is room, else returns argv.
 static p64 ally_call_slot (i64 argc, p64 argv) {
 	if (!ars_end || argc < 0 || ars_end - ars <= ALLY_CALL_STACK) return argv;
 	p64 slot = ars_end - ALLY_CALL_STACK;
@@ -3697,6 +4628,7 @@ static p64 ally_call_slot (i64 argc, p64 argv) {
 	return slot;
 }
 
+// Appends reaction to state's reaction list.
 static void promise_link (promise_state *state, promise_reaction *reaction) {
 	reaction->link = NULL;
 	if (!state->reactions) {
@@ -3708,6 +4640,7 @@ static void promise_link (promise_state *state, promise_reaction *reaction) {
 	tail->link = reaction;
 }
 
+// Calls fun with arg; a throw sets *threw and returns the thrown value. A non-function returns arg.
 static i64 promise_invoke (i64 fun, i64 arg, int *threw) {
 	*threw = 0;
 	if (!any_is_fun(fun)) return arg;
@@ -3727,6 +4660,7 @@ static i64 promise_invoke (i64 fun, i64 arg, int *threw) {
 	return result;
 }
 
+// Queues a reaction to run after the current turn.
 static void promise_enqueue (i64 promise, promise_reaction *reaction) {
 	promise_task *task = calloc(1, sizeof *task);
 	if (!task) ally_fail("out of memory");
@@ -3737,9 +4671,12 @@ static void promise_enqueue (i64 promise, promise_reaction *reaction) {
 	tasks_tail = task;
 }
 
+// Creates a pending promise.
 static i64 promise_make (void);
+// Settles a pending promise and wakes its reactions and awaiters.
 static void promise_settle (i64 promise, int status, i64 value);
 
+// Fulfills promise with value, or adopts value when it is itself a promise; a cycle rejects.
 static void promise_resolve (i64 promise, i64 value) {
 	if (value == promise) {
 		promise_settle(promise, PROMISE_REJECTED, mkcstr("promise cycle"));
@@ -3758,9 +4695,12 @@ static void promise_resolve (i64 promise, i64 value) {
 	promise_settle(promise, PROMISE_FULFILLED, value);
 }
 
+// Puts fiber on the resume queue.
 static void fiber_wake (fiber *fiber);
+// Next fiber waiting on the same promise, or NULL.
 static fiber *fiber_await_next (fiber *fiber);
 
+// Settles a pending promise and wakes its reactions and awaiters.
 static void promise_settle (i64 promise, int status, i64 value) {
 	promise_state *state = promise_find(promise);
 	if (!state || state->status != PROMISE_PENDING) return;
@@ -3777,6 +4717,7 @@ static void promise_settle (i64 promise, int status, i64 value) {
 	}
 }
 
+// Function object whose environment holds promise, used for then and catch.
 static i64 promise_bound (i64 promise, x64 native) {
 	p64 f = new_to_get(4, sizeof(i64));
 	env_to_set(f, promise);
@@ -3784,9 +4725,12 @@ static i64 promise_bound (i64 promise, x64 native) {
 	return fun_to_any(f);
 }
 
+// promise.then: a new promise settled from the callbacks.
 static i64 promise_then (i64 arc, p64 arv, p64 art);
+// promise.catch: then with only a rejection callback.
 static i64 promise_catch (i64 arc, p64 arv, p64 art);
 
+// Creates a pending promise with then and catch bound to it.
 static i64 promise_make (void) {
 	p64 obj = json_object();
 	fun_to_set(obj, PROMISE_MARK);
@@ -3798,17 +4742,19 @@ static i64 promise_make (void) {
 	state->awaiters = NULL;
 	state->link = promises;
 	promises = state;
-	obj_put(obj, mkcstr("then"), promise_bound(promise, promise_then));
-	obj_put(obj, mkcstr("catch"), promise_bound(promise, promise_catch));
+	obj_put(obj, const_str("then"), promise_bound(promise, promise_then));
+	obj_put(obj, const_str("catch"), promise_bound(promise, promise_catch));
 	return promise;
 }
 
+// A promise already rejected with reason.
 static i64 promise_reject_now (i64 reason) {
 	i64 promise = promise_make();
 	promise_settle(promise, PROMISE_REJECTED, reason);
 	return promise;
 }
 
+// Attaches callbacks that settle next from promise.
 static void promise_attach (i64 promise, i64 on_ok, i64 on_err, i64 next) {
 	promise_state *state = promise_find(promise);
 	if (!state) return;
@@ -3822,6 +4768,7 @@ static void promise_attach (i64 promise, i64 on_ok, i64 on_err, i64 next) {
 	else promise_enqueue(promise, reaction);
 }
 
+// promise.then: a new promise settled from the callbacks.
 static i64 promise_then (i64 arc, p64 arv, p64 art) {
 	i64 promise = env_to_get(art, i64);
 	i64 next = promise_make();
@@ -3831,11 +4778,13 @@ static i64 promise_then (i64 arc, p64 arv, p64 art) {
 	return next;
 }
 
+// promise.catch: then with only a rejection callback.
 static i64 promise_catch (i64 arc, p64 arv, p64 art) {
 	i64 argv[2] = {IS_NIL, arc > 0 ? arv[0] : IS_NIL};
 	return promise_then(2, argv, art);
 }
 
+// Runs one queued reaction and settles the promise it produced.
 static void promise_run_task (promise_task *task) {
 	promise_state *state = promise_find(task->promise);
 	if (!state || state->status == PROMISE_PENDING) return;
@@ -3854,8 +4803,10 @@ static void promise_run_task (promise_task *task) {
 	free(reaction);
 }
 
+// Resumes fibers waiting to run; true when any ran.
 static int fiber_flush (void);
 
+// Runs queued reactions, then ready fibers, until both queues are empty.
 static void promise_flush (void) {
 	for (;;) {
 		while (tasks) {
@@ -3947,6 +4898,7 @@ __asm__(
 #error fibers need arm64 or x86_64
 #endif
 
+// Saves callee-saved registers of from and restores those of to; implemented in assembly.
 void ally_ctx_switch (fiber_ctx *from, fiber_ctx *to);
 
 struct fiber {
@@ -3968,6 +4920,7 @@ static i64 main_promise = 0;
 static p64 root_ars = NULL, root_are = NULL, root_ars_end = NULL;
 
 /* Fibers share the program register stack, so globals stay in one place. */
+// Remembers the program register stack the first time a fiber binds.
 static void fiber_roots (void) {
 	if (!root_ars && ars) {
 		root_ars = ars;
@@ -3976,6 +4929,7 @@ static void fiber_roots (void) {
 	}
 }
 
+// Points the runtime registers at item's frame and the shared register stack.
 static void fiber_bind (fiber *item) {
 	fiber_roots();
 	ars = root_ars;
@@ -3986,6 +4940,7 @@ static void fiber_bind (fiber *item) {
 	arc = item->arc;
 }
 
+// A fiber from the idle list, or a newly allocated one with a stack and register slots.
 static fiber *fiber_alloc (void) {
 	fiber *item = fiber_idle;
 	if (item) {
@@ -4006,6 +4961,7 @@ static fiber *fiber_alloc (void) {
 	return item;
 }
 
+// Unlinks a finished non-generator fiber and returns it to the idle list.
 static void fiber_release (fiber *item) {
 	if (!item || item->gen) return;
 	fiber **link = &fibers;
@@ -4015,10 +4971,12 @@ static void fiber_release (fiber *item) {
 	fiber_idle = item;
 }
 
+// Next fiber waiting on the same promise, or NULL.
 static fiber *fiber_await_next (fiber *item) {
 	return item ? item->await_link : NULL;
 }
 
+// Copies the runtime registers into regs.
 static void fiber_save (fiber_regs *regs) {
 	regs->rax = rax; regs->rbx = rbx; regs->rcx = rcx; regs->rdx = rdx;
 	regs->rsi = rsi; regs->rdi = rdi; regs->nop = nop; regs->rip = rip;
@@ -4030,6 +4988,7 @@ static void fiber_save (fiber_regs *regs) {
 	regs->ally_jmp = ally_jmp;
 }
 
+// Restores the runtime registers from regs.
 static void fiber_load (fiber_regs *regs) {
 	rax = regs->rax; rbx = regs->rbx; rcx = regs->rcx; rdx = regs->rdx;
 	rsi = regs->rsi; rdi = regs->rdi; nop = regs->nop; rip = regs->rip;
@@ -4041,6 +5000,7 @@ static void fiber_load (fiber_regs *regs) {
 	ally_jmp = regs->ally_jmp;
 }
 
+// Scans the C stacks of the running fiber, the main stack, and every live fiber.
 static void fiber_scan_stacks (void) {
 	volatile i64 here = 0;
 	if (fiber_now) {
@@ -4055,6 +5015,7 @@ static void fiber_scan_stacks (void) {
 	}
 }
 
+// Marks fiber promises, results, frames, and register stacks so collection keeps them.
 static void fiber_scan (void) {
 	for (fiber *item = fibers; item; item = item->link) {
 		gc_mark(item->promise);
@@ -4065,6 +5026,7 @@ static void fiber_scan (void) {
 	if (main_promise) gc_mark(main_promise);
 }
 
+// Puts item on the resume queue.
 static void fiber_wake (fiber *item) {
 	item->await_link = NULL;
 	item->resume_link = NULL;
@@ -4073,6 +5035,7 @@ static void fiber_wake (fiber *item) {
 	resume_tail = item;
 }
 
+// Saves the main registers and switches the runtime onto item, fresh or resumed.
 static void fiber_enter (fiber *item, int fresh) {
 	fiber_save(&main_regs);
 	main_sp = __builtin_frame_address(0);
@@ -4086,11 +5049,13 @@ static void fiber_enter (fiber *item, int fresh) {
 	}
 }
 
+// Restores the main registers after a fiber returns.
 static void fiber_leave (void) {
 	fiber_now = NULL;
 	fiber_load(&main_regs);
 }
 
+// Settles the fiber's promise from its result, unless it is a generator.
 static void fiber_finish (fiber *item) {
 	item->done = 1;
 	if (item->gen || !item->promise) return;
@@ -4098,13 +5063,17 @@ static void fiber_finish (fiber *item) {
 	else promise_resolve(item->promise, item->result);
 }
 
+// Entry point of a fiber: runs its body, then switches back.
 static void fiber_run (void);
 
+// Aborts if a fiber's C stack returns; the x86 boot path plants this as the return address.
 static void fiber_abort (void) __attribute__((unused));
+// Aborts if a fiber's C stack returns; the x86 boot path plants this as the return address.
 static void fiber_abort (void) {
 	ally_fail("fiber returned");
 }
 
+// Sets item's saved context so the first switch starts fiber_run on its stack.
 static void fiber_boot (fiber *item) {
 	memset(&item->ctx, 0, sizeof item->ctx);
 #if defined(__aarch64__)
@@ -4119,6 +5088,7 @@ static void fiber_boot (fiber *item) {
 #endif
 }
 
+// Runs the fiber body, records a throw, then switches back to the caller.
 static void fiber_run (void) {
 	fiber *item = fiber_now;
 	j64 jmp, *prev = ally_jmp;
@@ -4134,6 +5104,7 @@ static void fiber_run (void) {
 	ally_fail("fiber returned");
 }
 
+// Resumes item until it yields, awaits, or finishes.
 static void fiber_resume (fiber *item) {
 	if (!item || item->done) return;
 	fiber_enter(item, 0);
@@ -4146,6 +5117,7 @@ static void fiber_resume (fiber *item) {
 	}
 }
 
+// Resumes fibers waiting to run; true when any ran.
 static int fiber_flush (void) {
 	int ran = 0;
 	while (resume_head) {
@@ -4159,11 +5131,13 @@ static int fiber_flush (void) {
 	return ran;
 }
 
+// True when any fiber has not finished.
 static int fibers_pending (void) {
 	for (fiber *item = fibers; item; item = item->link) if (!item->done) return 1;
 	return 0;
 }
 
+// Runs body as an async fiber and returns its result, or a promise if it awaits.
 i64 ally_async (x64 body, i64 arc_in, p64 arv_in, p64 art_in) {
 	fiber *item = fiber_alloc();
 	item->body = body;
@@ -4216,6 +5190,7 @@ i64 ally_async (x64 body, i64 arc_in, p64 arv_in, p64 art_in) {
 	return item->promise;
 }
 
+// Saves the running fiber and switches back to its caller.
 static void fiber_suspend (void) {
 	fiber *item = fiber_now;
 	if (!item) ally_fail("await outside async function");
@@ -4226,6 +5201,7 @@ static void fiber_suspend (void) {
 	fiber_load(&item->regs);
 }
 
+// At the top level, runs the event loop until value settles; fails if nothing can settle it.
 static void await_top (i64 value) {
 	for (;;) {
 		promise_flush();
@@ -4236,6 +5212,7 @@ static void await_top (i64 value) {
 	}
 }
 
+// Waits for a promise and returns its value; a rejection is thrown. A non-promise is returned as is.
 i64 any_to_await (i64 value) {
 	if (!any_is_promise(value)) return value;
 	promise_state *state = promise_find(value);
@@ -4258,6 +5235,7 @@ i64 any_to_await (i64 value) {
 	return state->value;
 }
 
+// Allocates a fiber for body with copies of its arguments.
 static fiber *fiber_make (x64 body, i64 arc_in, p64 arv_in, p64 art_in) {
 	fiber *item = fiber_alloc();
 	item->body = body;
@@ -4274,6 +5252,7 @@ static fiber *fiber_make (x64 body, i64 arc_in, p64 arv_in, p64 art_in) {
 	return item;
 }
 
+// Switches to item, fresh or resumed, then restores the previous fiber or the main registers.
 static void fiber_jump (fiber *item, int fresh) {
 	fiber *prev = fiber_now;
 	fiber_regs saved;
@@ -4305,6 +5284,7 @@ static void fiber_jump (fiber *item, int fresh) {
 	if (done) fiber_finish(item);
 }
 
+// Generator object that runs body when stepped.
 i64 ally_gen (x64 body, i64 arc_in, p64 arv_in, p64 art_in) {
 	fiber *item = fiber_make(body, arc_in, arv_in, art_in);
 	item->gen = 1;
@@ -4314,6 +5294,7 @@ i64 ally_gen (x64 body, i64 arc_in, p64 arv_in, p64 art_in) {
 	return sub_to_any(obj);
 }
 
+// Yields value from the running generator.
 i64 any_to_yield (i64 value) {
 	if (!fiber_now || !fiber_now->gen) ally_fail("yield outside generator");
 	fiber_now->yielded = 1;
@@ -4323,6 +5304,7 @@ i64 any_to_yield (i64 value) {
 	return null;
 }
 
+// Steps gen: stores a yielded value in *out and returns 1, or returns 0 when it is done.
 i64 gen_to_step (i64 gen, i64 *out) {
 	if (!any_is_gen(gen)) ally_fail("not a generator");
 	fiber *item = (fiber *)env_to_get(any_to_val(gen, p64), i64);
@@ -4345,22 +5327,26 @@ i64 gen_to_step (i64 gen, i64 *out) {
 	return 0;
 }
 
+// Starts body as the main async function.
 void ally_main (x64 body) {
 	main_promise = ally_async(body, 0, NULL, art);
 }
 
+// Named field of an object, or null when container is not an object or the field is absent.
 static i64 obj_field (i64 container, const char *name) {
 	if (!any_is_sub(container)) return IS_NIL;
 	p64 slot = NULL;
 	i64 pos = -1;
 	p64 obj = any_to_obj(container, 0);
-	return any_to_key_wide(mkcstr(name), container, &slot, obj, &pos, 0, 0);
+	return any_to_key_wide(const_str(name), container, &slot, obj, &pos, 0, 0);
 }
 
+// True when url starts with http:// or https://.
 static int fetch_http_url (const char *url) {
 	return strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0;
 }
 
+// Reads path into a malloc'd buffer and sets *length; NULL on failure.
 static unsigned char *fetch_read (const char *path, size_t *length) {
 	FILE *f = fopen(path, "rb");
 	if (!f) return NULL;
@@ -4377,10 +5363,12 @@ static unsigned char *fetch_read (const char *path, size_t *length) {
 	return buf;
 }
 
+// Lowercases name in place.
 static void fetch_header_name (char *name) {
 	for (char *p = name; *p; p++) *p = (char)tolower((unsigned char)*p);
 }
 
+// End of the current line, without CR; *next is the start of the following line.
 static const char *fetch_line_end (const char *line, const char *end, const char **next) {
 	const char *nl = memchr(line, '\n', (size_t)(end - line));
 	const char *stop = nl ? nl : end;
@@ -4389,6 +5377,7 @@ static const char *fetch_line_end (const char *line, const char *end, const char
 	return stop;
 }
 
+// Header object from the last HTTP header block in raw.
 static i64 fetch_headers (const unsigned char *raw, size_t length) {
 	p64 obj = json_object();
 	const char *text = (const char *)raw;
@@ -4451,16 +5440,19 @@ static i64 fetch_headers (const unsigned char *raw, size_t length) {
 	return sub_to_any(obj);
 }
 
+// Fetch job whose pipe is fd, or NULL.
 static fetch_job *fetch_job_by_pipe (int fd) {
 	for (fetch_job *job = jobs; job; job = job->link) if (job->pipe_fd == fd) return job;
 	return NULL;
 }
 
+// Fetch job whose curl pid is pid, or NULL.
 static fetch_job *fetch_job_by_pid (pid_t pid) {
 	for (fetch_job *job = jobs; job; job = job->link) if (job->pid == pid) return job;
 	return NULL;
 }
 
+// Closes a fetch job, deletes its temp files, and unlinks it from the job list.
 static void fetch_job_drop (fetch_job *job) {
 	fetch_job **link = &jobs;
 	while (*link && *link != job) link = &(*link)->link;
@@ -4472,6 +5464,7 @@ static void fetch_job_drop (fetch_job *job) {
 	free(job);
 }
 
+// Reads whatever curl has written to the job pipe into job->record.
 static void fetch_job_read (fetch_job *job) {
 	for (;;) {
 		if (job->used + 1 >= sizeof job->record) break;
@@ -4482,6 +5475,7 @@ static void fetch_job_read (fetch_job *job) {
 	job->record[job->used] = 0;
 }
 
+// When curl has exited, settles the fetch promise from the temp files, or rejects.
 static void fetch_job_finish (fetch_job *job) {
 	fetch_job_read(job);
 	if (!job->exited) {
@@ -4512,16 +5506,17 @@ static void fetch_job_finish (fetch_job *job) {
 		return;
 	}
 	p64 res = json_object();
-	obj_put(res, mkcstr("ok"), var_to_any(code >= 200 && code <= 299));
-	obj_put(res, mkcstr("status"), any_to_dec(code, 0));
-	obj_put(res, mkcstr("url"), mkutf8((const unsigned char *)final_url, strlen(final_url)));
-	obj_put(res, mkcstr("body"), mkutf8(out, out_len));
-	obj_put(res, mkcstr("headers"), fetch_headers(hdr, hdr_len));
+	obj_put(res, const_str("ok"), var_to_any(code >= 200 && code <= 299));
+	obj_put(res, const_str("status"), any_to_dec(code, 0));
+	obj_put(res, const_str("url"), mkutf8((const unsigned char *)final_url, strlen(final_url)));
+	obj_put(res, const_str("body"), mkutf8(out, out_len));
+	obj_put(res, const_str("headers"), fetch_headers(hdr, hdr_len));
 	free(hdr); free(out);
 	promise_settle(job->promise, PROMISE_FULFILLED, sub_to_any(res));
 	fetch_job_drop(job);
 }
 
+// net.fetch: starts curl and returns a promise for {ok, status, url, body, headers}.
 static i64 net_fetch (i64 arc, p64 arv, p64 art) {
 	(void)art;
 	i64 reason = mkcstr("fetch failed");
@@ -4707,15 +5702,18 @@ static char serve_host[256];
 static int serve_port = 8000;
 static int serve_threw = 0;
 
+// Throws "serve failed".
 static void serve_fail (void) {
 	ally_throw(mkcstr("serve failed"));
 }
 
+// Puts fd in non-blocking mode; false on failure.
 static int serve_nonblock (int fd) {
 	int flags = fcntl(fd, F_GETFL, 0);
 	return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
+// Grows *buf so it can hold need bytes; false if realloc fails.
 static int serve_grow (unsigned char **buf, size_t *cap, size_t need) {
 	if (need <= *cap) return 1;
 	size_t next = *cap ? *cap : 4096;
@@ -4727,6 +5725,7 @@ static int serve_grow (unsigned char **buf, size_t *cap, size_t need) {
 	return 1;
 }
 
+// Drops conn from the kqueue, closes its socket, and frees it.
 static void serve_close (int kq, serve_conn *conn) {
 	if (!conn) return;
 	if (conn->fd >= 0) {
@@ -4742,6 +5741,7 @@ static void serve_close (int kq, serve_conn *conn) {
 	free(conn);
 }
 
+// Reason phrase for an HTTP status.
 static const char *serve_status_text (int status) {
 	switch (status) {
 		case 201: return "Created";
@@ -4755,6 +5755,7 @@ static const char *serve_status_text (int status) {
 	}
 }
 
+// True when the nlen bytes of name equal want, ignoring ASCII case.
 static int serve_header_eq (const char *name, size_t nlen, const char *want) {
 	size_t i = 0;
 	for (; i < nlen && want[i]; i++) {
@@ -4763,6 +5764,7 @@ static int serve_header_eq (const char *name, size_t nlen, const char *want) {
 	return i == nlen && want[i] == 0;
 }
 
+// Calls fun with argv; a throw sets serve_threw and returns the thrown value.
 static i64 serve_invoke (i64 fun, i64 argc, p64 argv) {
 	serve_threw = 0;
 	p64 obj = any_to_obj(fun, 0);
@@ -4780,6 +5782,7 @@ static i64 serve_invoke (i64 fun, i64 argc, p64 argv) {
 	return result;
 }
 
+// Appends n bytes to conn's output buffer; false if it cannot grow.
 static int serve_out (serve_conn *conn, const void *data, size_t n) {
 	if (!serve_grow(&conn->out, &conn->out_cap, conn->out_len + n)) return 0;
 	memcpy(conn->out + conn->out_len, data, n);
@@ -4787,10 +5790,12 @@ static int serve_out (serve_conn *conn, const void *data, size_t n) {
 	return 1;
 }
 
+// Appends text to conn's output buffer.
 static int serve_outs (serve_conn *conn, const char *text) {
 	return serve_out(conn, text, strlen(text));
 }
 
+// Pointer just past the header terminator, or NULL when the headers are incomplete.
 static unsigned char *serve_headers_end (unsigned char *buf, size_t len) {
 	for (size_t i = 0; i + 3 < len; i++) {
 		if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') return buf + i + 4;
@@ -4801,6 +5806,7 @@ static unsigned char *serve_headers_end (unsigned char *buf, size_t len) {
 	return NULL;
 }
 
+// Parses one request from conn->in: 1 when ready, 0 when more bytes are needed, -1 on error.
 static int serve_parse_request (serve_conn *conn, i64 *req_out, size_t *used_out, int *status_out) {
 	unsigned char *end = serve_headers_end(conn->in, conn->in_len);
 	if (!end) {
@@ -4875,23 +5881,24 @@ static int serve_parse_request (serve_conn *conn, i64 *req_out, size_t *used_out
 	if (conn->in_len < header_len + content_length) return 0;
 
 	p64 req = json_object();
-	obj_put(req, mkcstr("method"), mkutf8((const unsigned char *)line, method_len));
-	obj_put(req, mkcstr("path"), mkutf8((const unsigned char *)sp1 + 1, path_len));
+	obj_put(req, const_str("method"), mkutf8((const unsigned char *)line, method_len));
+	obj_put(req, const_str("path"), mkutf8((const unsigned char *)sp1 + 1, path_len));
 	char url[1024];
 	const char *authority = host[0] ? host : serve_host;
 	snprintf(url, sizeof url, "http://%s%.*s", authority, (int)path_len, sp1 + 1);
 	if (!host[0] && !strchr(serve_host, ':')) {
 		snprintf(url, sizeof url, "http://%s:%d%.*s", serve_host, serve_port, (int)path_len, sp1 + 1);
 	}
-	obj_put(req, mkcstr("url"), mkcstr(url));
-	obj_put(req, mkcstr("headers"), sub_to_any(headers));
-	obj_put(req, mkcstr("body"), mkutf8(conn->in + header_len, content_length));
+	obj_put(req, const_str("url"), mkcstr(url));
+	obj_put(req, const_str("headers"), sub_to_any(headers));
+	obj_put(req, const_str("body"), mkutf8(conn->in + header_len, content_length));
 	conn->keep = keep;
 	*req_out = sub_to_any(req);
 	*used_out = header_len + content_length;
 	return 1;
 }
 
+// Builds an HTTP response in conn's output buffer; false if that buffer cannot grow.
 static int serve_write_response (serve_conn *conn, int status, i64 headers, const unsigned char *body, size_t body_len) {
 	char head[128];
 	int n = snprintf(head, sizeof head, "HTTP/1.1 %d %s\r\n", status, serve_status_text(status));
@@ -4927,6 +5934,7 @@ static int serve_write_response (serve_conn *conn, int status, i64 headers, cons
 	return body_len == 0 || serve_out(conn, body, body_len);
 }
 
+// Turns a handler result or throw into an HTTP response on conn.
 static int serve_reply (serve_conn *conn, i64 result, int threw) {
 	int status = 200;
 	i64 headers = IS_NIL;
@@ -4977,6 +5985,7 @@ static int serve_reply (serve_conn *conn, i64 result, int threw) {
 	return ok;
 }
 
+// Sends pending output; false when the connection should close.
 static int serve_flush (int kq, serve_conn *conn) {
 	while (conn->out_off < conn->out_len) {
 		ssize_t n = send(conn->fd, conn->out + conn->out_off, conn->out_len - conn->out_off, 0);
@@ -4997,6 +6006,7 @@ static int serve_flush (int kq, serve_conn *conn) {
 	return 1;
 }
 
+// Handles complete requests already in conn->in; false when the connection should close.
 static int serve_consume (int kq, serve_conn *conn) {
 	for (;;) {
 		i64 req = IS_NIL;
@@ -5039,6 +6049,7 @@ static int serve_consume (int kq, serve_conn *conn) {
 	}
 }
 
+// Listening socket bound to host and port, or -1 on failure.
 static int serve_listen (const char *host, int port) {
 	char port_text[16];
 	snprintf(port_text, sizeof port_text, "%d", port);
@@ -5066,6 +6077,7 @@ static int serve_listen (const char *host, int port) {
 	return fd;
 }
 
+// Waits for kqueue events and handles fetch jobs, accepts, reads, and writes.
 static void loop_step (int timeout_ms) {
 	if (!loop_ensure()) return;
 	struct kevent events[32];
@@ -5130,6 +6142,7 @@ static void loop_step (int timeout_ms) {
 	}
 }
 
+// Runs the event loop until no fetch, promise, or fiber work remains, then throws an unhandled rejection.
 void ally_loop_drain (void) {
 	promise_flush();
 	while (jobs || tasks || resume_head || fibers_pending()) {
@@ -5143,6 +6156,7 @@ void ally_loop_drain (void) {
 	}
 }
 
+// net.serve: listens and never returns while the server runs; throws when it cannot start.
 static i64 net_serve (i64 arc, p64 arv, p64 art) {
 	(void)art;
 	i64 options = IS_NIL;
@@ -5199,8 +6213,8 @@ static i64 net_serve (i64 arc, p64 arv, p64 art) {
 
 	if (serve_on_listen) {
 		p64 info = json_object();
-		obj_put(info, mkcstr("hostname"), mkcstr(serve_host));
-		obj_put(info, mkcstr("port"), any_to_dec(serve_port, 0));
+		obj_put(info, const_str("hostname"), mkcstr(serve_host));
+		obj_put(info, const_str("port"), any_to_dec(serve_port, 0));
 		i64 args[1] = {sub_to_any(info)};
 		serve_invoke(serve_on_listen, 1, args);
 	} else {
@@ -5241,6 +6255,7 @@ static i64 net_serve (i64 arc, p64 arv, p64 art) {
 	return IS_NIL;
 }
 
+// The net module object: stringify, parse, fetch, and serve.
 i64 mod_net (void) {
 	static i64 module = 0;
 	if (module) return module;
@@ -5258,6 +6273,7 @@ static i64 date_now (i64 arc, p64 arv, p64 art) {
 	return any_to_dec(ms, 0);
 }
 
+// The date module object, with now.
 i64 mod_date (void) {
 	static i64 module = 0;
 	if (module) return module;
@@ -5271,12 +6287,14 @@ i64 mod_date (void) {
 static struct timespec performance_origin;
 static int performance_ready = 0;
 
+// Records the monotonic clock origin the first time it is called.
 static void performance_start (void) {
 	if (performance_ready) return;
 	clock_gettime(CLOCK_MONOTONIC, &performance_origin);
 	performance_ready = 1;
 }
 
+// performance.now: monotonic milliseconds since the origin, as DEC64.
 static i64 performance_now (i64 arc, p64 arv, p64 art) {
 	struct timespec ts;
 	performance_start();
@@ -5290,6 +6308,7 @@ static i64 performance_now (i64 arc, p64 arv, p64 art) {
 	return dec_pack((i64)sec * 1000000000 + nsec, -6);
 }
 
+// The performance module object, with now.
 i64 mod_performance (void) {
 	static i64 module = 0;
 	if (module) return module;
@@ -5298,6 +6317,1711 @@ i64 mod_performance (void) {
 	static x64 natives[] = {performance_now};
 	module = mod_object(1, names, natives);
 	return module;
+}
+
+// regex interpreter: bytecode from the compile-time helper, UTF-16 subjects, JavaScript backtracking
+#if defined(ALLY_NEON)
+#define REX_NEON 1
+#define REX_VECTOR 1
+#elif !defined(__TINYC__) && (defined(__SSE2__) || defined(__AVX2__))
+#define REX_SSE2 1
+#define REX_VECTOR 1
+#elif !defined(__TINYC__) && (defined(__clang__) || defined(__GNUC__))
+#define REX_GENERIC 1
+#define REX_VECTOR 1
+#endif
+
+typedef struct {
+	i64 pc, pos;
+	i64 undo;
+	i64 lower;
+	i64 repeat;
+} RexFrame;
+
+typedef struct {
+	i64 kind, pc, a, b;
+} RexDop;
+
+enum { RF_ANY, RF_ONE, RF_FOLD, RF_RANGE, RF_SET, RF_BITMAP };
+
+// Immutable analysis emitted with each regex. All fields are 64-bit words.
+typedef struct {
+	i64 anchored, boundary, fixed, literal;
+	i64 filter;
+	i64 offset, minlen;
+	i64 a, b;
+	i64 nset;
+	i64 set[8];
+	i64 bitmap[2];
+	i64 nonascii;
+	i64 nalt;
+	i64 alt[16];
+	i64 alt_next[16];
+	i64 deterministic;
+	i64 ndops;
+	i64 delimited;
+	i64 delim_atom;
+	i64 delim;
+	i64 p1, p2;
+	i64 dops;
+	i64 behind;
+	i64 nbehind;
+	i64 alt_dispatch;
+} RexInfo;
+
+typedef struct {
+	const i64 *code;
+	i64 ncode;
+	const c32 *s;
+	i64 n;
+	i64 flags;
+	i64 ncap;
+	i64 nquant;
+	i64 *caps;
+	i64 *prog;
+	i64 steps;
+	RexFrame *stack;
+	i64 sp, scap;
+	i64 behind_end;
+	int stop_ret;
+	int limited;
+	i64 *arena;
+	i64 atop, acap;
+	i64 *scratch;
+	i64 scratch_top, scratch_cap;
+	i64 delim_cache;
+	const RexInfo *info;
+	i64 local_caps[8];
+	i64 local_prog[8];
+	RexFrame local_stack[32];
+	i64 local_arena[128];
+	i64 local_scratch[32];
+} RexMatch;
+
+// BMP uppercase of ch, or ch when the table has no single-unit mapping.
+static c32 rex_upper (c32 ch) {
+	if (ch > 0xFFFF) return ch;
+	i64 lo = 0, hi = REX_UPPER_N;
+	while (lo < hi) {
+		i64 mid = (lo + hi) / 2;
+		u16 from = rex_upper_from[mid];
+		if (from < (u16)ch) lo = mid + 1;
+		else if (from > (u16)ch) hi = mid;
+		else return rex_upper_to[mid];
+	}
+	return ch;
+}
+
+// Case fold for the i flag. ASCII letters fold in place; a non-ASCII unit folds only when its uppercase stays non-ASCII.
+static inline __attribute__((always_inline)) c32 rex_fold (c32 ch) {
+	if (ch < 128) return (ch >= 'a' && ch <= 'z') ? ch - 32 : ch;
+	c32 up = rex_upper(ch);
+	if (up < 128) return ch;
+	return up;
+}
+
+// Canonicalize a unit when the i flag is set.
+static inline __attribute__((always_inline)) c32 rex_canon (c32 ch, i64 flags) {
+	return (flags & REX_FLAG_I) ? rex_fold(ch) : ch;
+}
+
+// Line terminator.
+static int rex_line (c32 ch) {
+	return ch == 10 || ch == 13 || ch == 0x2028 || ch == 0x2029;
+}
+
+// Word unit for \b: ASCII letter, digit, or underscore.
+static int rex_word (c32 ch) {
+	return (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_';
+}
+
+// Mark the match as over the step or stack limit.
+static void rex_limit (RexMatch *m) {
+	m->limited = 1;
+}
+
+// Drop backtrack frames down to base.
+static inline void rex_drop (RexMatch *m, i64 base) {
+	m->sp = base;
+	// A successful lookaround keeps its captures, which an enclosing choice may still need to undo.
+	if (base == 0) m->atop = 0;
+}
+
+// Grow the backtrack stack and undo arena. Returns 0 when the match hits a limit.
+static __attribute__((noinline)) int rex_grow (RexMatch *m, i64 need) {
+	if (m->sp + 1 > m->scap) {
+		i64 next = m->scap * 2;
+		if (next > REX_STACK_LIMIT) next = REX_STACK_LIMIT;
+		RexFrame *grown;
+		if (m->stack == m->local_stack) {
+			grown = malloc((size_t)next * sizeof(RexFrame));
+			if (grown) memcpy(grown, m->stack, (size_t)m->sp * sizeof(RexFrame));
+		} else grown = realloc(m->stack, (size_t)next * sizeof(RexFrame));
+		if (!grown) { rex_limit(m); return 0; }
+		m->stack = grown;
+		m->scap = next;
+	}
+	if (m->atop + need > m->acap) {
+		i64 next = m->acap * 2;
+		while (next < m->atop + need) next *= 2;
+		i64 *grown;
+		if (m->arena == m->local_arena) {
+			grown = malloc((size_t)next * sizeof(i64));
+			if (grown) memcpy(grown, m->arena, (size_t)m->atop * sizeof(i64));
+		} else grown = realloc(m->arena, (size_t)next * sizeof(i64));
+		if (!grown) { rex_limit(m); return 0; }
+		m->arena = grown;
+		m->acap = next;
+	}
+	return 1;
+}
+
+// Push a backtrack frame, remembering the undo-arena top.
+static inline __attribute__((always_inline)) void rex_push_frame (RexMatch *m, i64 pc, i64 pos, i64 lower, i64 repeat) {
+	if (m->limited) return;
+	if (m->sp + 1 > REX_STACK_LIMIT) { rex_limit(m); return; }
+	if (__builtin_expect(m->sp + 1 > m->scap, 0)) {
+		if (!rex_grow(m, 0)) return;
+	}
+	RexFrame *f = &m->stack[m->sp++];
+	f->pc = pc;
+	f->pos = pos;
+	f->undo = m->atop;
+	f->lower = lower;
+	f->repeat = repeat;
+}
+
+// Write a capture or quantifier slot, recording the old value so a failed branch can restore it.
+static inline __attribute__((always_inline)) void rex_set (RexMatch *m, i64 index, i64 value) {
+	i64 *slot = index >= 0 ? &m->caps[index] : &m->prog[-index - 1];
+	if (*slot == value) return;
+	if (m->sp) {
+		if (__builtin_expect(m->atop + 2 > m->acap, 0)) {
+			if (!rex_grow(m, 2)) return;
+		}
+		m->arena[m->atop++] = index;
+		m->arena[m->atop++] = *slot;
+	}
+	*slot = value;
+}
+
+// Pop a backtrack frame, restore captures written since it was pushed, and step a repeat frame back one unit.
+static int rex_pop (RexMatch *m, i64 *pc, i64 *pos) {
+	if (!m->sp || m->limited) return 0;
+	if (++m->steps > REX_STEP_LIMIT) { rex_limit(m); return 0; }
+	RexFrame *f = &m->stack[m->sp - 1];
+	*pc = f->pc;
+	*pos = f->pos;
+	while (m->atop > f->undo) {
+		i64 old = m->arena[--m->atop];
+		i64 index = m->arena[--m->atop];
+		if (index >= 0) m->caps[index] = old;
+		else m->prog[-index - 1] = old;
+	}
+	if (f->repeat && f->pos > f->lower) f->pos--;
+	else m->sp--;
+	return 1;
+}
+
+// Save the state surrounding a lookaround on a reusable scratch stack.
+static i64 rex_save_state (RexMatch *m) {
+	i64 nc = (m->ncap + 1) * 2;
+	i64 need = nc + m->nquant;
+	i64 base = m->scratch_top;
+	if (base + need > m->scratch_cap) {
+		i64 next = m->scratch_cap * 2;
+		while (next < base + need) next *= 2;
+		i64 *grown;
+		if (m->scratch == m->local_scratch) {
+			grown = malloc((size_t)next * sizeof(i64));
+			if (grown) memcpy(grown, m->scratch, (size_t)base * sizeof(i64));
+		} else grown = realloc(m->scratch, (size_t)next * sizeof(i64));
+		if (!grown) { rex_limit(m); return -1; }
+		m->scratch = grown;
+		m->scratch_cap = next;
+	}
+	memcpy(m->scratch + base, m->caps, (size_t)nc * sizeof(i64));
+	if (m->nquant) memcpy(m->scratch + base + nc, m->prog, (size_t)m->nquant * sizeof(i64));
+	m->scratch_top += need;
+	return base;
+}
+
+// Restore the snapshot taken by rex_save_state.
+static void rex_restore_state (RexMatch *m, i64 base) {
+	i64 nc = (m->ncap + 1) * 2;
+	for (i64 i = 0; i < nc; i++) rex_set(m, i, m->scratch[base + i]);
+	for (i64 i = 0; i < m->nquant; i++) rex_set(m, -i - 1, m->scratch[base + nc + i]);
+}
+
+// Whether ch is in the class at pc. ASCII units use the bitmap rex_prepare appended.
+static int rex_class_has (const i64 *code, i64 pc, c32 ch, i64 flags) {
+	i64 nranges = code[pc + 3];
+	i64 bits_at = pc + 4 + nranges * 2;
+	if (ch < 128) {
+		u64 bits = (u64)code[bits_at + (ch >> 6)];
+		return (int)((bits >> (ch & 63)) & 1);
+	}
+	i64 negated = code[pc + 2];
+	int hit = 0;
+	// Case-insensitive classes are normalized to their matching characters at compile time.
+	(void)flags;
+	for (i64 i = 0; i < nranges; i++) {
+		i64 lo = code[pc + 4 + i * 2], hi = code[pc + 5 + i * 2];
+		if ((i64)ch < lo) break;
+		if ((i64)ch <= hi) { hit = 1; break; }
+	}
+	return negated ? !hit : hit;
+}
+
+// Bytecode length of a one-unit atom, or 0.
+static inline i64 rex_atom_len(const i64 *c, i64 p) {
+	if (c[p] == REX_CHAR) return 2;
+	if (c[p] == REX_ANY) return 1;
+	if (c[p] == REX_CLASS) return c[p+1];
+	return 0;
+}
+
+// Whether the atom at p matches ch.
+static inline __attribute__((always_inline)) int rex_atom_match(RexMatch *m, i64 p, c32 ch) {
+	const i64 *c = m->code;
+	if (c[p] == REX_CHAR) {
+		if (!(m->flags & REX_FLAG_I)) return ch == (c32)c[p+1];
+		return rex_canon(ch, m->flags) == rex_canon((c32)c[p+1], m->flags);
+	}
+	if (c[p] == REX_CLASS) {
+		if (!(m->flags & REX_FLAG_I) && c[p+3] == 1 && !c[p+2])
+			return (i64)ch >= c[p+4] && (i64)ch <= c[p+5];
+		return rex_class_has(c, p, ch, m->flags);
+	}
+	return (m->flags & REX_FLAG_S) || !rex_line(ch);
+}
+
+// Whether ch is in the analysis bitmap of possible first units.
+static inline int rex_bitmap_has (const RexInfo *r, c32 ch) {
+	return (int)(((u64)r->bitmap[ch >> 6] >> (ch & 63)) & 1);
+}
+
+// Record a possible first unit.
+static void rex_add_char (RexInfo *r, c32 ch) {
+	if (ch < 128) r->bitmap[ch >> 6] = (i64)((u64)r->bitmap[ch >> 6] | (1ULL << (ch & 63)));
+	else r->nonascii = 1;
+	if (r->nset > 8) return;
+	for (int i = 0; i < r->nset; i++) if (r->set[i] == ch) return;
+	if (r->nset < 8) r->set[r->nset++] = ch;
+	else r->nset = 9;
+}
+
+// Record the units an atom can start with.
+static void rex_add_atom (RexInfo *r, const i64 *c, i64 p, i64 flags) {
+	if (c[p] == REX_CHAR) {
+		rex_add_char(r, rex_canon((c32)c[p+1], flags));
+	} else if (c[p] == REX_CLASS) {
+		if (flags & REX_FLAG_I) {
+			// Store canonical characters so the common filter can fold its input.
+			for (c32 ch = 0; ch < 128; ch++) {
+				if (rex_class_has(c, p, ch, flags)) rex_add_char(r, rex_fold(ch));
+			}
+			if (c[p+2]) r->nonascii = 1;
+			else for (i64 i = 0; i < c[p+3]; i++) if (c[p+5+2*i] >= 128) r->nonascii = 1;
+			return;
+		}
+		for (c32 ch = 0; ch < 128; ch++) {
+			if (rex_class_has(c, p, ch, flags)) rex_add_char(r, ch);
+		}
+		if (c[p+2]) r->nonascii = 1;
+		else for (i64 i = 0; i < c[p+3]; i++) if (c[p+5+2*i] >= 128) r->nonascii = 1;
+	} else r->filter = RF_ANY;
+}
+
+// Collect possible first units of the pattern from pc.
+static void rex_first(RexInfo *r, const i64 *c, i64 p, i64 flags, int depth, int *budget) {
+	if (depth > 64 || --*budget < 0) { r->filter = RF_ANY; return; }
+	for (;;) {
+		if (r->filter == RF_ANY) return;
+		switch (c[p]) {
+		case REX_CHAR: case REX_CLASS: case REX_ANY:
+			rex_add_atom(r, c, p, flags); return;
+		case REX_SAVE: case REX_PROGSAVE:
+			p += 2; break;
+		case REX_BOL: case REX_WORDB: case REX_NWORDB: case REX_EOL:
+			p++; break;
+		case REX_JMP:
+			p = c[p+1]; break;
+		case REX_SPLIT:
+			rex_first(r, c, c[p+1], flags, depth+1, budget);
+			rex_first(r, c, c[p+2], flags, depth+1, budget);
+			return;
+		case REX_LOOK: case REX_BEHIND:
+			p = c[p+1]; break;
+		default:
+			r->filter = RF_ANY; return;
+		}
+	}
+}
+
+// Whether every alternative begins with assertion.
+static int rex_all_leading(const i64 *c, i64 p, int assertion, int depth, int *budget) {
+	if (depth > 32 || --*budget < 0) return 0;
+	for (;;) {
+		if (c[p] == assertion) return 1;
+		if (c[p] == REX_SAVE || c[p] == REX_PROGSAVE) { p += 2; continue; }
+		if (c[p] == REX_JMP) { p = c[p+1]; continue; }
+		if (c[p] == REX_SPLIT)
+			return rex_all_leading(c, c[p+1], assertion, depth+1, budget) &&
+			       rex_all_leading(c, c[p+2], assertion, depth+1, budget);
+		return 0;
+	}
+}
+
+// Choose a first-unit filter from the collected units.
+static void rex_set_filter(RexInfo *r, const i64 *c, i64 p, i64 flags) {
+	r->filter = RF_BITMAP;
+	r->nset = 0;
+	memset(r->bitmap, 0, sizeof r->bitmap);
+	r->nonascii = 0;
+	if (p >= 0) rex_add_atom(r, c, p, flags);
+	else { int budget = 4096; rex_first(r, c, 0, flags, 0, &budget); }
+	if (r->filter == RF_ANY) return;
+	if (r->nset == 1) {
+		r->a = r->set[0];
+		r->filter = ((flags & REX_FLAG_I) && r->a >= 'A' && r->a <= 'Z') ? RF_FOLD : RF_ONE;
+	} else if (p >= 0 && c[p] == REX_CLASS && !(flags & REX_FLAG_I) && !c[p+2] && c[p+3] == 1) {
+		r->filter = RF_RANGE;
+		r->a = (c32)c[p+4];
+		r->b = (c32)c[p+5];
+	} else if (r->nset > 1 && r->nset <= 8) {
+		r->filter = RF_SET;
+	}
+}
+
+// A greedy or lazy loop over one atom.
+static int rex_simple_loop(const i64 *c, i64 p, i64 *atom, i64 *done) {
+	if (c[p] != REX_SPLIT || c[p+1] != p+3) return 0;
+	i64 a = p+3;
+	i64 len = rex_atom_len(c, a);
+	if (!len) return 0;
+	i64 l = a + len;
+	if (c[l] != REX_PROGLOOP || c[l+2] != p || c[l+3] != c[p+2]) return 0;
+	*atom = a;
+	*done = c[p+2];
+	return 1;
+}
+
+// Whether two atoms match the same units.
+static int rex_same_atom(const i64 *c, i64 a, i64 b) {
+	i64 n = rex_atom_len(c, a);
+	return n && n == rex_atom_len(c, b) && memcmp(c+a, c+b, (size_t)n*sizeof(i64)) == 0;
+}
+
+// Consume a possessive repetition of one atom.
+static int rex_possessive(RexMatch *m, i64 atom, i64 p) {
+	const i64 *c = m->code;
+	while (c[p] == REX_SAVE) p += 2;
+	if (c[p] == REX_MATCH || c[p] == REX_LOOKRET) return 1;
+	if (c[p] == REX_EOL && !(m->flags & REX_FLAG_M) && c[p+1] == REX_MATCH) return 1;
+	if (c[p] == REX_CHAR) {
+		c32 ch = (c32)c[p+1];
+		if (!(m->flags & REX_FLAG_I)) return !rex_atom_match(m, atom, ch);
+		if (c[atom] == REX_CHAR)
+			return rex_canon(ch, m->flags) != rex_canon((c32)c[atom+1], m->flags);
+		if (c[atom] == REX_CLASS && ch < 128) {
+			c32 upper = rex_fold(ch);
+			c32 lower = (upper >= 'A' && upper <= 'Z') ? upper + 32 : upper;
+			return !rex_class_has(c, atom, upper, m->flags) && !rex_class_has(c, atom, lower, m->flags);
+		}
+	}
+	return 0;
+}
+
+
+// Fill RexInfo: anchors, first-unit filter, literal prefix, and a deterministic opcode list when the pattern allows it.
+static void rex_analyze (RexMatch *m, RexInfo *r, RexDop *out) {
+	const i64 *c = m->code;
+	memset(r, 0, sizeof *r);
+	int budget1 = 4096, budget2 = 4096;
+	r->anchored = !(m->flags & REX_FLAG_M) && rex_all_leading(c, 0, REX_BOL, 0, &budget1);
+	r->boundary = rex_all_leading(c, 0, REX_WORDB, 0, &budget2);
+
+	i64 p = 0, offset = 0, best = -1;
+	int bestscore = -1;
+	for (;;) {
+		i64 op = c[p];
+		if (op == REX_SAVE || op == REX_PROGSAVE) { p += 2; continue; }
+		if (op == REX_BOL || op == REX_WORDB || op == REX_NWORDB) { p++; continue; }
+		if (op == REX_LOOK || op == REX_BEHIND) {
+			if (offset == 0) { p = c[p+1]; continue; }
+			break;
+		}
+		i64 len = rex_atom_len(c, p);
+		if (!len) break;
+		int score = 1;
+		if (op == REX_CHAR) {
+			c32 ch = (c32)c[p+1];
+			score = rex_word(ch) ? 80 : 100;
+		} else if (op == REX_CLASS && c[p+3] == 1 && !c[p+2]) {
+			i64 width = c[p+5] - c[p+4] + 1;
+			score = width <= 10 ? 40 : width <= 30 ? 20 : 5;
+		}
+		if (score > bestscore) { bestscore = score; best = p; r->offset = offset; }
+		offset++;
+		p += len;
+	}
+	r->minlen = offset;
+	rex_set_filter(r, c, best, m->flags);
+
+	// Straight-line patterns can execute without backtracking.
+	r->fixed = 1;
+	r->literal = m->ncap == 0;
+	i64 lit = 0;
+	for (p = 0; c[p] != REX_MATCH; ) {
+		i64 len = rex_atom_len(c, p);
+		if (len) {
+			if (c[p] != REX_CHAR) r->literal = 0;
+			lit++;
+			p += len;
+		} else {
+			r->literal = 0;
+			if (c[p] == REX_SAVE) p += 2;
+			else if (c[p] >= REX_BOL && c[p] <= REX_NWORDB) p++;
+			else { r->fixed = 0; break; }
+		}
+	}
+	if (!r->fixed || !lit) r->literal = 0;
+
+	// Alternation consisting entirely of literal branches.
+	if (c[0] == REX_SPLIT && m->ncap == 0) {
+		p = 0;
+		int ok = 1;
+		for (;;) {
+			if (r->nalt == 16) { ok = 0; break; }
+			int split = c[p] == REX_SPLIT;
+			i64 q = split ? c[p+1] : p;
+			r->alt[r->nalt++] = q;
+			if (c[q] != REX_CHAR) { ok = 0; break; }
+			while (c[q] == REX_CHAR) q += 2;
+			if (split) {
+				if (c[q] != REX_JMP || c[c[q+1]] != REX_MATCH) { ok = 0; break; }
+				p = c[p+2];
+			} else {
+				if (c[q] != REX_MATCH) ok = 0;
+				break;
+			}
+		}
+		if (!ok) r->nalt = 0;
+	}
+
+	// Compile deterministic sequences, including possessive repetitions and backreferences.
+	{
+		i64 q = 0;
+		int ok = 1;
+		while (c[q] != REX_MATCH) {
+			int k = (int)r->ndops++;
+			i64 op = c[q];
+			RexDop dummy;
+			RexDop *d = out ? &out[k] : &dummy;
+			d->pc = q;
+			if (op == REX_CHAR) {
+				d->kind = 1; d->a = c[q+1]; q += 2;
+			} else if (op == REX_CLASS && !(m->flags & REX_FLAG_I) && !c[q+2] && c[q+3] == 1) {
+				d->kind = 2; d->a = c[q+4]; d->b = c[q+5]; q += c[q+1];
+			} else if (op == REX_CLASS || op == REX_ANY) {
+				d->kind = 3; q += rex_atom_len(c,q);
+			} else if (op == REX_PROGSAVE) {
+				i64 atom, done;
+				if (!rex_simple_loop(c,q+2,&atom,&done)) { ok=0; break; }
+				while (c[done] == REX_PROGSAVE) {
+					i64 a2,d2;
+					if (!rex_simple_loop(c,done+2,&a2,&d2) || !rex_same_atom(c,atom,a2)) break;
+					done=d2;
+				}
+				if (!rex_possessive(m,atom,done)) { ok=0; break; }
+				d->pc=atom;
+				if (c[atom] == REX_CHAR) {
+					d->kind=4; d->a=c[atom+1];
+				} else if (c[atom] == REX_CLASS && !(m->flags & REX_FLAG_I) && !c[atom+2] && c[atom+3]==1) {
+					d->kind=5; d->a=c[atom+4]; d->b=c[atom+5];
+				} else d->kind=6;
+				q=done;
+			} else if (op == REX_SAVE) {
+				d->kind=7; d->a=c[q+1]; q+=2;
+			} else if (op == REX_BOL) {
+				d->kind=8; q++;
+			} else if (op == REX_EOL) {
+				d->kind=9; q++;
+			} else if (op == REX_WORDB || op == REX_NWORDB) {
+				d->kind=op==REX_WORDB ? 10 : 11; q++;
+			} else if (op == REX_BACKREF) {
+				d->kind=12; d->a=c[q+1]; q+=2;
+			} else { ok=0; break; }
+		}
+		r->deterministic=ok;
+	}
+
+	// A leading repeated atom followed by a disjoint literal delimiter.
+	if (!(m->flags & REX_FLAG_I)) {
+		i64 q=0;
+		while (c[q]==REX_SAVE || c[q]==REX_WORDB || (c[q]==REX_BOL && !(m->flags&REX_FLAG_M)))
+			q += c[q]==REX_SAVE ? 2 : 1;
+		i64 al=rex_atom_len(c,q);
+		if (al && c[q+al]==REX_PROGSAVE) {
+			i64 atom,done;
+			if (rex_simple_loop(c,q+al+2,&atom,&done) && rex_same_atom(c,q,atom)) {
+				while(c[done]==REX_SAVE) done+=2;
+				if(c[done]==REX_CHAR && !rex_atom_match(m,atom,(c32)c[done+1])) {
+					r->delimited=1;
+					r->delim_atom=atom;
+					r->delim=(c32)c[done+1];
+				}
+			}
+		}
+	}
+}
+
+
+#define REX_INF (1LL << 40)
+
+// Bytecode length of the instruction at p.
+static i64 rex_inst_len (const i64 *c, i64 p) {
+	switch (c[p]) {
+	case REX_CHAR: case REX_SAVE: case REX_BACKREF: case REX_PROGSAVE: case REX_JMP:
+		return 2;
+	case REX_CLASS:
+		return c[p+1];
+	case REX_SPLIT: case REX_REPEAT: case REX_REPEAT_POSSESSIVE: case REX_LOOK:
+		return 3;
+	case REX_BEHIND:
+		return 5;
+	case REX_PROGLOOP:
+		return 4;
+	default:
+		return 1;
+	}
+}
+
+// Successor program counters of the instruction at p.
+static int rex_successors (const i64 *c, i64 p, i64 *out, i64 *weight) {
+	*weight = 0;
+	switch (c[p]) {
+	case REX_CHAR: *weight = 1; out[0] = p + 2; return 1;
+	case REX_ANY: *weight = 1; out[0] = p + 1; return 1;
+	case REX_CLASS: *weight = 1; out[0] = p + c[p+1]; return 1;
+	case REX_BACKREF: *weight = REX_INF; out[0] = p + 2; return 1;
+	case REX_SAVE: case REX_PROGSAVE: out[0] = p + 2; return 1;
+	case REX_SPLIT: case REX_REPEAT: case REX_REPEAT_POSSESSIVE:
+		out[0] = c[p+1]; out[1] = c[p+2]; return 2;
+	case REX_JMP: out[0] = c[p+1]; return 1;
+	case REX_LOOK: case REX_BEHIND: out[0] = c[p+1]; return 1;
+	case REX_PROGLOOP: out[0] = c[p+2]; out[1] = c[p+3]; return 2;
+	case REX_BOL: case REX_EOL: case REX_WORDB: case REX_NWORDB:
+		out[0] = p + 1; return 1;
+	default: return 0;
+	}
+}
+
+// calloc that fails the process on out of memory.
+static void *rex_alloc (size_t n, size_t size) {
+	void *p = calloc(n ? n : 1, size);
+	if (!p) ally_fail("out of memory");
+	return p;
+}
+
+// Compute the range of lengths a lookbehind can consume, skipping nested lookarounds.
+static void rex_behind_lengths (const i64 *c, i64 ncode, i64 pc, i64 *min_out, i64 *max_out) {
+	i64 start = pc + 5;
+	i64 terminal = c[pc+1] - 1;
+	i64 *mind = rex_alloc((size_t)ncode, sizeof(i64));
+	i64 *maxd = rex_alloc((size_t)ncode, sizeof(i64));
+	i64 *queue = rex_alloc((size_t)ncode * 2 + 2, sizeof(i64));
+	i64 *stack = rex_alloc((size_t)ncode + 1, sizeof(i64));
+	unsigned char *state = rex_alloc((size_t)ncode, 1);
+	unsigned char *edge = rex_alloc((size_t)ncode, 1);
+	unsigned char *queued = rex_alloc((size_t)ncode, 1);
+	for (i64 i = 0; i < ncode; i++) mind[i] = REX_INF;
+
+	// Shortest path with a circular queue; each node is queued at most once at a time.
+	i64 qcap = ncode * 2 + 2;
+	i64 head = 0, tail = 0;
+	mind[start] = 0;
+	queue[tail++] = start;
+	queued[start] = 1;
+	while (head != tail) {
+		i64 p = queue[head];
+		head = (head + 1) % qcap;
+		queued[p] = 0;
+		if (p == terminal) continue;
+		i64 next[2], w;
+		int count = rex_successors(c, p, next, &w);
+		if (w == REX_INF) w = 0;
+		for (int k = 0; k < count; k++) {
+			i64 q = next[k];
+			if (q < 0 || q >= ncode) continue;
+			if (mind[p] + w < mind[q]) {
+				mind[q] = mind[p] + w;
+				if (!queued[q]) {
+					queue[tail] = q;
+					tail = (tail + 1) % qcap;
+					queued[q] = 1;
+				}
+			}
+		}
+	}
+
+	int infinite = 0;
+	i64 top = 0;
+	stack[top++] = start;
+	state[start] = 1;
+	while (top && !infinite) {
+		i64 p = stack[top-1];
+		i64 next[2], w = 0;
+		int count = p == terminal ? 0 : rex_successors(c, p, next, &w);
+		if (w == REX_INF) { infinite = 1; break; }
+		if (edge[p] < count) {
+			i64 q = next[edge[p]++];
+			if (q < 0 || q >= ncode) { infinite = 1; break; }
+			if (state[q] == 1) { infinite = 1; break; }
+			if (state[q] == 0) {
+				state[q] = 1;
+				stack[top++] = q;
+			}
+			continue;
+		}
+		i64 best = 0;
+		for (int k = 0; k < count; k++) {
+			i64 v = maxd[next[k]] + w;
+			if (v > best) best = v;
+		}
+		maxd[p] = best;
+		state[p] = 2;
+		top--;
+	}
+
+	*min_out = mind[terminal] == REX_INF ? 0 : mind[terminal];
+	*max_out = infinite ? REX_INF : maxd[start];
+	free(mind); free(maxd); free(queue); free(stack); free(state); free(edge); free(queued);
+}
+
+// Rough frequency rank used to pick two rare units of a literal pattern.
+static int rex_frequency (c32 ch) {
+	if (ch >= 'A' && ch <= 'Z') ch += 32;
+	switch (ch) {
+	case ' ': return 15;
+	case 'e': return 12;
+	case 't': return 9;
+	case 'a': return 8;
+	case 'i': case 'n': case 'o': return 7;
+	case 'h': case 'r': case 's': return 6;
+	case 'd': case 'l': return 4;
+	case 'c': case 'm': case 'u': return 3;
+	case 'b': case 'f': case 'g': case 'p': case 'w': case 'y': return 2;
+	default: return 1;
+	}
+}
+
+// Rewrite bytecode with inline class bitmaps, normalized case-insensitive classes,
+// lookbehind length bounds, and fused single-character repetitions.
+int64_t *rex_prepare (int64_t **code_io, size_t *len_io, int64_t ncap, int64_t nquant, int64_t flags, size_t *meta_len) {
+	i64 *old = (i64 *)*code_io;
+	i64 n = (i64)*len_io;
+	i64 *map = rex_alloc((size_t)n + 1, sizeof(i64));
+
+	// First pass computes sizes. Normalized classes are stored temporarily.
+	i64 **norm = NULL;
+	i64 *norm_count = NULL;
+	if (flags & REX_FLAG_I) {
+		norm = rex_alloc((size_t)n + 1, sizeof(i64 *));
+		norm_count = rex_alloc((size_t)n + 1, sizeof(i64));
+	}
+	unsigned char *present = NULL;
+	if (flags & REX_FLAG_I) present = rex_alloc(65536, 1);
+
+	i64 newn = 0;
+	for (i64 p = 0; p < n; ) {
+		map[p] = newn;
+		i64 op = old[p];
+		i64 len;
+		if (op == REX_CLASS) {
+			len = old[p+1];
+			if (flags & REX_FLAG_I) {
+				memset(present, 0, 65536);
+				for (i64 k = 0; k < old[p+3]; k++) {
+					for (i64 u = old[p+4+2*k]; u <= old[p+5+2*k]; u++)
+						present[rex_fold((c32)u)] = 1;
+				}
+				i64 cap = 16, count = 0;
+				i64 *ranges = malloc((size_t)cap * 2 * sizeof(i64));
+				if (!ranges) ally_fail("out of memory");
+				for (i64 ch = 0; ch < 65536; ) {
+					if (!present[rex_fold((c32)ch)]) { ch++; continue; }
+					i64 lo = ch++;
+					while (ch < 65536 && present[rex_fold((c32)ch)]) ch++;
+					if (count == cap) {
+						cap *= 2;
+						ranges = realloc(ranges, (size_t)cap * 2 * sizeof(i64));
+						if (!ranges) ally_fail("out of memory");
+					}
+					ranges[count*2] = lo;
+					ranges[count*2+1] = ch-1;
+					count++;
+				}
+				norm[p] = ranges;
+				norm_count[p] = count;
+				newn += 4 + count*2 + 2;
+			} else newn += len + 2;
+		} else {
+			if (op == REX_BEHIND) { len = 3; newn += 5; }
+			else { len = rex_inst_len(old, p); newn += len; }
+		}
+		p += len;
+	}
+	map[n] = newn;
+
+	i64 *c = rex_alloc((size_t)newn + 1, sizeof(i64));
+	for (i64 p = 0; p < n; ) {
+		i64 op = old[p];
+		i64 q = map[p];
+		i64 len;
+		if (op == REX_CLASS) {
+			len = old[p+1];
+			i64 count = old[p+3];
+			const i64 *ranges = old + p + 4;
+			if (flags & REX_FLAG_I) {
+				count = norm_count[p];
+				ranges = norm[p];
+			}
+			c[q] = REX_CLASS;
+			c[q+1] = 4 + count*2 + 2;
+			c[q+2] = old[p+2];
+			c[q+3] = count;
+			if (count) memcpy(c+q+4, ranges, (size_t)count*2*sizeof(i64));
+			u64 bits[2] = {0, 0};
+			for (i64 ch = 0; ch < 128; ch++) {
+				int hit = 0;
+				for (i64 k = 0; k < count; k++) {
+					if (ch < ranges[k*2]) break;
+					if (ch <= ranges[k*2+1]) { hit = 1; break; }
+				}
+				if (c[q+2]) hit = !hit;
+				if (hit) bits[ch >> 6] |= 1ULL << (ch & 63);
+			}
+			c[q+4+count*2] = (i64)bits[0];
+			c[q+5+count*2] = (i64)bits[1];
+		} else {
+			len = op == REX_BEHIND ? 3 : rex_inst_len(old, p);
+			memcpy(c+q, old+p, (size_t)len*sizeof(i64));
+			if (op == REX_CHAR && (flags & REX_FLAG_I))
+				c[q+1] = rex_fold((c32)c[q+1]);
+			if (op == REX_SPLIT) {
+				c[q+1] = map[old[p+1]];
+				c[q+2] = map[old[p+2]];
+			} else if (op == REX_JMP || op == REX_LOOK || op == REX_BEHIND) {
+				c[q+1] = map[old[p+1]];
+			} else if (op == REX_PROGLOOP) {
+				c[q+2] = map[old[p+2]];
+				c[q+3] = map[old[p+3]];
+			}
+		}
+		p += len;
+	}
+	if (norm) {
+		for (i64 p = 0; p < n; p++) free(norm[p]);
+		free(norm); free(norm_count); free(present);
+	}
+	free(map);
+	free(old);
+
+	RexMatch m;
+	memset(&m, 0, sizeof m);
+	m.code = c;
+	m.ncode = newn;
+	m.ncap = ncap;
+	m.nquant = nquant;
+	m.flags = flags;
+
+	RexInfo r;
+	RexDop *dops = rex_alloc((size_t)newn + 1, sizeof(RexDop));
+	rex_analyze(&m, &r, dops);
+
+	i64 header = (i64)(sizeof(RexInfo) / sizeof(i64));
+	i64 nd = r.deterministic ? r.ndops : 0;
+	r.dops = header;
+	r.behind = header + nd * 4;
+	r.alt_dispatch = -1;
+	i64 total = r.behind;
+	if (r.nalt) {
+		r.alt_dispatch = total;
+		total += 16;
+	}
+	i64 *meta = rex_alloc((size_t)total, sizeof(i64));
+	if (nd) memcpy(meta + r.dops, dops, (size_t)nd * sizeof(RexDop));
+	free(dops);
+
+	if (r.nalt) {
+		for (i64 k = 0; k < r.nalt; k++) {
+			r.alt_next[k] = -1;
+			c32 ch = rex_canon((c32)c[r.alt[k]+1], flags);
+			for (i64 j = k+1; j < r.nalt; j++) {
+				if (rex_canon((c32)c[r.alt[j]+1], flags) == ch) { r.alt_next[k] = j; break; }
+			}
+		}
+		for (i64 ch = 0; ch < 128; ch++) {
+			i64 first = 255;
+			c32 folded = rex_canon((c32)ch, flags);
+			for (i64 k = 0; k < r.nalt; k++) {
+				if (rex_canon((c32)c[r.alt[k]+1], flags) == folded) { first = k; break; }
+			}
+			meta[r.alt_dispatch + (ch >> 3)] = (i64)((u64)meta[r.alt_dispatch + (ch >> 3)] | ((u64)first << ((ch & 7)*8)));
+		}
+	}
+
+	if (r.literal) {
+		i64 p1 = 0, p2 = r.minlen - 1;
+		int f1 = 1000, f2 = 1000;
+		for (i64 j = 0; j < r.minlen; j++) {
+			int f = rex_frequency((c32)c[2*j+1]);
+			if (f < f1) { p2 = p1; f2 = f1; p1 = j; f1 = f; }
+			else if (f < f2) { p2 = j; f2 = f; }
+		}
+		r.p1 = p1;
+		r.p2 = p2;
+	}
+
+	for (i64 p = 0; p < newn; ) {
+		i64 len = rex_inst_len(c, p);
+		if (c[p] == REX_BEHIND)
+			rex_behind_lengths(c, newn, p, &c[p+3], &c[p+4]);
+		i64 atom, done;
+		if (rex_simple_loop(c, p, &atom, &done)) {
+			while (c[done] == REX_PROGSAVE) {
+				i64 a2, d2;
+				if (!rex_simple_loop(c, done+2, &a2, &d2) || !rex_same_atom(c, atom, a2)) break;
+				done = d2;
+			}
+			c[p] = rex_possessive(&m, atom, done) ? REX_REPEAT_POSSESSIVE : REX_REPEAT;
+			c[p+2] = done;
+		}
+		p += len;
+	}
+
+	memcpy(meta, &r, sizeof r);
+	*code_io = (int64_t *)c;
+	*len_io = (size_t)newn;
+	*meta_len = (size_t)total;
+	return (int64_t *)meta;
+}
+
+// Whether ch can start a match under the chosen first-unit filter.
+static inline int rex_filter_char (const RexInfo *r, c32 ch, i64 flags) {
+	switch (r->filter) {
+	case RF_ANY: return 1;
+	case RF_ONE:
+		if (flags & REX_FLAG_I) ch = rex_fold(ch);
+		return ch == (c32)r->a;
+	case RF_FOLD: return (ch | 32) == (c32)(r->a | 32);
+	case RF_RANGE: return ch >= (c32)r->a && ch <= (c32)r->b;
+	case RF_SET:
+		if (flags & REX_FLAG_I) ch = rex_fold(ch);
+		for (int i = 0; i < r->nset; i++) if (ch == (c32)r->set[i]) return 1;
+		return 0;
+	default:
+		if (flags & REX_FLAG_I) ch = rex_fold(ch);
+		return ch < 128 ? rex_bitmap_has(r, ch) : (int)r->nonascii;
+	}
+}
+
+// Whether at sits on a word boundary.
+static inline int rex_at_boundary (const RexMatch *m, i64 at) {
+	int left = at > 0 && rex_word(m->s[at-1]);
+	int right = at < m->n && rex_word(m->s[at]);
+	return left != right;
+}
+
+#ifdef REX_NEON
+// Bit mask of which of four NEON lanes are true.
+static inline uint32_t rex_mask (uint32x4_t x) {
+	static const uint32_t bits[4] = {1, 2, 4, 8};
+#if defined(__aarch64__) || defined(_M_ARM64)
+	return vaddvq_u32(vandq_u32(x, vld1q_u32(bits)));
+#else
+	uint32x2_t v = vget_low_u32(vandq_u32(x, vld1q_u32(bits)));
+	uint32x2_t h = vget_high_u32(vandq_u32(x, vld1q_u32(bits)));
+	uint32x2_t sum = vadd_u32(v, h);
+	return vget_lane_u32(sum, 0) + vget_lane_u32(sum, 1);
+#endif
+}
+
+#define REX_VECTOR_LOOP(NAME, TEST) \
+static i64 NAME (RexMatch *m, i64 start, i64 last) { \
+	const RexInfo *r = m->info; \
+	const c32 *s = m->s + r->offset; \
+	uint32x4_t t0 = vdupq_n_u32((uint32_t)(r->filter == RF_FOLD ? (r->a | 32) : r->a)); \
+	uint32x4_t t1 = vdupq_n_u32((uint32_t)(r->filter == RF_FOLD ? 32 : (r->b - r->a))); \
+	for (; start + 8 <= last + 1; start += 8) { \
+		uint32x4_t v0 = vld1q_u32((const uint32_t *)(s + start)); \
+		uint32x4_t v1 = vld1q_u32((const uint32_t *)(s + start + 4)); \
+		uint32x4_t x = (TEST(v0)); \
+		uint32x4_t y = (TEST(v1)); \
+		if (!ally_neon_any32(vorrq_u32(x, y))) continue; \
+		uint32_t mask = rex_mask(x) | (rex_mask(y) << 4); \
+		if (!r->boundary) return start + __builtin_ctz(mask); \
+		while (mask) { \
+			i64 at = start + __builtin_ctz(mask); \
+			if (rex_at_boundary(m, at)) return at; \
+			mask &= mask - 1; \
+		} \
+	} \
+	return start; \
+}
+
+#define REX_TEST_ONE(v) vceqq_u32(v, t0)
+#define REX_TEST_FOLD(v) vceqq_u32(vorrq_u32(v, t1), t0)
+#define REX_TEST_RANGE(v) vcleq_u32(vsubq_u32(v, t0), t1)
+#define REX_TEST_SET(v) rex_set_vec(r, v)
+
+// NEON mask of lanes of v that equal a character in r's set.
+static inline __attribute__((always_inline)) uint32x4_t rex_set_vec (const RexInfo *r, uint32x4_t v) {
+	uint32x4_t z = vdupq_n_u32(0);
+	for (int i = 0; i < r->nset; i++)
+		z = vorrq_u32(z, vceqq_u32(v, vdupq_n_u32((uint32_t)r->set[i])));
+	return z;
+}
+
+// Defines rex_scan_filter_one: vector scan for one expected character.
+REX_VECTOR_LOOP(rex_scan_filter_one, REX_TEST_ONE)
+// Defines rex_scan_filter_fold: vector scan for a character or its case fold.
+REX_VECTOR_LOOP(rex_scan_filter_fold, REX_TEST_FOLD)
+// Defines rex_scan_filter_range: vector scan for a character range.
+REX_VECTOR_LOOP(rex_scan_filter_range, REX_TEST_RANGE)
+// Defines rex_scan_filter_set: vector scan for a character set.
+REX_VECTOR_LOOP(rex_scan_filter_set, REX_TEST_SET)
+#elif defined(REX_SSE2) || defined(REX_GENERIC)
+#if defined(REX_SSE2)
+typedef __m128i rex_vec;
+
+// Loads four UTF-16 units with SSE2.
+static inline __attribute__((always_inline)) rex_vec rex_vload (const c32 *s) {
+	return _mm_loadu_si128((const __m128i *)s);
+}
+// SSE2 vector of four copies of x.
+static inline __attribute__((always_inline)) rex_vec rex_vdup (uint32_t x) { return _mm_set1_epi32((int)x); }
+// SSE2 lanes equal.
+static inline __attribute__((always_inline)) rex_vec rex_veq (rex_vec a, rex_vec b) { return _mm_cmpeq_epi32(a, b); }
+// SSE2 bitwise OR.
+static inline __attribute__((always_inline)) rex_vec rex_vor (rex_vec a, rex_vec b) { return _mm_or_si128(a, b); }
+// SSE2 bitwise AND.
+static inline __attribute__((always_inline)) rex_vec rex_vand (rex_vec a, rex_vec b) { return _mm_and_si128(a, b); }
+// SSE2 mask of lanes where v is in [lo, lo+span].
+static inline __attribute__((always_inline)) rex_vec rex_vrange (rex_vec v, rex_vec lo, rex_vec span) {
+	__m128i sign = _mm_set1_epi32((int)0x80000000u);
+	__m128i d = _mm_xor_si128(_mm_sub_epi32(v, lo), sign);
+	return _mm_xor_si128(_mm_cmpgt_epi32(d, _mm_xor_si128(span, sign)), _mm_set1_epi32(-1));
+}
+// Bit mask of which of four SSE2 lanes are true.
+static inline __attribute__((always_inline)) uint32_t rex_vmask (rex_vec x) {
+	return (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(x));
+}
+#else
+typedef uint32_t rex_vec __attribute__((vector_size(16)));
+
+// Loads four UTF-16 units by memcpy.
+static inline __attribute__((always_inline)) rex_vec rex_vload (const c32 *s) {
+	rex_vec v;
+	memcpy(&v, s, sizeof v);
+	return v;
+}
+// Generic vector of four copies of x.
+static inline __attribute__((always_inline)) rex_vec rex_vdup (uint32_t x) {
+	return (rex_vec){x, x, x, x};
+}
+// Generic lanes equal.
+static inline __attribute__((always_inline)) rex_vec rex_veq (rex_vec a, rex_vec b) { return (rex_vec)(a == b); }
+// Generic bitwise OR.
+static inline __attribute__((always_inline)) rex_vec rex_vor (rex_vec a, rex_vec b) { return a | b; }
+// Generic bitwise AND.
+static inline __attribute__((always_inline)) rex_vec rex_vand (rex_vec a, rex_vec b) { return a & b; }
+// Generic mask of lanes where v is in [lo, lo+span].
+static inline __attribute__((always_inline)) rex_vec rex_vrange (rex_vec v, rex_vec lo, rex_vec span) {
+	return (rex_vec)((v - lo) <= span);
+}
+// Bit mask of which of four generic lanes are true.
+static inline __attribute__((always_inline)) uint32_t rex_vmask (rex_vec x) {
+	return (x[0] & 1) | (x[1] & 2) | (x[2] & 4) | (x[3] & 8);
+}
+#endif
+
+// Mask of lanes of v that equal a character in r's set.
+static inline __attribute__((always_inline)) rex_vec rex_set_vec (const RexInfo *r, rex_vec v) {
+	rex_vec z = rex_vdup(0);
+	for (int i = 0; i < r->nset; i++)
+		z = rex_vor(z, rex_veq(v, rex_vdup((uint32_t)r->set[i])));
+	return z;
+}
+
+#define REX_TEST_ONE(v) rex_veq(v, t0)
+#define REX_TEST_FOLD(v) rex_veq(rex_vor(v, t1), t0)
+#define REX_TEST_RANGE(v) rex_vrange(v, t0, t1)
+#define REX_TEST_SET(v) rex_set_vec(r, v)
+
+#define REX_VECTOR_LOOP(NAME, TEST) \
+static i64 NAME (RexMatch *m, i64 start, i64 last) { \
+	const RexInfo *r = m->info; \
+	const c32 *s = m->s + r->offset; \
+	rex_vec t0 = rex_vdup((uint32_t)(r->filter == RF_FOLD ? (r->a | 32) : r->a)); \
+	rex_vec t1 = rex_vdup((uint32_t)(r->filter == RF_FOLD ? 32 : (r->b - r->a))); \
+	for (; start + 8 <= last + 1; start += 8) { \
+		rex_vec v0 = rex_vload(s + start); \
+		rex_vec v1 = rex_vload(s + start + 4); \
+		rex_vec x = (TEST(v0)); \
+		rex_vec y = (TEST(v1)); \
+		uint32_t mask = rex_vmask(x) | (rex_vmask(y) << 4); \
+		if (!mask) continue; \
+		if (!r->boundary) return start + __builtin_ctz(mask); \
+		while (mask) { \
+			i64 at = start + __builtin_ctz(mask); \
+			if (rex_at_boundary(m, at)) return at; \
+			mask &= mask - 1; \
+		} \
+	} \
+	return start; \
+}
+
+// Defines rex_scan_filter_one: vector scan for one expected character.
+REX_VECTOR_LOOP(rex_scan_filter_one, REX_TEST_ONE)
+// Defines rex_scan_filter_fold: vector scan for a character or its case fold.
+REX_VECTOR_LOOP(rex_scan_filter_fold, REX_TEST_FOLD)
+// Defines rex_scan_filter_range: vector scan for a character range.
+REX_VECTOR_LOOP(rex_scan_filter_range, REX_TEST_RANGE)
+// Defines rex_scan_filter_set: vector scan for a character set.
+REX_VECTOR_LOOP(rex_scan_filter_set, REX_TEST_SET)
+#endif
+
+// Next index at or after start that can begin a match.
+static i64 rex_candidate (RexMatch *m, i64 start) {
+	const RexInfo *r = m->info;
+	i64 last = m->n - r->minlen;
+	if (r->anchored) {
+		if (start > 0 || last < 0) return -1;
+		last = 0;
+	}
+	if (start > last) return -1;
+	if (r->filter == RF_ANY && !r->boundary) return start;
+#ifdef REX_VECTOR
+	if (start + 8 <= last + 1) {
+		if (r->filter == RF_FOLD) start = rex_scan_filter_fold(m, start, last);
+		else if (!(m->flags & REX_FLAG_I)) {
+			if (r->filter == RF_ONE) start = rex_scan_filter_one(m, start, last);
+			else if (r->filter == RF_RANGE) start = rex_scan_filter_range(m, start, last);
+			else if (r->filter == RF_SET) start = rex_scan_filter_set(m, start, last);
+		}
+		// Vector loops return a matching position or the start of the remaining tail.
+	}
+#endif
+	const c32 *s = m->s + r->offset;
+	while (start <= last) {
+		int ok = r->filter == RF_ANY || rex_filter_char(r, s[start], m->flags);
+		if (ok && r->boundary) ok = rex_at_boundary(m, start);
+		if (ok) return start;
+		start++;
+	}
+	return -1;
+}
+
+// Backtracking interpreter from a program counter and subject index.
+static int rex_run (RexMatch *m, i64 pc, i64 pos);
+
+// Backtracking interpreter from a program counter and subject index.
+static int rex_run (RexMatch *m, i64 start_pc, i64 start_pos) {
+	i64 pc = start_pc, pos = start_pos;
+	i64 saved_sp = m->sp;
+#if defined(__GNUC__) && !defined(__TINYC__)
+	static void *dispatch[] = {
+		&&op_bad, &&op_char, &&op_any, &&op_class, &&op_bol, &&op_eol, &&op_wordb, &&op_nwordb,
+		&&op_save, &&op_split, &&op_jmp, &&op_match, &&op_backref, &&op_look, &&op_lookret,
+		&&op_behind, &&op_behindret, &&op_progsave, &&op_progloop, &&op_repeat, &&op_repeat
+	};
+#define REX_NEXT() do { \
+	i64 op = m->code[pc]; \
+	if (m->limited) goto op_fail; \
+	if (op < 1 || op > 20) goto op_bad; \
+	goto *dispatch[op]; \
+} while (0)
+#else
+#define REX_NEXT() do { if (m->limited) goto op_fail; goto dispatch; } while (0)
+#endif
+
+	REX_NEXT();
+
+#if !(defined(__GNUC__) && !defined(__TINYC__))
+dispatch:
+	switch (m->code[pc]) {
+		case REX_CHAR: goto op_char;
+		case REX_ANY: goto op_any;
+		case REX_CLASS: goto op_class;
+		case REX_BOL: goto op_bol;
+		case REX_EOL: goto op_eol;
+		case REX_WORDB: goto op_wordb;
+		case REX_NWORDB: goto op_nwordb;
+		case REX_SAVE: goto op_save;
+		case REX_SPLIT: goto op_split;
+		case REX_JMP: goto op_jmp;
+		case REX_MATCH: goto op_match;
+		case REX_BACKREF: goto op_backref;
+		case REX_LOOK: goto op_look;
+		case REX_LOOKRET: goto op_lookret;
+		case REX_BEHIND: goto op_behind;
+		case REX_BEHINDRET: goto op_behindret;
+		case REX_PROGSAVE: goto op_progsave;
+		case REX_PROGLOOP: goto op_progloop;
+		case REX_REPEAT: case REX_REPEAT_POSSESSIVE: goto op_repeat;
+		default: goto op_bad;
+	}
+#endif
+
+op_char:
+	if (pos < m->n && (m->s[pos] == (c32)m->code[pc + 1] ||
+	    ((m->flags & REX_FLAG_I) && rex_fold(m->s[pos]) == (c32)m->code[pc + 1]))) {
+		pos++;
+		pc += 2;
+		REX_NEXT();
+	}
+	goto op_fail;
+op_any:
+	if (pos < m->n && ((m->flags & REX_FLAG_S) || !rex_line(m->s[pos]))) {
+		pos++;
+		pc += 1;
+		REX_NEXT();
+	}
+	goto op_fail;
+op_class:
+	if (pos < m->n && rex_class_has(m->code, pc, m->s[pos], m->flags)) {
+		pos++;
+		pc += m->code[pc + 1];
+		REX_NEXT();
+	}
+	goto op_fail;
+op_bol:
+	if (pos == 0 || ((m->flags & REX_FLAG_M) && pos > 0 && rex_line(m->s[pos - 1]))) {
+		pc += 1;
+		REX_NEXT();
+	}
+	goto op_fail;
+op_eol:
+	if (pos == m->n || ((m->flags & REX_FLAG_M) && pos < m->n && rex_line(m->s[pos]))) {
+		pc += 1;
+		REX_NEXT();
+	}
+	goto op_fail;
+op_wordb:
+	{
+		int left = pos > 0 && rex_word(m->s[pos - 1]);
+		int right = pos < m->n && rex_word(m->s[pos]);
+		if (left != right) { pc += 1; REX_NEXT(); }
+	}
+	goto op_fail;
+op_nwordb:
+	{
+		int left = pos > 0 && rex_word(m->s[pos - 1]);
+		int right = pos < m->n && rex_word(m->s[pos]);
+		if (left == right) { pc += 1; REX_NEXT(); }
+	}
+	goto op_fail;
+op_save:
+	rex_set(m, m->code[pc + 1], pos);
+	pc += 2;
+	REX_NEXT();
+op_repeat:
+	{
+		i64 atom = pc + 3;
+		i64 done = m->code[pc + 2];
+		i64 begin = pos;
+		const i64 *c = m->code;
+		if (c[atom] == REX_CHAR && !(m->flags & REX_FLAG_I)) {
+			c32 ch = (c32)c[atom+1];
+			while (pos < m->n && m->s[pos] == ch) pos++;
+		} else if (c[atom] == REX_CLASS && !c[atom+2] && c[atom+3] == 1) {
+			uint32_t lo = (uint32_t)c[atom+4];
+			uint32_t width = (uint32_t)(c[atom+5] - c[atom+4]);
+			while (pos < m->n && (uint32_t)(m->s[pos] - lo) <= width) pos++;
+		} else {
+			while (pos < m->n && rex_atom_match(m, atom, m->s[pos])) pos++;
+		}
+		if (pos > begin && c[pc] == REX_REPEAT)
+			rex_push_frame(m, done, pos-1, begin, 1);
+		pc = done;
+		REX_NEXT();
+	}
+op_split:
+	rex_push_frame(m, m->code[pc + 2], pos, 0, 0);
+	pc = m->code[pc + 1];
+	REX_NEXT();
+op_jmp:
+	pc = m->code[pc + 1];
+	REX_NEXT();
+op_match:
+	m->caps[1] = pos;
+	rex_drop(m, saved_sp);
+	return 1;
+op_backref:
+	{
+		i64 ref = m->code[pc + 1];
+		i64 a = m->caps[ref * 2], b = m->caps[ref * 2 + 1];
+		if (a < 0 || b < 0) { pc += 2; REX_NEXT(); }
+		i64 len = b - a;
+		if (pos + len > m->n) goto op_fail;
+		for (i64 i = 0; i < len; i++) {
+			if (rex_canon(m->s[pos + i], m->flags) != rex_canon(m->s[a + i], m->flags)) goto op_fail;
+		}
+		pos += len;
+		pc += 2;
+		REX_NEXT();
+	}
+op_look:
+	{
+		i64 after = m->code[pc + 1];
+		int neg = (int)m->code[pc + 2];
+		i64 saved = -1;
+		if (neg) {
+			saved = rex_save_state(m);
+			if (saved < 0) goto op_fail;
+		}
+		int old_stop = m->stop_ret;
+		m->stop_ret = REX_LOOKRET;
+		int hit = rex_run(m, pc + 3, pos);
+		m->stop_ret = old_stop;
+		if (neg) {
+			rex_restore_state(m, saved);
+			m->scratch_top = saved;
+		}
+		if (m->limited) goto op_fail;
+		if (neg ? hit : !hit) goto op_fail;
+		pc = after;
+		REX_NEXT();
+	}
+op_lookret:
+	if (m->stop_ret == REX_LOOKRET) {
+		rex_drop(m, saved_sp);
+		return 1;
+	}
+	goto op_fail;
+op_behind:
+	{
+		i64 after = m->code[pc + 1];
+		int neg = (int)m->code[pc + 2];
+		i64 end = pos;
+		i64 minlen = m->code[pc + 3];
+		i64 maxlen = m->code[pc + 4];
+
+		// Fixed sequences without captures can be checked directly.
+		if (minlen == maxlen) {
+			i64 q = pc + 5;
+			int simple = 1;
+			while (q < after - 1) {
+				i64 len = rex_atom_len(m->code, q);
+				if (!len) { simple = 0; break; }
+				q += len;
+			}
+			if (simple) {
+				int hit = end >= minlen;
+				if (hit) {
+					i64 at = end - minlen;
+					for (q = pc + 5; q < after - 1; q += rex_atom_len(m->code, q)) {
+						if (!rex_atom_match(m, q, m->s[at++])) { hit = 0; break; }
+					}
+				}
+				if (neg) hit = !hit;
+				if (!hit) goto op_fail;
+				pc = after;
+				REX_NEXT();
+			}
+		}
+
+		i64 saved = rex_save_state(m);
+		if (saved < 0) goto op_fail;
+		int found = 0;
+		int old_stop = m->stop_ret;
+		i64 old_end = m->behind_end;
+		m->stop_ret = REX_BEHINDRET;
+		m->behind_end = end;
+		i64 first = maxlen >= REX_INF ? 0 : end - maxlen;
+		if (first < 0) first = 0;
+		i64 last = end - minlen;
+		for (i64 start = first; start <= last; start++) {
+			if (start != first) rex_restore_state(m, saved);
+			if (rex_run(m, pc + 5, start)) {
+				found = 1;
+				break;
+			}
+			if (m->limited) break;
+		}
+		m->stop_ret = old_stop;
+		m->behind_end = old_end;
+		pos = end;
+		if (neg || !found || m->limited) rex_restore_state(m, saved);
+		m->scratch_top = saved;
+		if (m->limited) goto op_fail;
+		if (neg ? found : !found) goto op_fail;
+		pc = after;
+		REX_NEXT();
+	}
+op_behindret:
+	if (m->stop_ret == REX_BEHINDRET && pos == m->behind_end) {
+		rex_drop(m, saved_sp);
+		return 1;
+	}
+	goto op_fail;
+op_progsave:
+	rex_set(m, -m->code[pc + 1] - 1, pos);
+	pc += 2;
+	REX_NEXT();
+op_progloop:
+	{
+		i64 slot = m->code[pc + 1];
+		if (pos != m->prog[slot]) {
+			rex_set(m, -slot - 1, pos);
+			pc = m->code[pc + 2];
+		} else {
+			pc = m->code[pc + 3];
+		}
+		REX_NEXT();
+	}
+op_bad:
+	goto op_fail;
+op_fail:
+	if (m->sp > saved_sp && rex_pop(m, &pc, &pos)) REX_NEXT();
+	rex_drop(m, saved_sp);
+	return 0;
+}
+
+// Bind a regex object and subject, using stack buffers until they grow.
+static void rex_open (RexMatch *m, p64 rex, const c32 *s, i64 n) {
+	m->code = (const i64 *)rex[4];
+	m->ncode = rex[5];
+	m->s = s;
+	m->n = n;
+	m->ncap = rex[6];
+	m->flags = rex[7];
+	m->nquant = rex[8];
+	m->info = (const RexInfo *)rex[9];
+	m->steps = 0;
+	m->sp = 0;
+	m->behind_end = 0;
+	m->stop_ret = 0;
+	m->limited = 0;
+	m->stack = m->local_stack;
+	m->scap = 32;
+	m->arena = m->local_arena;
+	m->atop = 0;
+	m->acap = 128;
+	m->scratch = m->local_scratch;
+	m->scratch_top = 0;
+	m->scratch_cap = 32;
+	m->delim_cache = -1;
+	i64 nc = (m->ncap + 1) * 2;
+	m->caps = nc <= 8 ? m->local_caps : malloc((size_t)nc * sizeof(i64));
+	m->prog = m->nquant <= 8 ? m->local_prog : malloc((size_t)m->nquant * sizeof(i64));
+	if (!m->caps || !m->prog) rex_limit(m);
+}
+
+// Free any match buffers that outgrew the stack ones.
+static void rex_close (RexMatch *m) {
+	if (m->stack != m->local_stack) free(m->stack);
+	if (m->arena != m->local_arena) free(m->arena);
+	if (m->scratch != m->local_scratch) free(m->scratch);
+	if (m->caps != m->local_caps) free(m->caps);
+	if (m->prog != m->local_prog) free(m->prog);
+}
+
+// Release the match and throw when a step or stack limit was hit.
+static void rex_finish (RexMatch *m) {
+	int limited = m->limited;
+	rex_close(m);
+	if (limited) ally_throw(mkcstr("regex match step limit exceeded"));
+}
+
+// Run the deterministic opcode list when analysis produced one.
+static int rex_deterministic (RexMatch *m, i64 start) {
+	const RexInfo *r = m->info;
+	const RexDop *d = (const RexDop *)((const i64 *)r + r->dops);
+	const c32 *s = m->s;
+	i64 n = m->n, pos = start;
+	for (i64 i = 0; i < (m->ncap + 1) * 2; i++) m->caps[i] = -1;
+	m->caps[0] = start;
+	for (i64 k = 0; k < r->ndops; k++) {
+		switch (d[k].kind) {
+		case 1:
+			if (pos >= n) return 0;
+			if (s[pos] != (c32)d[k].a &&
+			    (!(m->flags & REX_FLAG_I) || rex_fold(s[pos]) != (c32)d[k].a)) return 0;
+			pos++;
+			break;
+		case 2:
+			if (pos >= n || (uint32_t)(s[pos] - d[k].a) > (uint32_t)(d[k].b - d[k].a)) return 0;
+			pos++;
+			break;
+		case 3:
+			if (pos >= n || !rex_atom_match(m, d[k].pc, s[pos])) return 0;
+			pos++;
+			break;
+		case 4: {
+			c32 ch = (c32)d[k].a;
+			if (!(m->flags & REX_FLAG_I)) {
+				while (pos < n && s[pos] == ch) pos++;
+			} else {
+				while (pos < n && rex_fold(s[pos]) == ch) pos++;
+			}
+			break;
+		}
+		case 5: {
+			uint32_t lo = (uint32_t)d[k].a;
+			uint32_t width = (uint32_t)(d[k].b - d[k].a);
+			while (pos < n && (uint32_t)(s[pos] - lo) <= width) pos++;
+			break;
+		}
+		case 6:
+			while (pos < n && rex_atom_match(m, d[k].pc, s[pos])) pos++;
+			break;
+		case 7:
+			m->caps[d[k].a] = pos;
+			break;
+		case 8:
+			if (!(pos == 0 || ((m->flags & REX_FLAG_M) && rex_line(s[pos-1])))) return 0;
+			break;
+		case 9:
+			if (!(pos == n || ((m->flags & REX_FLAG_M) && rex_line(s[pos])))) return 0;
+			break;
+		case 10: case 11:
+			if (rex_at_boundary(m, pos) != (d[k].kind == 10)) return 0;
+			break;
+		case 12: {
+			i64 ref = d[k].a;
+			i64 a = m->caps[ref*2], b = m->caps[ref*2+1];
+			if (a < 0 || b < 0) break;
+			i64 len = b - a;
+			if (pos + len > n) return 0;
+			if (!(m->flags & REX_FLAG_I)) {
+				for (i64 i = 0; i < len; i++) if (s[pos+i] != s[a+i]) return 0;
+			} else {
+				for (i64 i = 0; i < len; i++) if (rex_fold(s[pos+i]) != rex_fold(s[a+i])) return 0;
+			}
+			pos += len;
+			break;
+		}
+		}
+	}
+	m->caps[1] = pos;
+	return 1;
+}
+
+// Dispatch alternatives by the first subject unit.
+static int rex_alternation (RexMatch *m, i64 start) {
+	const RexInfo *r = m->info;
+	const i64 *c = m->code;
+	const c32 *s = m->s;
+	if (start >= m->n) return 0;
+	c32 first = s[start];
+	i64 k = -1;
+	if (first < 128) {
+		k = (i64)(((u64)((const i64 *)r)[r->alt_dispatch + (first >> 3)] >> ((first & 7) * 8)) & 255);
+		if (k == 255) return 0;
+	} else {
+		first = rex_canon(first, m->flags);
+		for (i64 j = 0; j < r->nalt; j++) {
+			if ((c32)c[r->alt[j]+1] == first) { k = j; break; }
+		}
+		if (k < 0) return 0;
+	}
+	for (; k >= 0; k = r->alt_next[k]) {
+		i64 p = r->alt[k] + 2;
+		i64 pos = start + 1;
+		int ok = 1;
+		while (c[p] == REX_CHAR) {
+			if (pos >= m->n || !rex_atom_match(m, p, s[pos])) { ok = 0; break; }
+			pos++;
+			p += 2;
+		}
+		if (ok) {
+			m->caps[0] = start;
+			m->caps[1] = pos;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+// Attempt a match at one subject index.
+static int rex_try_at (RexMatch *m, i64 start) {
+	if (m->limited || !m->caps || !m->prog) return 0;
+	if (m->info->deterministic) return rex_deterministic(m, start);
+	if (m->info->nalt) return rex_alternation(m, start);
+	for (i64 i = 0; i < (m->ncap + 1) * 2; i++) m->caps[i] = -1;
+	m->caps[0] = start;
+	if (m->nquant) memset(m->prog, 0, (size_t)m->nquant * sizeof(i64));
+	m->sp = 0;
+	m->atop = 0;
+	return rex_run(m, 0, start);
+}
+
+// Index of ch in [from, end), or -1 when it is absent.
+static i64 rex_scan_one (const c32 *s, i64 from, i64 end, c32 ch) {
+	i64 i = from;
+#ifdef REX_NEON
+	uint32x4_t v = vdupq_n_u32(ch);
+	for (; i + 4 <= end; i += 4) {
+		uint32x4_t x = vceqq_u32(vld1q_u32((const uint32_t *)(s + i)), v);
+		if (ally_neon_any32(x)) return i + __builtin_ctz(rex_mask(x));
+	}
+#elif defined(REX_VECTOR)
+	rex_vec v = rex_vdup(ch);
+	for (; i + 4 <= end; i += 4) {
+		uint32_t mask = rex_vmask(rex_veq(rex_vload(s + i), v));
+		if (mask) return i + __builtin_ctz(mask);
+	}
+#endif
+	for (; i < end; i++) if (s[i] == ch) return i;
+	return -1;
+}
+
+// Search a pattern that is only a literal, before falling back to the interpreter.
+static int rex_literal_find (RexMatch *m, i64 from) {
+	const RexInfo *r = m->info;
+	const c32 *s = m->s;
+	const i64 *c = m->code;
+	i64 len = r->minlen;
+	i64 last = m->n - len;
+	i64 i = from;
+	if (i > last) return 0;
+	i64 p1 = r->p1, p2 = r->p2;
+	int fold = (int)(m->flags & REX_FLAG_I);
+	c32 c1 = (c32)c[2*p1+1], c2 = (c32)c[2*p2+1];
+	uint32_t mask1 = (fold && c1 >= 'A' && c1 <= 'Z') ? 32 : 0;
+	uint32_t mask2 = (fold && c2 >= 'A' && c2 <= 'Z') ? 32 : 0;
+
+	// Non-ASCII letters can have several Unicode equivalents; search with the generic filter.
+	if (fold && (c1 >= 128 || c2 >= 128)) {
+		for (; i <= last; i++) {
+			if (rex_fold(s[i+p1]) != c1) continue;
+			int ok = 1;
+			for (i64 j = 0; j < len; j++) if (rex_fold(s[i+j]) != (c32)c[2*j+1]) { ok = 0; break; }
+			if (ok) {
+				m->caps[0] = i;
+				m->caps[1] = i + len;
+				return 1;
+			}
+		}
+		return 0;
+	}
+
+	for (; i <= last; ) {
+		uint32_t mask = 0;
+		int width = 1;
+#ifdef REX_NEON
+		if (i + 16 <= last + 1) {
+			uint32x4_t v1 = vdupq_n_u32(c1 | mask1), v2 = vdupq_n_u32(c2 | mask2);
+			uint32x4_t z1 = vdupq_n_u32(mask1), z2 = vdupq_n_u32(mask2);
+			uint32x4_t a[4];
+			for (int k = 0; k < 4; k++) {
+				uint32x4_t x = vld1q_u32((const uint32_t *)(s + i + 4*k + p1));
+				uint32x4_t y = vld1q_u32((const uint32_t *)(s + i + 4*k + p2));
+				a[k] = vandq_u32(vceqq_u32(vorrq_u32(x, z1), v1), vceqq_u32(vorrq_u32(y, z2), v2));
+			}
+			width = 16;
+			if (ally_neon_any32(vorrq_u32(vorrq_u32(a[0], a[1]), vorrq_u32(a[2], a[3]))))
+				mask = rex_mask(a[0]) | (rex_mask(a[1]) << 4) | (rex_mask(a[2]) << 8) | (rex_mask(a[3]) << 12);
+		} else
+#elif defined(REX_VECTOR)
+		if (i + 16 <= last + 1) {
+			rex_vec v1 = rex_vdup(c1 | mask1), v2 = rex_vdup(c2 | mask2);
+			rex_vec z1 = rex_vdup(mask1), z2 = rex_vdup(mask2);
+			rex_vec a[4];
+			for (int k = 0; k < 4; k++) {
+				rex_vec x = rex_vload(s + i + 4*k + p1);
+				rex_vec y = rex_vload(s + i + 4*k + p2);
+				a[k] = rex_vand(rex_veq(rex_vor(x, z1), v1), rex_veq(rex_vor(y, z2), v2));
+			}
+			width = 16;
+			rex_vec any = rex_vor(rex_vor(a[0], a[1]), rex_vor(a[2], a[3]));
+			if (rex_vmask(any))
+				mask = rex_vmask(a[0]) | (rex_vmask(a[1]) << 4) | (rex_vmask(a[2]) << 8) | (rex_vmask(a[3]) << 12);
+		} else
+#endif
+		{
+			mask = ((s[i+p1] | mask1) == (c1 | mask1) && (s[i+p2] | mask2) == (c2 | mask2));
+		}
+		while (mask) {
+			i64 at = i + __builtin_ctz(mask);
+			int ok = 1;
+			if (!fold) {
+				for (i64 j = 0; j < len; j++) if (s[at+j] != (c32)c[2*j+1]) { ok = 0; break; }
+			} else {
+				for (i64 j = 0; j < len; j++) if (rex_fold(s[at+j]) != (c32)c[2*j+1]) { ok = 0; break; }
+			}
+			if (ok) {
+				m->caps[0] = at;
+				m->caps[1] = at + len;
+				return 1;
+			}
+			mask &= mask - 1;
+		}
+		i += width;
+	}
+	return 0;
+}
+
+// Next candidate after a delimiter atom.
+static i64 rex_delim_candidate (RexMatch *m, i64 start) {
+	const RexInfo *r = m->info;
+	while (start <= m->n) {
+		i64 d = m->delim_cache;
+		if (d < start + 1) {
+			d = rex_scan_one(m->s, start + 1, m->n, (c32)r->delim);
+			if (d < 0) return -1;
+			m->delim_cache = d;
+		}
+		i64 l = d;
+		while (l > start && rex_atom_match(m, r->delim_atom, m->s[l-1])) l--;
+		for (i64 k = l; k < d; k++) {
+			if (r->boundary && !rex_at_boundary(m, k)) continue;
+			return k;
+		}
+		start = d + 1;
+	}
+	return -1;
+}
+
+// Find a match at or after from.
+static int rex_find_from (RexMatch *m, i64 from) {
+	if (m->limited || !m->caps || !m->prog) return 0;
+	if (from < 0) from = 0;
+	const RexInfo *r = m->info;
+	if (r->literal) return rex_literal_find(m, from);
+	for (i64 start = from; start <= m->n; start++) {
+		if (m->limited) return 0;
+		if (r->delimited && !r->anchored) start = rex_delim_candidate(m, start);
+		else start = rex_candidate(m, start);
+		if (start < 0) return 0;
+		if (rex_try_at(m, start)) return 1;
+	}
+	return 0;
+}
+
+// Search a subject and leave captures on the match.
+static int rex_search (p64 rex, const c32 *s, i64 n) {
+	RexMatch m;
+	rex_open(&m, rex, s, n);
+	int hit = rex_find_from(&m, 0);
+	rex_finish(&m);
+	return hit;
+}
+
+
+// Characters of a string value, and their count.
+static s32 typ_units (i64 v, i64 *n);
+
+// rex.test(subject): true when the pattern matches.
+i64 typ_rex_test (i64 arc, p64 arv) {
+	if (arc < 2 || !rex_data(arv[0]) || !any_is_str(arv[1])) return IS_NIL;
+	i64 n;
+	s32 h = typ_units(arv[1], &n);
+	return var_to_any(rex_search(rex_data(arv[0]), h, n));
 }
 
 // type helper methods: str.name(...) compiles to a direct call of typ_str_name(arc, arv), and each
@@ -5314,6 +8038,7 @@ static int typ_index (i64 arc, p64 arv, i64 at, i64 fallback, i64 *out) {
 	return 1;
 }
 
+// Adds n to a negative i, then clamps the result into [0, n].
 static i64 typ_clamp (i64 i, i64 n) {
 	if (i < 0) i += n;
 	return i < 0 ? 0 : i > n ? n : i;
@@ -5401,6 +8126,7 @@ static int typ_space (c32 c) {
 		c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF;
 }
 
+// Trims whitespace from the start and/or end of a string argument.
 static i64 typ_trim (i64 arc, p64 arv, int start, int end) {
 	if (arc < 1 || !any_is_str(arv[0])) return IS_NIL;
 	p64 obj = str_obj(arv[0]);
@@ -5421,6 +8147,7 @@ i64 typ_str_trim (i64 arc, p64 arv) { return typ_trim(arc, arv, 1, 1); }
 
 // str.trimStart(s) and str.trimEnd(s): one side only
 i64 typ_str_trimStart (i64 arc, p64 arv) { return typ_trim(arc, arv, 1, 0); }
+// str.trimEnd(s): removes trailing whitespace.
 i64 typ_str_trimEnd (i64 arc, p64 arv) { return typ_trim(arc, arv, 0, 1); }
 
 // the string helpers below share these pieces
@@ -5446,8 +8173,9 @@ static i64 typ_find (s32 h, i64 n, s32 k, i64 m, i64 from) {
 	return -1;
 }
 
+// Appends n characters from src to b.
 static void typ_put (sbuf *b, s32 src, i64 n) {
-	for (i64 i = 0; i < n; i++) sb_push(b, src[i]);
+	sb_copy(b, src, n);
 }
 
 // finishes a buffer into a string value and frees it
@@ -5589,12 +8317,259 @@ static i64 typ_split (s32 h, i64 n, s32 k, i64 m, i64 limit, p64 out) {
 	return count;
 }
 
+// str.search(s, pattern): start index of the first match, or -1; g does not change the start
+i64 typ_str_search (i64 arc, p64 arv) {
+	if (arc < 2 || !any_is_str(arv[0]) || !rex_data(arv[1])) return IS_NIL;
+	i64 n;
+	s32 h = typ_units(arv[0], &n);
+	RexMatch m;
+	rex_open(&m, rex_data(arv[1]), h, n);
+	i64 at = rex_find_from(&m, 0) ? m.caps[0] : -1;
+	rex_finish(&m);
+	return any_to_dec(at, 0);
+}
+
+typedef struct {
+	p64 arr;
+	p64 mem;
+	i64 len;
+	i64 cap;
+} RexArray;
+
+// Append a value to a split or match array.
+static inline __attribute__((always_inline)) void rex_arr_push (RexArray *out, i64 value) {
+	if (__builtin_expect(out->len >= out->cap, 0)) {
+		i64 next = out->cap ? out->cap * 2 : 8;
+		p64 grown = new_to_get(next, sizeof(i64));
+		if (out->len) memcpy(grown, out->mem, (size_t)out->len * sizeof(i64));
+		mem_to_set(out->arr, grown);
+		out->mem = grown;
+		out->cap = ((p64)grown)[-2] / (i64)sizeof(i64);
+	}
+	out->mem[out->len++] = value;
+	len_to_set(out->arr, out->len);
+}
+
+// Capture index as a string, or null when it did not participate.
+static i64 rex_capture (RexMatch *m, i64 index) {
+	i64 a = m->caps[index * 2], b = m->caps[index * 2 + 1];
+	if (a < 0 || b < 0) return IS_NIL;
+	return mkstr(m->s + a, b - a);
+}
+
+// ECMA-262 @@split for a regex separator: sticky match from each UTF-16 index, insert captures
+static i64 rex_split (i64 subject, i64 needle, i64 limit) {
+	i64 n;
+	s32 h = typ_units(subject, &n);
+	if (limit == 0) return mem_to_any(mkarr_obj(0));
+	RexMatch m;
+	rex_open(&m, rex_data(needle), h, n);
+	p64 arr = mkarr_obj(0);
+	RexArray out = {arr, mem_to_get(arr, p64), 0, 0};
+	if (out.mem) out.cap = heap_size(out.mem) / (i64)sizeof(i64);
+	i64 count = 0;
+	if (n == 0) {
+		if (!rex_try_at(&m, 0)) rex_arr_push(&out, mkstr(h, 0));
+		rex_finish(&m);
+		return mem_to_any(arr);
+	}
+	const RexInfo *r = m.info;
+	i64 p = 0, q = 0;
+	while (q < n && count < limit) {
+		if (m.limited) break;
+		if (r->delimited && !r->anchored) q = rex_delim_candidate(&m, q);
+		else q = rex_candidate(&m, q);
+		if (q < 0 || q >= n) break;
+		if (!rex_try_at(&m, q)) {
+			q++;
+			continue;
+		}
+		i64 e = m.caps[1];
+		if (e > n) e = n;
+		if (e == p) {
+			q++;
+			continue;
+		}
+		rex_arr_push(&out, mkstr(h + p, q - p));
+		count++;
+		if (count == limit) {
+			rex_finish(&m);
+			return mem_to_any(arr);
+		}
+		p = e;
+		for (i64 i = 1; i <= m.ncap; i++) {
+			rex_arr_push(&out, rex_capture(&m, i));
+			count++;
+			if (count == limit) {
+				rex_finish(&m);
+				return mem_to_any(arr);
+			}
+		}
+		q = p;
+	}
+	if (!m.limited && count < limit) rex_arr_push(&out, mkstr(h + p, n - p));
+	rex_finish(&m);
+	return mem_to_any(arr);
+}
+
+enum { RS_LITERAL = 0, RS_MATCH = -1, RS_PREFIX = -2, RS_SUFFIX = -3 };
+
+// A replacement template piece. Positive kinds are capture groups.
+typedef struct {
+	i64 kind;
+	i64 from;
+	i64 len;
+} RexSubst;
+
+// Record a literal span of a replacement string.
+static inline void rex_subst_literal (RexSubst *parts, i64 *count, i64 from, i64 len) {
+	if (*count) {
+		RexSubst *prev = &parts[*count - 1];
+		if (prev->kind == RS_LITERAL && prev->from + prev->len == from) {
+			prev->len += len;
+			return;
+		}
+	}
+	parts[*count] = (RexSubst){RS_LITERAL, from, len};
+	(*count)++;
+}
+
+// ECMA-262 GetSubstitution for $$, $&, $`, $', and $n; $< is copied because named captures are deferred
+static i64 rex_parse_subst (RexSubst *parts, const c32 *w, i64 wn, i64 ncap) {
+	i64 i = 0, count = 0;
+	while (i < wn) {
+		if (w[i] != '$' || i + 1 >= wn) {
+			i64 from = i++;
+			while (i < wn && (w[i] != '$' || i + 1 >= wn)) i++;
+			rex_subst_literal(parts, &count, from, i - from);
+			continue;
+		}
+		c32 next = w[i + 1];
+		i64 kind = 1;
+		if (next == '$') {
+			rex_subst_literal(parts, &count, i, 1);
+			i += 2;
+			continue;
+		} else if (next == '`') kind = RS_PREFIX;
+		else if (next == '&') kind = RS_MATCH;
+		else if (next == '\'') kind = RS_SUFFIX;
+		else if (next >= '0' && next <= '9') {
+			i64 digits = 1;
+			i64 index = next - '0';
+			if (i + 2 < wn && w[i + 2] >= '0' && w[i + 2] <= '9') {
+				digits = 2;
+				index = index * 10 + (w[i + 2] - '0');
+			}
+			if (index > ncap && digits == 2) {
+				digits = 1;
+				index = next - '0';
+			}
+			if (index >= 1 && index <= ncap) parts[count++] = (RexSubst){index, 0, 0};
+			else rex_subst_literal(parts, &count, i, 1 + digits);
+			i += 1 + digits;
+			continue;
+		} else if (next == '<') {
+			rex_subst_literal(parts, &count, i, 2);
+			i += 2;
+			continue;
+		} else {
+			rex_subst_literal(parts, &count, i, 1);
+			i += 1;
+			continue;
+		}
+		parts[count++] = (RexSubst){kind, 0, 0};
+		i += 2;
+	}
+	return count;
+}
+
+// Replacement output is written directly into the character buffer of the resulting string.
+static __attribute__((noinline)) void rex_out_grow (sbuf *b, p64 obj, i64 n) {
+	i64 need = b->len + n;
+	i64 cap = b->cap ? b->cap * 2 : 32;
+	while (cap < need) cap *= 2;
+	c32 *data = (c32 *)new_to_get(cap + 1, sizeof(c32));
+	if (b->len) memcpy(data, b->data, (size_t)b->len * sizeof(c32));
+	mem_to_set(obj, data);
+	b->data = data;
+	b->cap = ((p64)data)[-2] / (i64)sizeof(c32) - 1;
+}
+
+// Append units to a replacement buffer.
+static inline __attribute__((always_inline)) void rex_out_copy (sbuf *b, p64 obj, const c32 *src, i64 n) {
+	if (__builtin_expect(b->cap - b->len < n, 0)) rex_out_grow(b, obj, n);
+	c32 *d = b->data + b->len;
+	if (n <= 8) {
+		for (i64 i = 0; i < n; i++) d[i] = src[i];
+	} else memcpy(d, src, (size_t)n * sizeof(c32));
+	b->len += n;
+}
+
+// replace or replaceAll with a regex needle.
+static i64 rex_replace (i64 subject, i64 needle, i64 replacement, int all) {
+	i64 n, wn;
+	s32 h = typ_units(subject, &n);
+	s32 w = typ_units(replacement, &wn);
+	RexMatch m;
+	rex_open(&m, rex_data(needle), h, n);
+	int global = all || (m.flags & REX_FLAG_G);
+	RexSubst local[16];
+	RexSubst *parts = local;
+	i64 nparts = 0;
+	p64 obj = NULL;
+	sbuf b = {0};
+	i64 last = 0, from = 0;
+	for (;;) {
+		if (!rex_find_from(&m, from)) break;
+		if (!obj) {
+			if (wn > 16) {
+				parts = malloc((size_t)wn * sizeof(RexSubst));
+				if (!parts) ally_fail("out of memory");
+			}
+			nparts = rex_parse_subst(parts, w, wn, m.ncap);
+			obj = new_to_get(4, sizeof(i64));
+			fun_to_set(obj, &fun_of_str);
+			rex_out_grow(&b, obj, n + wn);
+		}
+		i64 start = m.caps[0], end = m.caps[1];
+		rex_out_copy(&b, obj, h + last, start - last);
+		for (i64 k = 0; k < nparts; k++) {
+			i64 kind = parts[k].kind;
+			if (kind == RS_LITERAL) rex_out_copy(&b, obj, w + parts[k].from, parts[k].len);
+			else if (kind > 0) {
+				i64 a = m.caps[kind * 2], z = m.caps[kind * 2 + 1];
+				if (a >= 0 && z >= 0) rex_out_copy(&b, obj, h + a, z - a);
+			} else if (kind == RS_MATCH) rex_out_copy(&b, obj, h + start, end - start);
+			else if (kind == RS_PREFIX) rex_out_copy(&b, obj, h, start);
+			else rex_out_copy(&b, obj, h + end, n - end);
+		}
+		last = end;
+		if (!global) break;
+		if (start == end) {
+			from = end + 1;
+			if (from > n) break;
+		} else from = end;
+	}
+	if (parts != local) free(parts);
+	if (!obj) {
+		rex_finish(&m);
+		return mkstr(h, n);
+	}
+	rex_out_copy(&b, obj, h + last, n - last);
+	rex_finish(&m);
+	b.data[b.len] = 0;
+	((p64)b.data)[-1] = b.len * (i64)sizeof(c32);
+	len_to_set(obj, b.len);
+	return str_to_any(obj);
+}
+
 // str.split(s, sep, limit): the pieces of s between sep; with no string sep the whole string is one piece
 i64 typ_str_split (i64 arc, p64 arv) {
 	i64 n, limit;
 	if (arc < 1 || !any_is_str(arv[0]) || !typ_index(arc, arv, 2, 4294967295LL, &limit)) return IS_NIL;
 	limit = (i64)(uint32_t)limit;
 	s32 h = typ_units(arv[0], &n);
+	if (arc >= 2 && rex_data(arv[1])) return rex_split(arv[0], arv[1], limit);
 	if (arc < 2 || !any_is_str(arv[1])) {
 		p64 one = mkarr_obj(limit > 0 ? 1 : 0);
 		if (limit > 0) mem_to_get(one, p64)[0] = mkstr(h, n);
@@ -5611,6 +8586,10 @@ i64 typ_str_split (i64 arc, p64 arv) {
 // str.replace(s, needle, with): replaces the first occurrence of needle; s unchanged when absent
 i64 typ_str_replace (i64 arc, p64 arv) {
 	i64 n, m, wn;
+	if (arc >= 2 && any_is_str(arv[0]) && rex_data(arv[1])) {
+		if (arc < 3 || !any_is_str(arv[2])) return IS_NIL;
+		return rex_replace(arv[0], arv[1], arv[2], 0);
+	}
 	if (arc < 3 || !any_is_str(arv[0]) || !any_is_str(arv[1]) || !any_is_str(arv[2])) return IS_NIL;
 	s32 h = typ_units(arv[0], &n);
 	s32 k = typ_units(arv[1], &m);
@@ -5627,6 +8606,10 @@ i64 typ_str_replace (i64 arc, p64 arv) {
 // str.replaceAll(s, needle, with): replaces every occurrence; an empty needle goes between every character
 i64 typ_str_replaceAll (i64 arc, p64 arv) {
 	i64 n, m, wn;
+	if (arc >= 2 && any_is_str(arv[0]) && rex_data(arv[1])) {
+		if (arc < 3 || !any_is_str(arv[2])) return IS_NIL;
+		return rex_replace(arv[0], arv[1], arv[2], 1);
+	}
 	if (arc < 3 || !any_is_str(arv[0]) || !any_is_str(arv[1]) || !any_is_str(arv[2])) return IS_NIL;
 	s32 h = typ_units(arv[0], &n);
 	s32 k = typ_units(arv[1], &m);
@@ -5690,6 +8673,7 @@ static c32 typ_lower (c32 c) {
 	return c;
 }
 
+// Uppercases one character for Latin-1, Latin Extended-A, Greek, and Cyrillic; others stay unchanged.
 static c32 typ_upper (c32 c) {
 	if (c >= 'a' && c <= 'z') return c - 32;
 	if (c < 0x80) return c;
@@ -5710,6 +8694,7 @@ static c32 typ_upper (c32 c) {
 	return c;
 }
 
+// Maps each character of a string argument to upper or lower case.
 static i64 typ_map (i64 arc, p64 arv, int upper) {
 	i64 n;
 	if (arc < 1 || !any_is_str(arv[0])) return IS_NIL;
@@ -5728,8 +8713,11 @@ static i64 typ_map (i64 arc, p64 arv, int upper) {
 
 // str.toLowerCase(s), str.toUpperCase(s) and their locale variants (the same mapping for every locale)
 i64 typ_str_toLowerCase (i64 arc, p64 arv) { return typ_map(arc, arv, 0); }
+// str.toUpperCase(s): uppercase mapping; null when s is not a string.
 i64 typ_str_toUpperCase (i64 arc, p64 arv) { return typ_map(arc, arv, 1); }
+// str.toLocaleLowerCase(s): same mapping as toLowerCase.
 i64 typ_str_toLocaleLowerCase (i64 arc, p64 arv) { return typ_map(arc, arv, 0); }
+// str.toLocaleUpperCase(s): same mapping as toUpperCase.
 i64 typ_str_toLocaleUpperCase (i64 arc, p64 arv) { return typ_map(arc, arv, 1); }
 
 // str.padStart(s, length, fill = " ") and str.padEnd(s, length, fill = " ")
@@ -5754,7 +8742,9 @@ static i64 typ_pad (i64 arc, p64 arv, int start) {
 	return typ_done(&b);
 }
 
+// str.padStart(s, length, fill = " "): pads on the left to length.
 i64 typ_str_padStart (i64 arc, p64 arv) { return typ_pad(arc, arv, 1); }
+// str.padEnd(s, length, fill = " "): pads on the right to length.
 i64 typ_str_padEnd (i64 arc, p64 arv) { return typ_pad(arc, arv, 0); }
 
 // str.repeat(s, count): s joined with itself count times; null when count is negative or too large
@@ -5818,6 +8808,7 @@ i64 typ_str_toString (i64 arc, p64 arv) {
 	return arv[0];
 }
 
+// str.valueOf(s): s itself.
 i64 typ_str_valueOf (i64 arc, p64 arv) { return typ_str_toString(arc, arv); }
 
 // str.isWellFormed(s): true when no surrogate is unpaired
@@ -5867,13 +8858,21 @@ i64 typ_str_toWellFormed (i64 arc, p64 arv) {
 // There are no infinities; overflow produces nan (null). Rounding is half-away-from-zero.
 
 // the static properties: DEC64's own limits
+// Number.EPSILON: 10^-16.
 i64 typ_num_EPSILON (i64 arc, p64 arv) { (void)arc; (void)arv; return dec_pack(1, -16); }
+// Number.MAX_SAFE_INTEGER: DEC64's largest coefficient.
 i64 typ_num_MAX_SAFE_INTEGER (i64 arc, p64 arv) { (void)arc; (void)arv; return dec_pack(DEC_HI, 0); }
+// Number.MIN_SAFE_INTEGER: DEC64's smallest coefficient.
 i64 typ_num_MIN_SAFE_INTEGER (i64 arc, p64 arv) { (void)arc; (void)arv; return dec_pack(DEC_LO, 0); }
+// Number.MAX_VALUE: largest finite DEC64 value.
 i64 typ_num_MAX_VALUE (i64 arc, p64 arv) { (void)arc; (void)arv; return dec_pack(DEC_HI, 127); }
+// Number.MIN_VALUE: smallest positive DEC64 value.
 i64 typ_num_MIN_VALUE (i64 arc, p64 arv) { (void)arc; (void)arv; return dec_pack(1, -127); }
+// Number.NaN: null, DEC64's nan.
 i64 typ_num_NaN (i64 arc, p64 arv) { (void)arc; (void)arv; return IS_NIL; }
+// Number.POSITIVE_INFINITY: null, because DEC64 has no infinities.
 i64 typ_num_POSITIVE_INFINITY (i64 arc, p64 arv) { (void)arc; (void)arv; return IS_NIL; }
+// Number.NEGATIVE_INFINITY: null, because DEC64 has no infinities.
 i64 typ_num_NEGATIVE_INFINITY (i64 arc, p64 arv) { (void)arc; (void)arv; return IS_NIL; }
 
 // Number.isNaN: only the nan value itself (null), so a string is not nan
@@ -5882,6 +8881,7 @@ i64 typ_num_isNaN (i64 arc, p64 arv) { return var_to_any(arc >= 1 && any_is_nil(
 // Number.isFinite: any DEC64 number (there are no infinities)
 i64 typ_num_isFinite (i64 arc, p64 arv) { return var_to_any(arc >= 1 && !any_is_nan(arv[0])); }
 
+// True when v is a number whose value is an integer.
 static int typ_integer (i64 v) {
 	if (any_is_nan(v)) return 0;
 	__int128 c = dec_c(v);
@@ -5891,6 +8891,7 @@ static int typ_integer (i64 v) {
 	return e >= 0;
 }
 
+// Number.isInteger: true when the argument is an integer number.
 i64 typ_num_isInteger (i64 arc, p64 arv) { return var_to_any(arc >= 1 && typ_integer(arv[0])); }
 
 // true when v is an exact integer in DEC64's 56-bit signed coefficient range [-2^55, 2^55 - 1]
@@ -5961,6 +8962,7 @@ i64 typ_num_parseFloat (i64 arc, p64 arv) {
 	return dec_pack(neg ? -c : c, e);
 }
 
+// Digit value of c in bases up to 36, or 99 when c is not a digit.
 static int typ_digit (c32 c) {
 	if (c >= '0' && c <= '9') return c - '0';
 	if (c >= 'a' && c <= 'z') return c - 'a' + 10;
@@ -6005,6 +9007,7 @@ i64 typ_num_parseInt (i64 arc, p64 arv) {
 	return dec_pack(neg ? -v : v, 0);
 }
 
+// Number.valueOf: the number argument itself, or null.
 i64 typ_num_valueOf (i64 arc, p64 arv) {
 	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
 	return arv[0];
@@ -6077,8 +9080,10 @@ static i64 typ_exp_build (int neg, const char *m, i64 ex, int n) {
 	return typ_done(&b);
 }
 
+// Prototype of Number.toString.
 i64 typ_num_toString (i64 arc, p64 arv);
 
+// Number.toExponential: exponential text, optionally with a fraction-digit count.
 i64 typ_num_toExponential (i64 arc, p64 arv) {
 	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
 	char m[128];
@@ -6133,6 +9138,7 @@ static void typ_dec_fixed (i64 v, int digits, sbuf *b) {
 	}
 }
 
+// Number.toFixed: fixed-point text; a float uses printf, a large exponent uses exponential form.
 i64 typ_num_toFixed (i64 arc, p64 arv) {
 	if (arc < 1) return IS_NIL;
 	if (any_is_flt(arv[0])) {
@@ -6158,6 +9164,7 @@ i64 typ_num_toFixed (i64 arc, p64 arv) {
 	return typ_done(&b);
 }
 
+// Writes v in fixed-point with digits fractional places into out; false if it does not fit.
 static int cf_fixed_text (i64 v, int digits, char *out, size_t cap) {
 	if (any_is_nan(v) || digits < 0 || digits > 12) return 0;
 	sbuf b = {0};
@@ -6167,6 +9174,74 @@ static int cf_fixed_text (i64 v, int digits, char *out, size_t cap) {
 	out[b.len] = 0;
 	free(b.data);
 	return 1;
+}
+
+// Speculative output of a certified program that also prints logs or clock readings.
+// Nothing is written until the whole certified attempt succeeds.
+static int cf_capture = 0;
+static char *cf_out = NULL;
+static size_t cf_out_len = 0, cf_out_cap = 0;
+static i64 cf_clock_values[32];
+
+// Appends len bytes to the capture buffer, growing it when needed.
+static void cf_capture_add (const char *data, size_t len) {
+	if (cf_out_len + len > cf_out_cap) {
+		size_t cap = cf_out_cap ? cf_out_cap * 2 : 256;
+		while (cap < cf_out_len + len) cap *= 2;
+		char *next = realloc(cf_out, cap);
+		if (!next) { fprintf(stderr, "ally: out of memory\n"); exit(1); }
+		cf_out = next;
+		cf_out_cap = cap;
+	}
+	memcpy(cf_out + cf_out_len, data, len);
+	cf_out_len += len;
+}
+
+// Starts capturing printed output and clears the saved clock readings.
+void cf_capture_begin (void) {
+	cf_capture = 1;
+	cf_out_len = 0;
+	for (int i = 0; i < 32; i++) cf_clock_values[i] = nil_to_any(0);
+}
+
+// If success, writes the captured output to stdout, then ends capture.
+void cf_capture_end (int success) {
+	if (success && cf_out_len) fwrite(cf_out, 1, cf_out_len, stdout);
+	free(cf_out);
+	cf_out = NULL;
+	cf_out_len = cf_out_cap = 0;
+	cf_capture = 0;
+}
+
+// Wall-clock milliseconds when wall is set, otherwise monotonic performance milliseconds.
+i64 cf_clock_now (int wall) {
+	if (wall) {
+		mod_date();
+		return date_now(0, NULL, NULL);
+	}
+	mod_performance();
+	return performance_now(0, NULL, NULL);
+}
+
+// Saved clock reading at index.
+i64 cf_clock_get (int index) { return cf_clock_values[index]; }
+// Stores a clock reading at index.
+void cf_clock_set (int index, i64 value) { cf_clock_values[index] = value; }
+
+// Appends the printed arguments and a newline to the capture buffer.
+void cf_capture_print (i64 argc, p64 argv) {
+	for (i64 i = 0; i < argc; i++) {
+		if (i) cf_capture_add(" ", 1);
+		sbuf b = {0};
+		sb_value(&b, argv[i]);
+		char *buf = malloc((size_t)b.len * 4 + 1);
+		if (!buf) { fprintf(stderr, "ally: out of memory\n"); exit(1); }
+		size_t len = units_to_utf8(b.data, b.len, buf);
+		cf_capture_add(buf, len);
+		free(buf);
+		free(b.data);
+	}
+	cf_capture_add("\n", 1);
 }
 
 // Outward decimal bounds of a float interval, then Ally's decimal toFixed on both ends.
@@ -6181,11 +9256,17 @@ int cf_fixed_print (f64 lo, f64 hi, int digits) {
 	if (!cf_fixed_text(f64_to_dec(hi), digits, b, sizeof b)) return 0;
 	if (strcmp(a, b)) return 0;
 	// the decimal result lies in the interval, and both ends print the same Ally text
+	if (cf_capture) {
+		cf_capture_add(a, strlen(a));
+		cf_capture_add("\n", 1);
+		return 1;
+	}
 	fputs(a, stdout);
 	fputc('\n', stdout);
 	return 1;
 }
 
+// Number.toPrecision: p significant digits, switching to exponential form when needed.
 i64 typ_num_toPrecision (i64 arc, p64 arv) {
 	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
 	if (arc < 2 || any_is_nil(arv[1])) return typ_num_toString(1, arv);
@@ -6296,6 +9377,7 @@ i64 typ_num_toString (i64 arc, p64 arv) {
 	return typ_radix_text(arv[0], (int)radix);
 }
 
+// Formats the number argument in scientific or engineering mode.
 static i64 typ_num_mode (i64 arc, p64 arv, int mode) {
 	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
 	numfmt f = num_plain;
@@ -6412,6 +9494,7 @@ i64 typ_num_toLocaleString (i64 arc, p64 arv) {
 // pure-call memo: one growable dense table per function id, keyed by whole-number arguments
 MemoTab memo_tabs[MEMO_FIDS];
 
+// True when v is a whole number in 0..MEMO_CAP-1; stores that integer in *out.
 static int memo_index (i64 v, i64 *out) {
 	if ((v & 0xFF) != 0) return 0;
 	i64 c = v >> 8;
@@ -6420,6 +9503,7 @@ static int memo_index (i64 v, i64 *out) {
 	return 1;
 }
 
+// Grows t so indexes below need fit; false when that would pass MEMO_CAP or allocation fails.
 static int memo_grow (MemoTab *t, i64 need, i64 arity) {
 	if (need <= t->dim && t->val) return 1;
 	i64 dim = t->dim ? t->dim : 8;
@@ -6462,6 +9546,7 @@ static int memo_grow (MemoTab *t, i64 need, i64 arity) {
 	return 1;
 }
 
+// Online CPU count, clamped to 1..8, cached after the first call.
 int ally_threads (void) {
 	static int n;
 	if (!n) {
@@ -6477,12 +9562,14 @@ typedef struct {
 	void *ctx;
 } AllyPar;
 
+// Runs one parallel-for slice.
 static void *ally_par_worker (void *arg) {
 	AllyPar *job = arg;
 	job->fn(job->i0, job->i1, job->ctx);
 	return NULL;
 }
 
+// Runs fn over [0, n), splitting across threads when n is at least 64 and more than one thread is available.
 void ally_parallel_for (i64 n, void (*fn)(i64, i64, void *), void *ctx) {
 	int threads = ally_threads();
 	if (n < 64 || threads < 2) {
@@ -6503,6 +9590,7 @@ void ally_parallel_for (i64 n, void (*fn)(i64, i64, void *), void *ctx) {
 	for (int t = 0; t + 1 < threads; t++) pthread_join(th[t], NULL);
 }
 
+// Stores value in the memo table of fid at whole-number keys a and, for arity 2, b.
 void memo_save (i64 fid, i64 a, i64 b, i64 arity, i64 value) {
 	i64 ia, ib = 0;
 	if (fid < 0 || fid >= MEMO_FIDS || (arity != 1 && arity != 2) || !memo_index(a, &ia)) return;

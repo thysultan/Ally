@@ -1,6 +1,9 @@
 // the same program with the body state and intermediates as flt (64-bit floats) and the counters as int (64-bit integers)
 import sys as {console}
 import math as math
+import performance as performance
+
+dec benchStart = performance.now()
 
 flt PI = 3.141592653589793
 flt SOLAR_MASS = 4 * PI * PI
@@ -93,3 +96,5 @@ fun main {
 }
 
 main()
+
+console.print('clbg-elapsed-ms', performance.now() - benchStart)

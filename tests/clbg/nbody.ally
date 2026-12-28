@@ -1,5 +1,8 @@
 import sys as {console}
 import math as math
+import performance as performance
+
+dec benchStart = performance.now()
 
 dec PI = 3.141592653589793
 dec SOLAR_MASS = 4 * PI * PI
@@ -92,3 +95,5 @@ fun main {
 }
 
 main()
+
+console.print('clbg-elapsed-ms', performance.now() - benchStart)

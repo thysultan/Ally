@@ -1,4 +1,7 @@
 import sys as {console}
+import performance as performance
+
+dec benchStart = performance.now()
 
 // below the standard depth of 21: Ally never frees memory, so larger trees exhaust it
 dec N = 14
@@ -24,3 +27,5 @@ for dec depth = 4, depth <= maxDepth, depth += 2 {
 	console.print(iterations + '\t trees of depth ' + depth + '\t check: ' + sum)
 }
 console.print('long lived tree of depth ' + maxDepth + '\t check: ' + check(longLived))
+
+console.print('clbg-elapsed-ms', performance.now() - benchStart)

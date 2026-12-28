@@ -43,6 +43,7 @@ extern char **environ;
 
 /* ------------------------------------------------------------------ strings and paths */
 
+/* Concatenate two C strings into a new arena string. */
 static char *cat (const char *a, const char *b) {
 	size_t la = strlen(a);
 	char *out = arena_alloc(ally_arena, la + strlen(b) + 1);
@@ -61,11 +62,13 @@ static char *utf8_of (Text *text) {
 	return out;
 }
 
+/* Whether path exists, as a file or otherwise. */
 static int exists (const char *path) {
 	struct stat info;
 	return stat(path, &info) == 0;
 }
 
+/* Whether path names a regular file. */
 static int is_file (const char *path) {
 	struct stat info;
 	return stat(path, &info) == 0 && S_ISREG(info.st_mode);
@@ -116,6 +119,7 @@ static char *dirname_of (const char *path) {
 	return out;
 }
 
+/* The current working directory as an arena string. Exits if getcwd fails. */
 static char *cwd_path (void) {
 	char buffer[PATH_MAX];
 	if (!getcwd(buffer, sizeof buffer)) ally_fail();
@@ -176,6 +180,7 @@ static char *stem_of (const char *name) {
 
 /* ------------------------------------------------------------------ files */
 
+/* Read a whole file into the arena. Returns 0 when the file cannot be opened. */
 static int read_file (const char *path, unsigned char **bytes, size_t *count) {
 	FILE *file = fopen(path, "rb");
 	if (!file) return 0;
@@ -202,16 +207,20 @@ static Text read_source (const char *path) {
 	return text_trim(raw);
 }
 
+/* Whether name is an http or https URL. */
 static int name_is_url (const char *name) {
 	return strncmp(name, "http://", 7) == 0 || strncmp(name, "https://", 8) == 0;
 }
 
+/* Whether path ends with .ally. */
 static int path_ends_ally (const char *path) {
 	size_t length = strlen(path);
 	return length >= 5 && strcmp(path + length - 5, ".ally") == 0;
 }
 
+/* Load a local module from the filesystem. */
 static Loaded load_file_module (const char *name, Text *from);
+/* Load a module from an http(s) URL, or resolve a relative spec against a URL importer. */
 static Loaded load_url_module (const char *name, Text *from);
 
 /* the loader for imports: URL specifiers fetch, local files keep the filesystem rules */
@@ -253,6 +262,7 @@ static FetchMemo *fetch_memo = NULL;
 static size_t fetch_memo_count = 0;
 static size_t fetch_memo_cap = 0;
 
+/* Lowercase ASCII letters in place. */
 static void ascii_lower (char *text) {
 	for (; *text; text++) *text = (char)tolower((unsigned char)*text);
 }
@@ -324,6 +334,7 @@ static char *url_canonical (const char *input, int *https_out) {
 	return out;
 }
 
+/* Look up a previously fetched canonical URL. Returns 1 and fills the body and final URL on a hit. */
 static int fetch_memo_get (const char *url, unsigned char **body, size_t *length, char **final) {
 	for (size_t i = 0; i < fetch_memo_count; i++) {
 		if (strcmp(fetch_memo[i].url, url) == 0) {
@@ -336,6 +347,7 @@ static int fetch_memo_get (const char *url, unsigned char **body, size_t *length
 	return 0;
 }
 
+/* Remember a fetched body and its canonical final URL. */
 static void fetch_memo_put (const char *url, const char *final, unsigned char *body, size_t length) {
 	if (fetch_memo_count == fetch_memo_cap) {
 		fetch_memo_cap = fetch_memo_cap ? fetch_memo_cap * 2 : 8;
@@ -439,12 +451,14 @@ static size_t url_seen_cap = 0;
 static size_t url_bytes = 0;
 static double url_seconds = 0;
 
+/* Monotonic clock in seconds, used to cap URL import time. */
 static double now_seconds (void) {
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
+/* Whether this final URL has already been counted toward the import budget. */
 static int url_seen_has (const char *url) {
 	for (size_t i = 0; i < url_seen_count; i++) {
 		if (strcmp(url_seen[i], url) == 0) return 1;
@@ -452,6 +466,7 @@ static int url_seen_has (const char *url) {
 	return 0;
 }
 
+/* Count a newly imported URL module. Fails when the graph exceeds URL_MOD_CAP modules. */
 static void url_budget_module (const char *url) {
 	if (url_seen_has(url)) return;
 	if (url_seen_count >= URL_MOD_CAP) ally_error("ally: URL import graph is too large");
@@ -495,6 +510,7 @@ static char *url_remove_dots (const char *path) {
 	return out;
 }
 
+/* scheme://host[:port] of an http(s) URL, without path or query. */
 static char *url_origin (const char *base) {
 	const char *sep = strstr(base, "://");
 	if (!sep) return NULL;
@@ -511,6 +527,7 @@ static char *url_origin (const char *base) {
 	return out;
 }
 
+/* Directory path of an http(s) URL, ending in a slash. Query is dropped. */
 static char *url_base_path (const char *base) {
 	const char *sep = strstr(base, "://");
 	const char *rest = sep ? sep + 3 : base;
@@ -571,6 +588,7 @@ static char *url_resolve (const char *base, const char *ref) {
 	return q ? cat(out, q) : out;
 }
 
+/* Fetch a URL, reusing the memo, and charge the time and byte budgets. */
 static int fetch_url_budgeted (const char *url, unsigned char **body, size_t *length, char **final_url) {
 	if (url_seconds > URL_TIME_CAP) ally_error("ally: URL import graph timed out");
 	char *canon = url_canonical(url, NULL);
@@ -588,6 +606,7 @@ static int fetch_url_budgeted (const char *url, unsigned char **body, size_t *le
 	return ok;
 }
 
+/* Fetch a URL module. A relative spec is resolved against the importing URL. Retries with .ally. */
 static Loaded load_url_module (const char *name, Text *from) {
 	char *from_name = from ? utf8_of(from) : NULL;
 	int from_url = from_name && name_is_url(from_name);
@@ -705,6 +724,7 @@ static int run_cc_parallel (char **argvs[], size_t count, const char *log, const
 	return failed;
 }
 
+/* Modification time of path, or 0 when it cannot be stated. */
 static time_t modified (const char *path) {
 	struct stat info;
 	return stat(path, &info) == 0 ? info.st_mtime : 0;
@@ -722,7 +742,7 @@ typedef enum { RUNTIME_OBJECT, RUNTIME_LTO, RUNTIME_SHARED } RuntimeKind;
 #endif
 
 /* <root>/builds/obj/runtime.o (or runtime.lto.o, or the shared library), compiled from
- * <root>/etc/runtime.c with cc -O2 when missing or older than its sources.
+ * <root>/etc/runtime.c with cc -O2 when missing or older than runtime.c, runtime.h, or runtime-regex.h.
  * Builds run in parallel, so it is compiled under a private name and renamed into place. */
 static char *runtime_object (const char *root, const char *build, RuntimeKind kind) {
 	char *etc = cat(root, "/etc");
@@ -730,7 +750,7 @@ static char *runtime_object (const char *root, const char *build, RuntimeKind ki
 	const char *name = kind == RUNTIME_LTO ? "runtime.lto.o" : kind == RUNTIME_SHARED ? SHARED_RUNTIME : "runtime.o";
 	char *object = cat(build, cat("/obj/", name));
 	time_t built = modified(object);
-	if (built > modified(source) && built > modified(cat(etc, "/runtime.h"))) return object;
+	if (built > modified(source) && built > modified(cat(etc, "/runtime.h")) && built > modified(cat(etc, "/runtime-regex.h"))) return object;
 
 	mkdir(cat(build, "/obj"), 0777);
 	char pid[32];
@@ -763,6 +783,7 @@ static char *runtime_object (const char *root, const char *build, RuntimeKind ki
 	return object;
 }
 
+/* Write Text to path as UTF-8. Exits if the file cannot be opened. */
 static void write_text (const char *path, Text *text) {
 	unsigned char *out = NULL;
 	size_t out_count = text_to_utf8(ally_arena, *text, &out);
@@ -832,7 +853,7 @@ static int build_parts (const char *file, const char *build, const char *stem, c
 	return 0;
 }
 
-/* tcc to build with for --tcc: $ALLY_TCC, else the bundle make -C src tcc fetches into
+/* tcc to build with for --tcc: $ALLY_TCC, else the bundle make tcc fetches into
  * <root>/thirdparty/tcc, else tcc on the PATH, else NULL. *bundle is set for the bundle, whose
  * runtime, headers and libraries tcc is pointed at. */
 static char *find_tcc (const char *root, char **bundle) {
@@ -864,6 +885,7 @@ static uint64_t hash_units (uint64_t hash, const uint16_t *units, size_t count) 
 	return hash;
 }
 
+/* FNV-1a over the bytes of a C string, continuing hash. */
 static uint64_t hash_string (uint64_t hash, const char *s) {
 	for (; *s; s++) {
 		hash ^= (unsigned char)*s;
@@ -880,7 +902,7 @@ static char *build_key (Text *code, char **argv, const char *root, const char *r
 		hash = hash_string(hash, argv[i]);
 		hash = hash_string(hash, " ");
 	}
-	const char *inputs[] = {runtime, cat(root, "/etc/runtime.h"), cat(root, "/etc/cold.h"), cat(root, "/etc/hot.h")};
+	const char *inputs[] = {runtime, cat(root, "/etc/runtime.h"), cat(root, "/etc/runtime-noinline.h"), cat(root, "/etc/runtime-inline.h")};
 	for (size_t i = 0; i < sizeof inputs / sizeof *inputs; i++) {
 		char stamp[64];
 		snprintf(stamp, sizeof stamp, ":%lld", (long long)modified(inputs[i]));
@@ -899,6 +921,7 @@ static int build_current (const char *executable, const char *key_path, const ch
 	return length == strlen(key) && memcmp(saved, key, length) == 0;
 }
 
+/* Write the build key beside the executable. A failed write is ignored. */
 static void write_key (const char *key_path, const char *key) {
 	FILE *written = fopen(key_path, "wb");
 	if (!written) return;
@@ -923,7 +946,7 @@ static int build_program (const char *file, const char *name, const char *argv0,
 	mkdir(build, 0777);
 	char *bundle = NULL;
 	char *compiler = tcc ? find_tcc(root, &bundle) : NULL;
-	if (tcc && !compiler) fprintf(stderr, "ally: no tcc (make -C src tcc fetches one), building with cc %s\n", level);
+	if (tcc && !compiler) fprintf(stderr, "ally: no tcc (make tcc fetches one), building with cc %s\n", level);
 	char *object = runtime_object(root, build, compiler ? RUNTIME_SHARED : lto ? RUNTIME_LTO : RUNTIME_OBJECT);
 	if (!object) return 1;
 
@@ -992,10 +1015,12 @@ static int build_program (const char *file, const char *name, const char *argv0,
 
 /* ------------------------------------------------------------------ main */
 
+/* Print the command line usage. */
 static void usage (void) {
 	fprintf(stderr, "usage: ally [--emit] [--name <name>] [-O0|-O1|-O2|-O3|-Os] [--lto] [--tcc] [--parts <n>] [--rebuild] <file.ally>\n");
 }
 
+/* Parse flags, compile the given file, and either emit C or build the executable. */
 int main (int argc, char **argv) {
 	int emit = 0;
 	int lto = 0;

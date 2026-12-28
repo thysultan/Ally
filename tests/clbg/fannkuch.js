@@ -1,3 +1,5 @@
+const benchStart = performance.now()
+
 const N = 10
 
 const perm = [], perm1 = [], count = []
@@ -40,3 +42,5 @@ while (running) {
 }
 console.log(checksum)
 console.log('Pfannkuchen(' + N + ') = ' + maxFlips)
+
+console.log('clbg-elapsed-ms', performance.now() - benchStart)

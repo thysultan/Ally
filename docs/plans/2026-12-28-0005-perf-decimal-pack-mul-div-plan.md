@@ -19,6 +19,7 @@ execution: code
 - **Open blockers:** none.
 - **Execution profile:** characterization and measurement first. No production arithmetic change lands in this plan.
 - **Who finishes:** the investigation writes the verdict under `docs/`. Runtime sources stay unchanged unless a later plan is opened after a go.
+- **Later decision:** the result constraint was reopened after this plan. Fused multiply-divide and multiply-add are now emitted, and their printed results are accepted. This plan remains the record of the earlier result-preserving investigation.
 
 ---
 
@@ -262,7 +263,7 @@ Characterize results, then measure, then write the verdict. Do not start a produ
 - Timing uses the native `ally -O3 --lto` build, one discarded launch, and the best of the next three runs.
 - The verdict note records wall time, exclusive time shares, renamed copies, the programs that passed and failed, and whether the binary stayed on decimal arithmetic.
 - `npm test` still passes on the unchanged runtime.
-- Production sources under `etc/runtime.c`, `etc/runtime.h`, and `src/compiler.c` stay unchanged.
+- Production sources under `etc/runtime.c`, `etc/runtime.h`, and `src/compile.c` stay unchanged.
 
 ---
 

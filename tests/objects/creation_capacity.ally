@@ -1,0 +1,55 @@
+import sys as {console}
+
+def empty () {}
+def one (dec x) { var y = x + 1 }
+def many (dec a, dec b, dec c) {
+  var d = a + b + c
+  for int i = 0, i < 3, i++ { d += i }
+}
+def nested (dec a) {
+  var o = {v: a}
+}
+def dictclass (str k) { var d = {[k, 1], ['z', 2]} }
+def early (dec a) {
+  if a > 0 { return a }
+}
+def closure (dec a) {
+  var f = () { return a }
+}
+
+var g = {a: 1}
+g.b = 2
+g.c = 3
+console.print(g)
+
+fun run (str k) {
+  var r = {a: 1, b: 2}
+  r.extra = 3
+  r[k] = 4
+  r.a = 5
+  console.print(r)
+
+  var d = {}
+  d[k] = 10
+  d.y = 11
+  console.print(d)
+
+  var dict = {[k, 1], ['nested', {[k, 2], ['q', 3]}], [k, 9], ['only'], []}
+  console.print(dict)
+  var mixed = {a: 1, [k, 2], b: 3, ['c', 4]}
+  console.print(mixed)
+  var sp = {...mixed, z: 5, ...r}
+  console.print(sp)
+  var big = {a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10}
+  console.print({...big})
+
+  console.print(empty(), one(1), many(1, 2, 3), nested(4), dictclass(k), early(7), early(0))
+  var cl = closure(3)
+  console.print(cl.f())
+
+  var re = #/a\/b\\c\d+/gi
+  console.print(re.source, re.flags)
+  console.print(#//)
+  return 0
+}
+run('key')

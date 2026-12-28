@@ -8,16 +8,19 @@
 
 /* ------------------------------------------------------------------ helpers */
 
+/* Empty node list. */
 static NodeList *list0 (void) {
 	return nodes_new();
 }
 
+/* Node list of one child. */
 static NodeList *list1 (Node *a) {
 	NodeList *list = nodes_new();
 	nodes_push(list, a);
 	return list;
 }
 
+/* Node list of two children. */
 static NodeList *list2 (Node *a, Node *b) {
 	NodeList *list = nodes_new();
 	nodes_push(list, a);
@@ -25,6 +28,7 @@ static NodeList *list2 (Node *a, Node *b) {
 	return list;
 }
 
+/* Node list of three children. */
 static NodeList *list3 (Node *a, Node *b, Node *c) {
 	NodeList *list = nodes_new();
 	nodes_push(list, a);
@@ -33,6 +37,7 @@ static NodeList *list3 (Node *a, Node *b, Node *c) {
 	return list;
 }
 
+/* Text as a NUL-terminated UTF-8 string in the arena. */
 static char *utf8_text (Text *text) {
 	unsigned char *bytes = NULL;
 	size_t count = text_to_utf8(ally_arena, *text, &bytes);
@@ -42,17 +47,20 @@ static char *utf8_text (Text *text) {
 	return out;
 }
 
+/* Prefix a parser message with ally: and report it at a source position. */
 static void report_at (const char *message, long line, long column) {
 	char buffer[512];
 	snprintf(buffer, sizeof buffer, "ally: %s", message);
 	ally_error_at(buffer, line, column);
 }
 
+/* Report a parser message at a node, or at the lexer cursor when the node is missing. */
 static void report_node (const char *message, Node *node) {
 	if (node) report_at(message, node->line, node->column);
 	else report_at(message, state_line, state_column);
 }
 
+/* Report prefix plus a name at a node. */
 static void report_name_at (const char *prefix, Text *name, Node *at) {
 	char *tail = utf8_text(name);
 	size_t len = strlen(prefix) + strlen(tail) + 16;
@@ -69,6 +77,7 @@ static const char *date_members[] = {"now", NULL};
 static const char *performance_members[] = {"now", NULL};
 static const char *math_members[] = {"random", "abs", "ceil", "floor", "round", "sign", "trunc", "sqrt", "cbrt", "log", "cos", "cosh", "sin", "tan", "max", "min", "hypot", "acos", "acosh", "asin", "asinh", "atan", "atanh", "atan2", "clz32", "exp", "expm1", "fround", "imul", "log1p", "log2", "log10", "pow", "sinh", "tanh", "E", "LN10", "LN2", "LOG10E", "LOG2E", "PI", "SQRT1_2", "SQRT2", NULL};
 
+/* Members of a builtin module, or NULL when the name is not one. */
 static const char **module_members (Text *name) {
 	if (text_eq(name, "sys")) return sys_members;
 	if (text_eq(name, "net")) return net_members;
@@ -78,6 +87,7 @@ static const char **module_members (Text *name) {
 	return NULL;
 }
 
+/* Whether text equals one of the C strings in list. */
 static int text_in_list (const char **list, Text *text) {
 	for (size_t i = 0; list[i]; i++) {
 		if (text_eq(text, list[i])) return 1;
@@ -85,6 +95,7 @@ static int text_in_list (const char **list, Text *text) {
 	return 0;
 }
 
+/* Whether text begins with an ASCII prefix. */
 static int starts_with (Text *text, const char *prefix) {
 	size_t len = strlen(prefix);
 	if (text->length < len) return 0;
@@ -96,70 +107,119 @@ static int starts_with (Text *text, const char *prefix) {
 
 /* ------------------------------------------------------------------ forward declarations */
 
+/* Scan the next token into a node. */
 static Node *parse_node (void);
+/* Next node without consuming it. */
 static Node *parse_peek (void);
+/* Consume and return the next node. */
 static Node *parse_next (void);
+/* Put a node back so the next peek returns it. */
 static Node *parse_prev (Node *value);
+/* Dispatch a scanned character to a literal, group, or operator node. */
 static Node *parse_scan (double value);
+/* Number literal, with exact DEC64 coefficient and exponent when the spelling allows. */
 static Node *parse_number (double value, long start);
+/* Regex literal: pattern and flags as two strings on the node. */
+static Node *parse_regex (void);
+/* String or template pieces collected by the lexer. */
 static Node *parse_string (double props, TextList *child);
+/* Synthetic literal used as a default condition, such as while (true). */
 static Node *parse_variable (int64_t value);
+/* Template or interpolated string; a negative value continues the concatenation. */
 static Node *parse_template (double value, double props, TextList *child);
+/* Identifier, keyword, or type keyword from a hashed name. */
 static Node *parse_identity (double value, double props, double child);
+/* Operator token. */
 static Node *parse_operator (double value);
+/* Function literal: parameters and body. */
 static Node *parse_function (NodeList *child);
+/* Statement node. */
 static Node *parse_statement (int64_t value, int64_t props, NodeList *child);
+/* Control statement wrapped as a procedure. */
 static Node *parse_procedure (int64_t value, NodeList *child);
+/* Operator expression. */
 static Node *parse_operation (int64_t props, NodeList *child);
+/* Expression node. */
 static Node *parse_expression (int64_t value, int64_t props, NodeList *child);
+/* Continue a template as string concatenation. */
 static Node *parse_substrings (double value, Node *child);
+/* Block or function body. */
 static Node *parse_subroutine (int64_t value, int64_t props, NodeList *child);
+/* Sequence of nodes until a closer. */
 static Node *parse_collection (int64_t props);
+/* Stamp a literal with the surrounding type. */
 static Node *parse_literal (int64_t value, Node *child);
+/* Type keyword followed by a name, function, class, or initializer. */
 static Node *parse_typings (int64_t value, Node *child, Node *right, int64_t props);
+/* Function or class body written without parentheses: fun name a b { ... } or =>. */
 static Node *parse_bare_function (int64_t props);
+/* Arrow function after an assignment or parameter list. */
 static Node *parse_lambda (int64_t value, Node *child, Node *right, int64_t props);
+/* After '.', a name is an identifier even when it looks like a keyword. */
 static Node *parse_property (int64_t value, Node *child);
+/* <type>.<name>(args): a helper method of a type keyword. */
 static Node *parse_method (int64_t value, Node *child, int64_t props);
+/* Parse one child, then climb precedence. */
 static Node *parse_dispatch (int64_t value, Node *child, int64_t props);
+/* Route a node by token kind: literal, typing, keyword, operator, or identifier. */
 static Node *parse_children (int64_t value, Node *child, int64_t props);
+/* Precedence climbing: bind the next operator when it outranks the current one. */
 static Node *parse_priority (int64_t value, Node *child, Node *right, int64_t props);
+/* Collect comma-separated items into child. */
 static void parse_separate (Node *child, int64_t props);
+/* if, for, while, switch, try, import, and the other statement keywords. */
 static Node *parse_keywords (int64_t value, Node *child, Node *right, int64_t props);
+/* Fold a[i][j] into nested membership operations. */
 static Node *parse_indexation (Node *child, Node *right);
+/* Call expression: callee and argument list. */
 static Node *parse_invocation (Node *child, Node *right);
+/* Identifier followed by a call, index, or arrow body. */
 static Node *parse_identifier (int64_t value, Node *child, Node *right, int64_t props);
+/* Mark a binding target: name, rest, default, or destructuring pattern. */
 static Node *parse_identifiee (int64_t value, Node *child, Node *right, int64_t props);
+/* Mark every parameter in a list as a binding. */
 static void parse_parameters (int64_t value, Node *child, Node *right, int64_t props);
+/* Walk the tree, assign frames and slots, and resolve names. */
 static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count, int64_t state, Node *scope, NodeList *queue);
+/* Find a name on the verify stack and record its slot, frame, and constant flags. */
 static Node *parse_lookup (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count);
+/* Bind super to the enclosing class frame. */
 static Node *parse_super (Node *child, Node *frame);
+/* Export is only valid at module top level. */
 static void parse_export (Node *child, Node *frame);
+/* Load a module or builtin and bind its names. */
 static void parse_import (Node *child, Node *frame);
+/* Turn a builtin module name into a string literal typed as a builtin. */
 static Node *parse_specifier (Node *child);
+/* After verify: collect declarations, propagate aliases, then reject illegal writes. */
 static void parse_constants (Node *child);
 
 /* ------------------------------------------------------------------ scan */
 
+/* Scan the next token into a node. */
 static Node *parse_node (void) {
 	return parse_scan(lexer_char(0));
 }
 
+/* Next node without consuming it. */
 static Node *parse_peek (void) {
 	Node *next = lexer_next_get();
 	return next ? next : lexer_next_set(parse_node());
 }
 
+/* Consume and return the next node. */
 static Node *parse_next (void) {
 	Node *next = parse_peek();
 	lexer_next_set(NULL);
 	return next;
 }
 
+/* Put a node back so the next peek returns it. */
 static Node *parse_prev (Node *value) {
 	return lexer_next_set(value);
 }
 
+/* Dispatch a scanned character to a literal, group, or operator node. */
 static Node *parse_scan (double value) {
 	switch ((int)value) {
 		case 93: case 125: case 41: case 0:
@@ -184,6 +244,10 @@ static Node *parse_scan (double value) {
 			return parse_template(result, start, parts);
 		}
 		case 35:
+			if (lexer_look(1) == 47) {
+				return parse_regex();
+			}
+			lexer_char(0);
 			state_caret = 0;
 			return parse_number(lexer_number(0), -1);
 		case 47:
@@ -212,6 +276,7 @@ static Node *parse_scan (double value) {
 
 /* ------------------------------------------------------------------ nodes */
 
+/* Number literal, with exact DEC64 coefficient and exponent when the spelling allows. */
 static Node *parse_number (double value, long start) {
 	Node *node = lexer_node_num(token_literal, token_number, (int64_t)state_caret, value);
 	int64_t coef, exponent;
@@ -224,58 +289,81 @@ static Node *parse_number (double value, long start) {
 	return node;
 }
 
+/* String or template pieces collected by the lexer. */
 static Node *parse_string (double props, TextList *child) {
 	return lexer_node_strs(token_literal, token_string, (int64_t)(state_index - (long)props - 1), child);
 }
 
+/* Regex literal: pattern and flags as two strings on the node. */
+static Node *parse_regex (void) {
+	Text *flags = NULL;
+	Text *pattern = lexer_regex(&flags);
+	TextList *parts = texts_new();
+	texts_push(parts, pattern);
+	texts_push(parts, flags);
+	return lexer_node_strs(token_literal, token_regex, 0, parts);
+}
+
+/* Synthetic literal used as a default condition, such as while (true). */
 static Node *parse_variable (int64_t value) {
 	return lexer_node_num(token_literal, token_variable, value, (double)value);
 }
 
+/* Template or interpolated string; a negative value continues the concatenation. */
 static Node *parse_template (double value, double props, TextList *child) {
 	Node *str = parse_string(props, child);
 	return value < 0 ? parse_substrings(value, str) : str;
 }
 
+/* Identifier, keyword, or type keyword from a hashed name. */
 static Node *parse_identity (double value, double props, double child) {
 	int64_t hash = (int64_t)value;
 	return lexer_node_str(token_identity(hash), token_identifier, token_identify(hash), lexer_subs(props, child));
 }
 
+/* Operator token. */
 static Node *parse_operator (double value) {
 	return lexer_node_num(token_operator, token_operator, (int64_t)value, 0);
 }
 
+/* Function literal: parameters and body. */
 static Node *parse_function (NodeList *child) {
 	return lexer_node_nodes(token_literal, token_function, token_enviroment, child);
 }
 
+/* Statement node. */
 static Node *parse_statement (int64_t value, int64_t props, NodeList *child) {
 	return lexer_node_nodes(token_statement, value, props, child);
 }
 
+/* Control statement wrapped as a procedure. */
 static Node *parse_procedure (int64_t value, NodeList *child) {
 	return lexer_node_nodes(token_subroutine, token_enviroment, value, list1(parse_statement(value, value, child)));
 }
 
+/* Operator expression. */
 static Node *parse_operation (int64_t props, NodeList *child) {
 	return lexer_node_nodes(token_expression, token_operator, props, child);
 }
 
+/* Expression node. */
 static Node *parse_expression (int64_t value, int64_t props, NodeList *child) {
 	return lexer_node_nodes(token_expression, value, props, child);
 }
 
+/* Continue a template as string concatenation. */
 static Node *parse_substrings (double value, Node *child) {
 	Node *left = parse_node();
 	Node *right = parse_scan(value);
 	return lexer_node_nodes(token_expression, token_operator, token_addition, list2(child, parse_operation(token_addition, list2(left, right))));
 }
 
+/* Block or function body. */
 static Node *parse_subroutine (int64_t value, int64_t props, NodeList *child) {
 	return lexer_node_nodes(token_subroutine, value, props, child);
 }
 
+/* Sequence of nodes until a closer. */
 static Node *parse_collection (int64_t props) {
 	NodeList *items = list0();
 	Node *item;
@@ -288,6 +376,7 @@ static Node *parse_collection (int64_t props) {
 
 /* ------------------------------------------------------------------ parse */
 
+/* Parse the file, verify scopes, then check constant bindings. */
 Node *parse_program (int64_t value, Node *child) {
 	child = parse_collection(token_subroutine);
 	child = parse_verify(value, child, child, list0(), 0, 0, 0, child, list0());
@@ -295,12 +384,14 @@ Node *parse_program (int64_t value, Node *child) {
 	return child;
 }
 
+/* Stamp a literal with the surrounding type. */
 static Node *parse_literal (int64_t value, Node *child) {
 	if (child->token == token_literal) value = child->value;
 	child->types = value;
 	return child;
 }
 
+/* Type keyword followed by a name, function, class, or initializer. */
 static Node *parse_typings (int64_t value, Node *child, Node *right, int64_t props) {
 	if (right && right->token == token_typings && value != token_function && value != token_definite) {
 		Node *peek = parse_peek();
@@ -409,6 +500,7 @@ static Node *parse_typings (int64_t value, Node *child, Node *right, int64_t pro
 	return right;
 }
 
+/* Function or class body written without parentheses: fun name a b { ... } or =>. */
 static Node *parse_bare_function (int64_t props) {
 	Node *params = lexer_node_nodes(token_expression, token_expression, token_expression, list0());
 	while (parse_peek() && parse_peek()->token != token_subroutine && parse_peek()->props != token_direction) {
@@ -429,6 +521,7 @@ static Node *parse_bare_function (int64_t props) {
 	return parse_function(list2(params, body));
 }
 
+/* Arrow function after an assignment or parameter list. */
 static Node *parse_lambda (int64_t value, Node *child, Node *right, int64_t props) {
 	Node *parent = NULL;
 	Node *node = child;
@@ -500,6 +593,7 @@ static Node *parse_method (int64_t value, Node *child, int64_t props) {
 	return parse_identifier(value, method, peek, props);
 }
 
+/* After '.', a name is an identifier even when it looks like a keyword. */
 static Node *parse_property (int64_t value, Node *child) {
 	if (token_property(value) && child && child->token == token_typings) {
 		char message[64];
@@ -512,11 +606,13 @@ static Node *parse_property (int64_t value, Node *child) {
 	return child;
 }
 
+/* Parse one child, then climb precedence. */
 static Node *parse_dispatch (int64_t value, Node *child, int64_t props) {
 	Node *inner = parse_children(value, child, props);
 	return parse_priority(value, inner, parse_peek(), props);
 }
 
+/* Route a node by token kind: literal, typing, keyword, operator, or identifier. */
 static Node *parse_children (int64_t value, Node *child, int64_t props) {
 	if (!child) return NULL;
 	switch (child->token) {
@@ -550,6 +646,7 @@ static Node *parse_children (int64_t value, Node *child, int64_t props) {
 	}
 }
 
+/* Precedence climbing: bind the next operator when it outranks the current one. */
 static Node *parse_priority (int64_t value, Node *child, Node *right, int64_t props) {
 	if (!right) return child;
 	int is_op = 0;
@@ -627,6 +724,7 @@ static Node *parse_priority (int64_t value, Node *child, Node *right, int64_t pr
 	return child;
 }
 
+/* Collect comma-separated items into child. */
 static void parse_separate (Node *child, int64_t props) {
 	do {
 		if (parse_next()) {
@@ -636,6 +734,7 @@ static void parse_separate (Node *child, int64_t props) {
 	} while (parse_peek() && props == parse_peek()->props);
 }
 
+/* if, for, while, switch, try, import, and the other statement keywords. */
 static Node *parse_keywords (int64_t value, Node *child, Node *right, int64_t props) {
 	switch (value) {
 		case token_do:
@@ -813,6 +912,7 @@ static Node *parse_keywords (int64_t value, Node *child, Node *right, int64_t pr
 	return NULL;
 }
 
+/* Fold a[i][j] into nested membership operations. */
 static Node *parse_indexation (Node *child, Node *right) {
 	NodeList *indexes = nodes_req(right);
 	Node *acc = child;
@@ -822,11 +922,13 @@ static Node *parse_indexation (Node *child, Node *right) {
 	return acc;
 }
 
+/* Call expression: callee and argument list. */
 static Node *parse_invocation (Node *child, Node *right) {
 	node_req(right)->props = token_membership;
 	return parse_operation(token_expression, list2(child, right));
 }
 
+/* Identifier followed by a call, index, or arrow body. */
 static Node *parse_identifier (int64_t value, Node *child, Node *right, int64_t props) {
 	if (!right) return child;
 	switch (right->token) {
@@ -863,6 +965,7 @@ static Node *parse_identifier (int64_t value, Node *child, Node *right, int64_t 
 	return child;
 }
 
+/* Mark a binding target: name, rest, default, or destructuring pattern. */
 static Node *parse_identifiee (int64_t value, Node *child, Node *right, int64_t props) {
 	node_req(child);
 	switch (child->token) {
@@ -903,6 +1006,7 @@ static Node *parse_identifiee (int64_t value, Node *child, Node *right, int64_t 
 	return child;
 }
 
+/* Mark every parameter in a list as a binding. */
 static void parse_parameters (int64_t value, Node *child, Node *right, int64_t props) {
 	NodeList *items = nodes_req(child);
 	for (size_t i = 0; i < items->length; i++) {
@@ -917,6 +1021,7 @@ static void parse_parameters (int64_t value, Node *child, Node *right, int64_t p
    their frame, so a function can still name the binding it initializes. */
 static Node *parse_declaring;
 
+/* Walk the tree, assign frames and slots, and resolve names. */
 static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count, int64_t state, Node *scope, NodeList *queue) {
 	NodeList *items = nodes_req(child);
 	Node *outer_declaring = parse_declaring;
@@ -1081,6 +1186,7 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 	return child;
 }
 
+/* Find a name on the verify stack and record its slot, frame, and constant flags. */
 static Node *parse_lookup (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count) {
 	while (count > index) {
 		Node *entry = nodes_get(stack, (long)--count);
@@ -1110,6 +1216,7 @@ static Node *parse_lookup (int64_t value, Node *child, Node *frame, NodeList *st
 	return NULL;
 }
 
+/* Bind super to the enclosing class frame. */
 static Node *parse_super (Node *child, Node *frame) {
 	Node *target = frame ? frame->frame : NULL;
 	while (target && target->types != token_subroutine) {
@@ -1126,10 +1233,12 @@ static Node *parse_super (Node *child, Node *frame) {
 	return target;
 }
 
+/* Export is only valid at module top level. */
 static void parse_export (Node *child, Node *frame) {
 	if (frame->frame) report_node("invalid export", child);
 }
 
+/* Imported names are constant and frozen. */
 static void mark_import_binding (Node *node) {
 	if (!node) return;
 	if (node->token == token_identifier) {
@@ -1142,6 +1251,7 @@ static void mark_import_binding (Node *node) {
 	}
 }
 
+/* Load a module or builtin and bind its names. */
 static void parse_import (Node *child, Node *frame) {
 	if (frame->frame) report_node("invalid import", child);
 	mark_import_binding(node_at(child, 1));
@@ -1218,6 +1328,7 @@ static void parse_import (Node *child, Node *frame) {
 static Node **const_decls;
 static size_t const_decl_n, const_decl_cap;
 
+/* Remember a declaration for the constant-binding check. */
 static void const_decl_add (Node *node) {
 	if (const_decl_n == const_decl_cap) {
 		size_t next = const_decl_cap ? const_decl_cap * 2 : 32;
@@ -1229,6 +1340,7 @@ static void const_decl_add (Node *node) {
 	const_decls[const_decl_n++] = node;
 }
 
+/* Drop wrapper expressions that only hold one child. */
 static Node *const_unwrap (Node *node) {
 	while (node && node->token == token_expression && node->child_kind == CHILD_NODES && node->child.nodes
 			&& node->child.nodes->length == 1 && node->value != token_operator) {
@@ -1237,6 +1349,7 @@ static Node *const_unwrap (Node *node) {
 	return node;
 }
 
+/* Declaration a use refers to, if any. */
 static Node *const_decl_of (Node *use) {
 	if (!use || use->token != token_identifier) return NULL;
 	for (size_t i = 0; i < const_decl_n; i++) {
@@ -1250,11 +1363,13 @@ static Node *const_decl_of (Node *use) {
 	return NULL;
 }
 
+/* Assignment operators that would change a constant binding. */
 static int const_writes (int64_t props) {
 	return token_assignee(props) || props == token_initialize || props == token_increment || props == token_decrement
 		|| props == token_for_in || props == token_for_of;
 }
 
+/* Collect declarations before checking writes. */
 static void const_collect (Node *node) {
 	if (!node) return;
 	if (node->token == token_identifier && node->types == TYPE_DECLARED) const_decl_add(node);
@@ -1264,6 +1379,7 @@ static void const_collect (Node *node) {
 	if (node->superclass) const_collect(node->superclass);
 }
 
+/* One pass that copies constant flags through aliases. Returns 1 when something changed. */
 static int const_alias_pass (Node *node) {
 	int changed = 0;
 	if (!node) return 0;
@@ -1287,6 +1403,7 @@ static int const_alias_pass (Node *node) {
 	return changed;
 }
 
+/* Copy frozen onto uses of a frozen import. */
 static void const_copy_frozen (Node *node) {
 	if (!node) return;
 	if (node->token == token_identifier && node->types != TYPE_DECLARED) {
@@ -1299,11 +1416,13 @@ static void const_copy_frozen (Node *node) {
 	if (node->superclass) const_copy_frozen(node->superclass);
 }
 
+/* Report a write to a constant or frozen binding. */
 static void const_reject_id (Node *id, const char *message) {
 	id = const_unwrap(id);
 	if (id && id->token == token_identifier && id->constant && id->types != TYPE_DECLARED) report_node(message, id);
 }
 
+/* Reject a write whose left side names a constant or frozen binding. */
 static void const_reject_write (Node *lhs) {
 	lhs = const_unwrap(lhs);
 	if (!lhs) return;
@@ -1326,6 +1445,7 @@ static void const_reject_write (Node *lhs) {
 	}
 }
 
+/* Walk the tree and reject writes to constant bindings. */
 static void const_check (Node *node) {
 	if (!node) return;
 	if (node->token == token_expression && node->value == token_operator && node->child_kind == CHILD_NODES && node->child.nodes
@@ -1351,6 +1471,7 @@ static void const_check (Node *node) {
 	if (node->superclass) const_check(node->superclass);
 }
 
+/* After verify: collect declarations, propagate aliases, then reject illegal writes. */
 static void parse_constants (Node *child) {
 	const_decls = NULL;
 	const_decl_n = 0;
@@ -1361,6 +1482,7 @@ static void parse_constants (Node *child) {
 	const_check(child);
 }
 
+/* Turn a builtin module name into a string literal typed as a builtin. */
 static Node *parse_specifier (Node *child) {
 	if (child->token == token_identifier) {
 		if (child->child_kind != CHILD_STR || !module_members(child->child.str)) {

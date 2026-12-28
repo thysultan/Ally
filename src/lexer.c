@@ -41,6 +41,7 @@ static long ix (double value) {
 	return (long)value;
 }
 
+/* Recompute line and column from the start of the source. */
 static void locate_index (long index) {
 	long line = 1;
 	long column = 1;
@@ -64,6 +65,7 @@ static void locate_index (long index) {
 	state_line_start = start;
 }
 
+/* Move the cursor to an absolute index and keep line and column in step. */
 double lexer_jump (double value) {
 	long next = ix(value);
 	long prev = state_index;
@@ -88,21 +90,25 @@ double lexer_jump (double value) {
 	return value;
 }
 
+/* Restore the cursor after a failed lookahead. */
 void lexer_restore_index (long index) {
 	state_index = index;
 	locate_index(index);
 }
 
+/* Advance one unit. */
 double lexer_move (double value) {
 	lexer_jump((double)(state_index + 1));
 	return value;
 }
 
+/* Step back one unit. */
 double lexer_back (double value) {
 	lexer_jump((double)(state_index - 1));
 	return value;
 }
 
+/* Read the unit at value into state_token. Once a read passes the end, state_token stays 0. */
 double lexer_code (double value) {
 	if (state_token) {
 		state_token = code_or_zero(ix(value));
@@ -110,15 +116,18 @@ double lexer_code (double value) {
 	return state_token;
 }
 
+/* Look ahead value units and store the result in state_token. */
 double lexer_char (double value) {
 	state_token = lexer_look(value);
 	return state_token;
 }
 
+/* Last unit stored by lexer_char or lexer_code. */
 double lexer_scan (void) {
 	return state_token;
 }
 
+/* Unit at the cursor plus value, without moving. */
 double lexer_look (double value) {
 	return lexer_code((double)state_index + value);
 }
@@ -134,6 +143,7 @@ double lexer_hash (double value, double index) {
 	return lexer_scan() + shifted6 + shifted16 - value + index;
 }
 
+/* Source slice from value to index, swapping the ends if needed. */
 Text *lexer_subs (double value, double index) {
 	long start = ix(value);
 	long end = ix(index);
@@ -150,22 +160,27 @@ Text *lexer_subs (double value, double index) {
 	return text_make(state_value.units + start, (size_t)(end - start));
 }
 
+/* Decimal digit. */
 double lexer_numb (double value) {
 	return (value > 47 && value < 58) ? 1 : 0;
 }
 
+/* Identifier unit: letter, underscore, or a unit above 127. */
 double lexer_word (double value) {
 	return ((value == 95 || value > 127) || (value > 64 && value < 91) || (value > 96 && value < 123)) ? 1 : 0;
 }
 
+/* Operator punctuation. */
 double lexer_sign (double value) {
 	return ((value == 33 || value == 37 || value == 38 || value == 94 || value == 124 || value == 126) || (value > 41 && value < 48) || (value > 57 && value < 65)) ? 1 : 0;
 }
 
+/* Node pushed back by the parser, or NULL. */
 Node *lexer_next_get (void) {
 	return state_child;
 }
 
+/* Push a node back for the next parse_peek. */
 Node *lexer_next_set (Node *value) {
 	state_child = value;
 	return value;
@@ -178,6 +193,7 @@ static int state_error_placed = 0;
 static long state_error_line = 1;
 static long state_error_column = 1;
 
+/* Start lexing a source text. */
 void lexer_open (Text *value) {
 	state_value = *value;
 	state_child = NULL;
@@ -193,12 +209,14 @@ void lexer_open (Text *value) {
 	}
 }
 
+/* Pin the next error to a source position instead of the lexer cursor. */
 void ally_locate (long line, long column) {
 	state_error_placed = line > 0;
 	state_error_line = line;
 	state_error_column = column;
 }
 
+/* Error position: the located one when set, otherwise the lexer cursor. */
 static void error_position (long *line, long *column) {
 	if (state_error_placed) {
 		*line = state_error_line;
@@ -223,6 +241,7 @@ static const char *error_source_name (void) {
 	return out;
 }
 
+/* Skip units at or below space. Returns 10 when a newline was skipped. */
 double lexer_whitespace (double value) {
 	while (lexer_char(0)) {
 		if (lexer_scan() > 32) {
@@ -238,6 +257,7 @@ double lexer_whitespace (double value) {
 	return value;
 }
 
+/* Skip a line comment or a block comment. Block comments are not nested: the first closing pair ends them. */
 double lexer_comment (double value) {
 	if (value == 47) {
 		/* // */
@@ -267,6 +287,7 @@ double lexer_comment (double value) {
 	return 0;
 }
 
+/* Number literal: decimal, hex, binary, or octal. */
 double lexer_number (double value) {
 	if (lexer_scan() > 48) {
 		return lexer_decimal(0, 0);
@@ -291,6 +312,7 @@ double lexer_number (double value) {
 	}
 }
 
+/* Octal digits, skipping identifier letters the way the JavaScript lexer did. */
 double lexer_octal (double value) {
 	do {
 		if (lexer_numb(lexer_scan())) {
@@ -305,6 +327,7 @@ double lexer_octal (double value) {
 	return value;
 }
 
+/* Binary digits after 0b. */
 double lexer_binary (double value, double index) {
 	(void)index;
 	while (lexer_char(0)) {
@@ -320,6 +343,7 @@ double lexer_binary (double value, double index) {
 	return value;
 }
 
+/* Decimal digits, optional fraction, separators, and exponent. */
 double lexer_decimal (double value, double index) {
 	do {
 		if (lexer_numb(lexer_scan())) {
@@ -355,6 +379,7 @@ double lexer_decimal (double value, double index) {
 	return value;
 }
 
+/* Hex digits after # or 0x. */
 double lexer_hexadecimal (double value) {
 	while (lexer_char(0)) {
 		if (lexer_scan() == 95) {
@@ -370,6 +395,102 @@ double lexer_hexadecimal (double value) {
 	return value;
 }
 
+/* Line terminators that cannot appear in a regex literal. */
+static int regex_line_terminator (double value) {
+	return value == 10 || value == 13 || value == 0x2028 || value == 0x2029;
+}
+
+/* Characters the lexer accepts while scanning regex flags. */
+static int regex_flag_char (double value) {
+	return lexer_word(value) || lexer_numb(value) || value == 36;
+}
+
+/* Report a regex literal error at a source position. */
+static void regex_error (const char *message, long line, long column) {
+	char buffer[128];
+	snprintf(buffer, sizeof buffer, "ally: %s", message);
+	ally_error_at(buffer, line, column);
+}
+
+/* Scan `#/pattern/flags`. The cursor is on `#` and the next unit is `/`. */
+Text *lexer_regex (Text **flags) {
+	long start_line = state_line;
+	long start_column = state_column;
+	lexer_move(0);
+	lexer_move(0);
+	long pattern_start = state_index;
+	int in_class = 0;
+	int escaped = 0;
+
+	for (;;) {
+		double scanned = lexer_char(0);
+		if (!scanned) {
+			regex_error("unterminated regular expression", start_line, start_column);
+		}
+		if (regex_line_terminator(scanned)) {
+			regex_error("line terminator in regular expression", state_line, state_column);
+		}
+		if (escaped) {
+			escaped = 0;
+			lexer_move(0);
+			continue;
+		}
+		if (scanned == 92) {
+			escaped = 1;
+			lexer_move(0);
+			continue;
+		}
+		if (in_class) {
+			if (scanned == 93) {
+				in_class = 0;
+			}
+			lexer_move(0);
+			continue;
+		}
+		if (scanned == 91) {
+			in_class = 1;
+			lexer_move(0);
+			if (lexer_char(0) == 94) {
+				lexer_move(0);
+			}
+			continue;
+		}
+		if (scanned == 47) {
+			break;
+		}
+		if (scanned == 40 && lexer_look(1) == 63 && lexer_look(2) == 60) {
+			double lead = lexer_look(3);
+			if (lead != 61 && lead != 33) {
+				regex_error("named groups are not supported", state_line, state_column);
+			}
+		}
+		lexer_move(0);
+	}
+
+	Text *pattern = lexer_subs((double)pattern_start, (double)state_index);
+	lexer_move(0);
+
+	long flags_start = state_index;
+	int seen_g = 0, seen_i = 0, seen_m = 0, seen_s = 0;
+	while (regex_flag_char(lexer_char(0))) {
+		double flag = lexer_scan();
+		long flag_line = state_line;
+		long flag_column = state_column;
+		int *seen = NULL;
+		if (flag == 'g') seen = &seen_g;
+		else if (flag == 'i') seen = &seen_i;
+		else if (flag == 'm') seen = &seen_m;
+		else if (flag == 's') seen = &seen_s;
+		else regex_error("invalid regular expression flag", flag_line, flag_column);
+		if (*seen) regex_error("duplicate regular expression flag", flag_line, flag_column);
+		*seen = 1;
+		lexer_move(0);
+	}
+	if (flags) *flags = lexer_subs((double)flags_start, (double)state_index);
+	return pattern;
+}
+
+/* String or template body, collecting pieces and escape rewrites. */
 double lexer_template (double value, double index_start, TextList *props) {
 	double index = index_start;
 	while (lexer_char(0)) {
@@ -411,6 +532,7 @@ double lexer_template (double value, double index_start, TextList *props) {
 	return value;
 }
 
+/* Hash an identifier or keyword as it is scanned. */
 double lexer_identity (double value, double index, double props) {
 	do {
 		if (lexer_word(lexer_scan()) || lexer_numb(lexer_scan())) {
@@ -425,6 +547,7 @@ double lexer_identity (double value, double index, double props) {
 	return value;
 }
 
+/* Hash an operator, stopping at the longest token the table knows. */
 double lexer_operator (double value, double index, double props) {
 	do {
 		if (value && lexer_scan() == 44) break;
@@ -557,6 +680,7 @@ int token_rightward (int64_t value) {
 	}
 }
 
+/* Classify a hashed name as a type, literal, keyword, operator, or identifier. */
 int64_t token_identity (int64_t value) {
 	switch (value) {
 		case token_decimal:
@@ -564,6 +688,7 @@ int64_t token_identity (int64_t value) {
 		case token_integer:
 		case token_nil:
 		case token_string:
+		case token_rex:
 		case token_object:
 		case token_definite:
 		case token_function:
@@ -613,6 +738,7 @@ int64_t token_identity (int64_t value) {
 	}
 }
 
+/* Map is, or, not, and and onto the operator they stand for. */
 int64_t token_identify (int64_t value) {
 	switch (value) {
 		case token_is:
@@ -628,6 +754,7 @@ int64_t token_identify (int64_t value) {
 	}
 }
 
+/* Whether value is . or ?. */
 int64_t token_property (int64_t value) {
 	switch (value) {
 		case token_properties:
@@ -638,6 +765,7 @@ int64_t token_property (int64_t value) {
 	}
 }
 
+/* Operator arity: 0 prefix, 1 postfix, 2 infix. */
 int64_t token_argument (int64_t value) {
 	switch (value) {
 		case token_void:
@@ -658,6 +786,7 @@ int64_t token_argument (int64_t value) {
 	}
 }
 
+/* Whether value is an assignment operator. */
 int token_assignee (int64_t value) {
 	switch (value) {
 		case token_assignment:
@@ -683,15 +812,18 @@ int token_assignee (int64_t value) {
 Arena *ally_arena = NULL;
 const char *ally_source_name = "";
 
+/* Bind the process arena. */
 void ally_init (Arena *arena) {
 	ally_arena = arena;
 }
 
+/* Internal error: print the message and exit. */
 void ally_fatal (const char *message) {
 	fprintf(stderr, "%s\n", message);
 	exit(1);
 }
 
+/* User-facing error at a source position. */
 void ally_error_at (const char *message, long line, long column) {
 	if (state_loaded) {
 		fprintf(stderr, "%s:%ld:%ld: %s\n", error_source_name(), line, column, message);
@@ -701,12 +833,14 @@ void ally_error_at (const char *message, long line, long column) {
 	exit(1);
 }
 
+/* User-facing error at the current error position. */
 void ally_error (const char *message) {
 	long line, column;
 	error_position(&line, &column);
 	ally_error_at(message, line, column);
 }
 
+/* Syntax error at a source position. */
 void ally_fail_at (long line, long column) {
 	if (state_loaded) {
 		fprintf(stderr, "%s:%ld:%ld: ally: syntax error\n", error_source_name(), line, column);
@@ -716,12 +850,14 @@ void ally_fail_at (long line, long column) {
 	exit(1);
 }
 
+/* Syntax error at the current error position. */
 void ally_fail (void) {
 	long line, column;
 	error_position(&line, &column);
 	ally_fail_at(line, column);
 }
 
+/* First arena chunk. */
 void arena_init (Arena *arena, size_t capacity) {
 	arena->base = calloc(1, capacity);
 	if (!arena->base) ally_fatal("ally: out of memory");
@@ -749,6 +885,7 @@ void *arena_alloc (Arena *arena, size_t bytes) {
 
 /* ------------------------------------------------------------------ UTF-8 / UTF-16 text */
 
+/* Next Unicode scalar from UTF-8, or U+FFFD for an invalid sequence. */
 static uint32_t utf8_next (const unsigned char *bytes, size_t count, size_t *at) {
 	unsigned char first = bytes[*at];
 	size_t need = first < 0x80 ? 0 : (first & 0xE0) == 0xC0 ? 1 : (first & 0xF0) == 0xE0 ? 2 : (first & 0xF8) == 0xF0 ? 3 : 0xFF;
@@ -773,6 +910,7 @@ static uint32_t utf8_next (const unsigned char *bytes, size_t count, size_t *at)
 	return code;
 }
 
+/* Decode UTF-8 into UTF-16. Invalid sequences become U+FFFD. */
 Text text_from_utf8 (Arena *arena, const unsigned char *bytes, size_t count) {
 	uint16_t *units = arena_alloc(arena, (count + 1) * sizeof(uint16_t));
 	size_t length = 0;
@@ -791,6 +929,7 @@ Text text_from_utf8 (Arena *arena, const unsigned char *bytes, size_t count) {
 	return text;
 }
 
+/* Trim whitespace: space, tab, CR, LF, and a few Unicode spaces. */
 static int is_space (uint16_t unit) {
 	switch (unit) {
 		case 9: case 10: case 11: case 12: case 13: case 32: case 0xA0: case 0x1680:
@@ -801,6 +940,7 @@ static int is_space (uint16_t unit) {
 	}
 }
 
+/* Drop leading and trailing whitespace. */
 Text text_trim (Text text) {
 	size_t start = 0;
 	size_t end = text.length;
@@ -810,6 +950,7 @@ Text text_trim (Text text) {
 	return trimmed;
 }
 
+/* Encode UTF-16 as UTF-8, combining a surrogate pair into one scalar. An unpaired surrogate is written as its own 3-byte sequence. */
 size_t text_to_utf8 (Arena *arena, Text text, unsigned char **out) {
 	unsigned char *bytes = arena_alloc(arena, text.length * 3 + 1);
 	size_t length = 0;
@@ -839,6 +980,7 @@ size_t text_to_utf8 (Arena *arena, Text text, unsigned char **out) {
 	return length;
 }
 
+/* Copy UTF-16 units into the arena. */
 Text *text_make (const uint16_t *units, size_t length) {
 	Text *text = arena_alloc(ally_arena, sizeof(Text));
 	uint16_t *copy = arena_alloc(ally_arena, (length ? length : 1) * sizeof(uint16_t));
@@ -848,6 +990,7 @@ Text *text_make (const uint16_t *units, size_t length) {
 	return text;
 }
 
+/* ASCII C string as Text. */
 Text *text_ascii (const char *s) {
 	size_t length = strlen(s);
 	uint16_t *units = arena_alloc(ally_arena, (length ? length : 1) * sizeof(uint16_t));
@@ -858,6 +1001,7 @@ Text *text_ascii (const char *s) {
 	return text;
 }
 
+/* Concatenate two texts. */
 Text *text_concat (Text *a, Text *b) {
 	size_t length = a->length + b->length;
 	uint16_t *units = arena_alloc(ally_arena, (length ? length : 1) * sizeof(uint16_t));
@@ -869,6 +1013,7 @@ Text *text_concat (Text *a, Text *b) {
 	return text;
 }
 
+/* Whether text equals an ASCII C string. */
 int text_eq (Text *s, const char *ascii) {
 	size_t length = strlen(ascii);
 	if (s->length != length) return 0;
@@ -878,12 +1023,14 @@ int text_eq (Text *s, const char *ascii) {
 	return 1;
 }
 
+/* Whether two texts have the same units. */
 int text_equal (Text *a, Text *b) {
 	if (a->length != b->length) return 0;
 	if (!a->length) return 1;
 	return memcmp(a->units, b->units, a->length * sizeof(uint16_t)) == 0;
 }
 
+/* JavaScript ToInt32. */
 int32_t to_int32 (double d) {
 	if (!isfinite(d)) return 0;
 	d = trunc(d);
@@ -892,9 +1039,6 @@ int32_t to_int32 (double d) {
 	return (int32_t)(uint32_t)d;
 }
 
-/* A plain decimal literal (digits, '_' separators, one '.', an e exponent) as DEC64. The digits are kept
-   exactly and rounded once, half away from zero, to the 56-bit coefficient, so a long literal is not
-   first rounded to a binary double. Returns 0 for anything else (hex, octal, binary, suffixes). */
 /* whether the number spelled from start to end is an integer (decimal, or 0x, 0b or 0o) that fits an i64,
    stored to *value exactly */
 int lexer_integer_number (long start, long end, int64_t *value) {
@@ -925,6 +1069,9 @@ int lexer_integer_number (long start, long end, int64_t *value) {
 	return 1;
 }
 
+/* A plain decimal literal (digits, '_' separators, one '.', an e exponent) as DEC64. The digits are kept
+   exactly and rounded once, half away from zero, to the 56-bit coefficient, so a long literal is not
+   first rounded to a binary double. Returns 0 for anything else (hex, octal, binary, suffixes). */
 int lexer_exact_number (long start, long end, int64_t *coef, int64_t *exponent) {
 	if (start >= end || start < 0 || (size_t)end > state_value.length) return 0;
 	uint16_t first = state_value.units[start];
@@ -991,6 +1138,18 @@ int dec_literal_pack (__int128 c, int64_t e, int64_t *coef, int64_t *exponent) {
 	while (e > 127 && c * 10 <= hi) { c *= 10; e--; }
 	if (e > 127) return 2;
 	if (c == 0 || e < -127) return 1;
+	/* a proven integer that fits the coefficient stays at exponent 0 */
+	if (e > 0) {
+		__int128 scaled = c;
+		int64_t left = e;
+		while (left > 0 && scaled <= hi / 10) { scaled *= 10; left--; }
+		if (left == 0) { c = scaled; e = 0; }
+	} else if (e < 0) {
+		__int128 scaled = c;
+		int64_t left = e;
+		while (left < 0 && scaled % 10 == 0) { scaled /= 10; left++; }
+		if (left == 0) { c = scaled; e = 0; }
+	}
 	*coef = (int64_t)c;
 	*exponent = e;
 	return 1;
@@ -1071,10 +1230,12 @@ Text *num_text (double d) {
 
 /* ------------------------------------------------------------------ lists */
 
+/* Empty node list. */
 NodeList *nodes_new (void) {
 	return arena_alloc(ally_arena, sizeof(NodeList));
 }
 
+/* Grow a node list. */
 static void nodes_reserve (NodeList *list, size_t need) {
 	if (need <= list->capacity) return;
 	size_t next = list->capacity ? list->capacity * 2 : 8;
@@ -1085,11 +1246,13 @@ static void nodes_reserve (NodeList *list, size_t need) {
 	list->capacity = next;
 }
 
+/* Append a node. */
 void nodes_push (NodeList *list, Node *node) {
 	nodes_reserve(list, list->length + 1);
 	list->items[list->length++] = node;
 }
 
+/* Insert a node at the front. */
 void nodes_unshift (NodeList *list, Node *node) {
 	nodes_reserve(list, list->length + 1);
 	if (list->length) memmove(list->items + 1, list->items, list->length * sizeof(Node *));
@@ -1097,11 +1260,13 @@ void nodes_unshift (NodeList *list, Node *node) {
 	list->length++;
 }
 
+/* Node at index, or NULL when out of range. */
 Node *nodes_get (NodeList *list, long index) {
 	if (!list || index < 0 || (size_t)index >= list->length) return NULL;
 	return list->items[index];
 }
 
+/* Replace the node at index. */
 void nodes_set (NodeList *list, long index, Node *node) {
 	if (!list || index < 0) return;
 	size_t at = (size_t)index;
@@ -1112,10 +1277,12 @@ void nodes_set (NodeList *list, long index, Node *node) {
 	list->items[at] = node;
 }
 
+/* Empty text list. */
 TextList *texts_new (void) {
 	return arena_alloc(ally_arena, sizeof(TextList));
 }
 
+/* Append a text. */
 void texts_push (TextList *list, Text *text) {
 	if (list->length + 1 > list->capacity) {
 		size_t next = list->capacity ? list->capacity * 2 : 8;
@@ -1127,6 +1294,7 @@ void texts_push (TextList *list, Text *text) {
 	list->items[list->length++] = text;
 }
 
+/* Concatenate every text in the list. */
 Text *texts_join (TextList *list) {
 	size_t total = 0;
 	for (size_t i = 0; i < list->length; i++) {
@@ -1148,35 +1316,42 @@ Text *texts_join (TextList *list) {
 
 /* ------------------------------------------------------------------ nodes */
 
+/* Zeroed node. */
 Node *node_new (void) {
 	return arena_alloc(ally_arena, sizeof(Node));
 }
 
+/* Shallow copy of a node. */
 Node *node_copy (Node *node) {
 	Node *copy = node_new();
 	*copy = *node;
 	return copy;
 }
 
+/* Node, or a syntax error when it is missing. */
 Node *node_req (Node *node) {
 	if (!node) ally_fail();
 	return node;
 }
 
+/* Child node list, or a syntax error. */
 NodeList *nodes_req (Node *node) {
 	if (!node || node->child_kind != CHILD_NODES || !node->child.nodes) ally_fail();
 	return node->child.nodes;
 }
 
+/* Child text list, or a syntax error. */
 TextList *strs_req (Node *node) {
 	if (!node || node->child_kind != CHILD_STRS || !node->child.strs) ally_fail();
 	return node->child.strs;
 }
 
+/* Child node at index. */
 Node *node_at (Node *node, long index) {
 	return nodes_get(nodes_req(node), index);
 }
 
+/* Node with token fields filled and the current source position. */
 static Node *make_node (int64_t token, int64_t value, int64_t props) {
 	Node *node = node_new();
 	node->token = token;
@@ -1188,10 +1363,12 @@ static Node *make_node (int64_t token, int64_t value, int64_t props) {
 	return node;
 }
 
+/* Node with no child. */
 Node *lexer_node_none (int64_t token, int64_t value, int64_t props) {
 	return make_node(token, value, props);
 }
 
+/* Node whose child is a number. */
 Node *lexer_node_num (int64_t token, int64_t value, int64_t props, double num) {
 	Node *node = make_node(token, value, props);
 	node->child_kind = CHILD_NUM;
@@ -1199,6 +1376,7 @@ Node *lexer_node_num (int64_t token, int64_t value, int64_t props, double num) {
 	return node;
 }
 
+/* Node whose child is a string. */
 Node *lexer_node_str (int64_t token, int64_t value, int64_t props, Text *str) {
 	Node *node = make_node(token, value, props);
 	node->child_kind = CHILD_STR;
@@ -1206,6 +1384,7 @@ Node *lexer_node_str (int64_t token, int64_t value, int64_t props, Text *str) {
 	return node;
 }
 
+/* Node whose child is a node list. */
 Node *lexer_node_nodes (int64_t token, int64_t value, int64_t props, NodeList *nodes) {
 	Node *node = make_node(token, value, props);
 	node->child_kind = CHILD_NODES;
@@ -1213,6 +1392,7 @@ Node *lexer_node_nodes (int64_t token, int64_t value, int64_t props, NodeList *n
 	return node;
 }
 
+/* Node whose child is a text list. */
 Node *lexer_node_strs (int64_t token, int64_t value, int64_t props, TextList *strs) {
 	Node *node = make_node(token, value, props);
 	node->child_kind = CHILD_STRS;

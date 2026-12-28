@@ -12,6 +12,7 @@ Ally has one number type, `dec`: a 56-bit signed coefficient times 10^exponent, 
 - Use DEC64 limits, not double limits: `dec.MAX_SAFE_INTEGER` is 36028797018963967 (2^55 - 1), not 2^53 - 1.
 - DEC64 has no infinities. Overflow, division by zero and domain errors are `nan` (null). Do not add infinity sentinels.
 - Do the arithmetic and formatting on the coefficient and exponent (`dec_c`, `dec_e`, `dec_pack`, `typ_dec_digits`, `sb_dec`). `dec_pack` drops excess digits in one step, so results round once; keep it that way.
+- A multiply followed at once by a divide, add, or subtract uses the fused operations, which keep the product unrounded and round once. Separate multiply, divide, and add stay on their own paths. The fused value can differ from the separately rounded value.
 - Transcendental functions use the 34-digit wide decimal (`wd_*` in `etc/runtime.c`) and round once into DEC64. Do not route them through `double`; `dec_to_dbl` and `dbl_to_dec` are only for estimates and float32 (`math.fround`). Trig arguments past 1e16 are integers and reduce exactly against the stored digits of 2/π (`dec_sincos_big`).
 - Number literals pack once into DEC64 (`dec_literal_pack`); a literal too large for DEC64 compiles to `nan` (null), and one too small becomes 0.
 - Number literals are rounded once from their source digits (`lexer_exact_number`), not through a double.

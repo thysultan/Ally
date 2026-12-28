@@ -3,11 +3,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build:native": "make -C src",
-    "test": "npm run build:native && make -C src tcc && node tests/run.mjs",
+    "build:native": "make",
+    "test": "npm run build:native && make tcc && node tests/run.mjs",
     "perf": "npm run build:native && node tests/perf.mjs",
     "clbg": "npm run build:native && node tests/clbg.mjs",
-    "wide": "npm run build:native && node tests/wide.mjs",
     "props": "npm run build:native && node tests/props.mjs"
   }
 }

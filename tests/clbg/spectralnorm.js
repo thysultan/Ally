@@ -1,3 +1,5 @@
+const benchStart = performance.now()
+
 const N = 1000
 
 function A (i, j) {
@@ -37,3 +39,5 @@ for (let i = 0; i < N; i++) {
 	vv += v[i] * v[i]
 }
 console.log(Math.sqrt(vBv / vv).toFixed(9))
+
+console.log('clbg-elapsed-ms', performance.now() - benchStart)

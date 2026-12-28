@@ -1,7 +1,8 @@
 /* Certified float and independent-loop parallelization.
-   Included from compiler.c after the loop helpers it uses. The paths key off program
+   Included from compile.c after the loop helpers it uses. The paths key off program
    structure only: a renamed copy of the same logic takes the same path. */
 
+/* Unwrap a one-statement block down to that statement. */
 static Node *cf_core (Node *n) {
 	while (n && n->token == token_subroutine && n->child_kind == CHILD_NODES && n->child.nodes
 			&& n->child.nodes->length == 1 && n->child.nodes->items[0]
@@ -10,6 +11,7 @@ static Node *cf_core (Node *n) {
 	return n;
 }
 
+/* Drop expression wrappers that only hold one child. */
 static Node *cf_unwrap_expr (Node *n) {
 	while (n && n->token == token_expression && n->value != token_operator && n->child_kind == CHILD_NODES
 			&& n->child.nodes && n->child.nodes->length == 1)
@@ -17,6 +19,7 @@ static Node *cf_unwrap_expr (Node *n) {
 	return n;
 }
 
+/* Decimal arithmetic on exact literals and non-int, non-float names. */
 static int cf_num_expr (Node *n) {
 	n = cf_unwrap_expr(n);
 	if (!n) return 0;
@@ -28,6 +31,7 @@ static int cf_num_expr (Node *n) {
 	return n->child.nodes->length == 2 && cf_num_expr(n->child.nodes->items[0]) && cf_num_expr(n->child.nodes->items[1]);
 }
 
+/* Numeric comparison, including && and || of comparisons. Equality is excluded. */
 static int cf_compare_expr (Node *n) {
 	n = cf_unwrap_expr(n);
 	if (!n || n->token != token_expression || n->value != token_operator || !n->child.nodes || n->child.nodes->length != 2) return 0;
@@ -37,6 +41,7 @@ static int cf_compare_expr (Node *n) {
 	return cf_num_expr(n->child.nodes->items[0]) && cf_num_expr(n->child.nodes->items[1]);
 }
 
+/* Assignment, increment, or compound update of a decimal local. */
 static int cf_assign_num (Node *n) {
 	n = cf_unwrap_expr(n);
 	if (!n || n->token != token_expression || n->value != token_operator || !n->child.nodes) return 0;
@@ -50,6 +55,7 @@ static int cf_assign_num (Node *n) {
 	return 0;
 }
 
+/* A while loop whose condition and body the certified float path can run. */
 static int cf_while_ok (Node *n) {
 	n = cf_core(n);
 	if (!n || n->token != token_statement || n->value != token_while || !n->child.nodes || n->child.nodes->length < 2) return 0;
@@ -67,11 +73,13 @@ static int cf_shadow[CF_NAMES];
 static int cf_written[CF_NAMES];
 static int cf_n;
 
+/* Index of a collected name, or -1. */
 static int cf_find_name (Text *name) {
 	for (int i = 0; i < cf_n; i++) if (text_equal(cf_name[i], name)) return i;
 	return -1;
 }
 
+/* Record an identifier and the slot it lives in. */
 static int cf_add_id (Node *id, Node *frame) {
 	if (!id || id->token != token_identifier || !id->child.str) return -1;
 	int at = cf_find_name(id->child.str);
@@ -86,6 +94,7 @@ static int cf_add_id (Node *id, Node *frame) {
 	return cf_n++;
 }
 
+/* Collect identifiers in n. mark_write records names the tree assigns. */
 static void cf_walk_ids (Node *n, Node *frame, int mark_write) {
 	if (!n) return;
 	if (n->token == token_identifier) {
@@ -110,6 +119,7 @@ static void cf_walk_ids (Node *n, Node *frame, int mark_write) {
 		for (size_t i = 0; i < n->child.nodes->length; i++) cf_walk_ids(n->child.nodes->items[i], frame, mark_write);
 }
 
+/* Whether n reads a name whose certified updates later code must not observe. */
 static int cf_mentions_shadow (Node *n) {
 	if (!n) return 0;
 	if (n->token == token_identifier && n->child.str) {
@@ -121,6 +131,7 @@ static int cf_mentions_shadow (Node *n) {
 	return 0;
 }
 
+/* Expression that does not read a shadowed name. */
 static int cf_exact_expr (Node *n) {
 	n = cf_unwrap_expr(n);
 	if (!n) return 0;
@@ -134,6 +145,7 @@ static int cf_exact_expr (Node *n) {
 	return 1;
 }
 
+/* An if after the loop that only writes non-shadowed locals from certified values. */
 static int cf_consumer_if (Node *n) {
 	n = cf_core(n);
 	if (!n || n->token != token_statement || n->value != token_if || !n->child.nodes || n->child.nodes->length < 2) return 0;
@@ -154,6 +166,7 @@ static int cf_consumer_if (Node *n) {
 	return 1;
 }
 
+/* Whether n reads a shadowed name before the loop has written it. */
 static int cf_read_before_write (Node *n, int *seen_write) {
 	if (!n) return 0;
 	if (n->token == token_expression && n->value == token_operator && n->child_kind == CHILD_NODES && n->child.nodes) {
@@ -175,8 +188,10 @@ static int cf_read_before_write (Node *n, int *seen_write) {
 	return 0;
 }
 
+/* Emit the C name of a collected slot. */
 static void cf_put_slot (Buf *buf, int at) { put_text(buf, cf_slot[at]); }
 
+/* Emit a certified float expression. */
 static void cf_emit_num (Buf *buf, Node *n, Node *frame) {
 	n = cf_unwrap_expr(n);
 	if (n->token == token_literal) {
@@ -209,6 +224,7 @@ static void cf_emit_num (Buf *buf, Node *n, Node *frame) {
 	put(buf, ")");
 }
 
+/* Emit a certified comparison. */
 static void cf_emit_cmp (Buf *buf, Node *n, Node *frame);
 
 /* C treats -1 as true, so each comparison is checked before it is combined. */
@@ -232,6 +248,7 @@ static void cf_emit_loop_cond (Buf *buf, Node *n, Node *frame) {
 	put(buf, ";if(_cfc<0){_cfok=0;break;}if(!_cfc)break;}");
 }
 
+/* Emit a certified comparison. */
 static void cf_emit_cmp (Buf *buf, Node *n, Node *frame) {
 	n = cf_unwrap_expr(n);
 	if (n->props == token_logical_and || n->props == token_logical_or) {
@@ -281,6 +298,7 @@ static void cf_emit_exact (Buf *buf, Node *n, Node *frame) {
 	put(buf, ")");
 }
 
+/* Emit one certified assignment in the loop body. */
 static void cf_emit_assign_num (Buf *buf, Node *n, Node *frame) {
 	n = cf_unwrap_expr(n);
 	Node *lhs = n->child.nodes->items[0];
@@ -306,6 +324,7 @@ static void cf_emit_assign_num (Buf *buf, Node *n, Node *frame) {
 	put(buf, ";");
 }
 
+/* Emit one consumer if that follows the loop. */
 static void cf_emit_consumer (Buf *buf, Node *n, Node *frame) {
 	n = cf_core(n);
 	put(buf, "if(");
@@ -350,6 +369,7 @@ static void cf_emit_consumer (Buf *buf, Node *n, Node *frame) {
 	put(buf, "}");
 }
 
+/* Try a certified while plus following consumers. Returns how many statements it took, or 0. */
 static size_t cf_region (Buf *buf, NodeList *entries, size_t at, Node *block, int64_t value, int64_t stack, int in_loop) {
 	if (!entries || at >= entries->length || !cf_while_ok(entries->items[at])) return 0;
 	cf_n = 0;
@@ -358,6 +378,7 @@ static size_t cf_region (Buf *buf, NodeList *entries, size_t at, Node *block, in
 	for (int k = 0; k < cf_n; k++) if (cf_written[k]) cf_shadow[k] = 1;
 	size_t end = at + 1;
 	while (end < entries->length && cf_consumer_if(entries->items[end])) {
+		if (block == cp_partial_program && (end == cp_partial_start || end == cp_partial_end + 1)) break;
 		cf_walk_ids(entries->items[end], block, 1);
 		end++;
 	}
@@ -447,6 +468,7 @@ static int cp_prints;
 static int cp_bad;
 static int64_t cp_par;
 
+/* Index of a program name, registering it on first sight. */
 static int cp_id (Node *n) {
 	if (!n || n->token != token_identifier || !n->child.str) return -1;
 	for (int i = 0; i < cp_n; i++) if (text_equal(cp_name[i], n->child.str)) return i;
@@ -456,12 +478,14 @@ static int cp_id (Node *n) {
 	return cp_n++;
 }
 
+/* Index of a collected function, or -1. */
 static int cp_fun_of (Node *n) {
 	if (!n || n->token != token_identifier || !n->child.str) return -1;
 	for (int i = 0; i < cp_nf; i++) if (text_equal(cp_fun_name[i], n->child.str)) return i;
 	return -1;
 }
 
+/* Argument list of obj.prop(...), or NULL. */
 static Node *cp_call_prop (Node *n, const char *obj, const char *prop) {
 	n = cf_unwrap_expr(n);
 	if (!n || n->token != token_expression || n->props != token_expression || !n->child.nodes || n->child.nodes->length < 2) return NULL;
@@ -473,8 +497,10 @@ static Node *cp_call_prop (Node *n, const char *obj, const char *prop) {
 	return n->child.nodes->items[1];
 }
 
+/* console.print(...) */
 static int cp_is_print (Node *n) { return cp_call_prop(n, "console", "print") != NULL; }
 
+/* Digits of value.toFixed(n) when n is an integer literal, else -1. */
 static int cp_fixed_digits (Node *n, Node **value) {
 	n = cf_unwrap_expr(n);
 	if (!n || n->token != token_expression || n->props != token_expression || !n->child.nodes) return -1;
@@ -488,20 +514,24 @@ static int cp_fixed_digits (Node *n, Node **value) {
 	return (int)d->literal_coef;
 }
 
+/* Argument of math.sqrt(...), or NULL. */
 static Node *cp_sqrt_arg (Node *n) {
 	Node *args = cp_call_prop(n, "math", "sqrt");
 	if (!args || !args->child.nodes || args->child.nodes->length != 1) return NULL;
 	return args->child.nodes->items[0];
 }
 
+/* Expression the certified program path can evaluate. */
 static int cp_expr_ok (Node *n);
 
+/* Every argument is a certified numeric expression. */
 static int cp_args_ok (Node *args) {
 	if (!args || !args->child.nodes) return 0;
 	for (size_t i = 0; i < args->child.nodes->length; i++) if (!cp_expr_ok(args->child.nodes->items[i])) return 0;
 	return 1;
 }
 
+/* Expression the certified program path can evaluate. */
 static int cp_expr_ok (Node *n) {
 	n = cf_unwrap_expr(n);
 	if (!n || cp_bad) return 0;
@@ -535,13 +565,16 @@ static int cp_expr_ok (Node *n) {
 	return 0;
 }
 
+/* An empty array literal. */
 static int cp_empty_array (Node *n) {
 	n = cf_unwrap_expr(n);
 	return n && n->token == token_membership && n->child.nodes && n->child.nodes->length == 0;
 }
 
+/* Statement the certified program path can run. */
 static int cp_stmt_ok (Node *n);
 
+/* Function or loop body the certified program path can run. */
 static int cp_body_ok (Node *body) {
 	body = cf_core(body);
 	if (!body) return 0;
@@ -560,8 +593,340 @@ static int cp_body_ok (Node *body) {
 	return 1;
 }
 
+/* Auxiliary statements read clocks or print logs. Their output is buffered until the certified
+   attempt succeeds, so adding them does not disable the numeric optimization. */
+#define CP_AUX 32
+static Node *cp_here;
+static int cp_fn_ix;
+static int cp_aux_enabled;
+static int cp_aux_used;
+static Text *cp_clock_binding[CP_AUX];
+static int cp_clock_kind[CP_AUX]; /* 0 performance, 1 date, 2 named performance.now, 3 named date.now */
+static int cp_clock_count;
+static Text *cp_aux_name[CP_AUX];
+static int cp_aux_owner[CP_AUX]; /* -1 top level, otherwise function index */
+static int cp_aux_count;
+static int cp_aux_bad;
+
+/* Identifier name, or NULL. */
+static Text *cp_aux_id (Node *n) {
+	return n && n->token == token_identifier && n->child_kind == CHILD_STR ? n->child.str : NULL;
+}
+
+/* Index of name in names, or -1. */
+static int cp_aux_find (Text **names, int count, Text *name) {
+	if (!name) return -1;
+	for (int i = 0; i < count; i++) if (text_equal(names[i], name)) return i;
+	return -1;
+}
+
+/* String literal text, or NULL. */
+static Text *cp_aux_string (Node *n) {
+	n = cf_unwrap_expr(n);
+	if (!n || n->token != token_literal || n->value != token_string) return NULL;
+	if (n->child_kind == CHILD_STR) return n->child.str;
+	if (n->child_kind == CHILD_STRS && n->child.strs) return texts_join(n->child.strs);
+	return NULL;
+}
+
+/* Returns the clock binding used by a direct call, or -1. */
+static int cp_aux_clock_call (Node *n) {
+	n = cf_unwrap_expr(n);
+	if (!n || n->token != token_expression || n->props != token_expression || n->child_kind != CHILD_NODES
+			|| !n->child.nodes || n->child.nodes->length != 2) return -1;
+	Node *callee = n->child.nodes->items[0], *args = n->child.nodes->items[1];
+	if (!callee || !args || args->child_kind != CHILD_NODES || !args->child.nodes || args->child.nodes->length) return -1;
+	Text *direct = cp_aux_id(callee);
+	if (direct) {
+		int k = cp_aux_find(cp_clock_binding, cp_clock_count, direct);
+		return k >= 0 && cp_clock_kind[k] >= 2 ? k : -1;
+	}
+	if (callee->token == token_expression && callee->props == token_properties && callee->child_kind == CHILD_NODES
+			&& callee->child.nodes && callee->child.nodes->length == 2) {
+		Text *obj = cp_aux_id(callee->child.nodes->items[0]);
+		Text *prop = cp_aux_id(callee->child.nodes->items[1]);
+		int k = cp_aux_find(cp_clock_binding, cp_clock_count, obj);
+		if (k >= 0 && cp_clock_kind[k] < 2 && prop && text_eq(prop, "now")) return k;
+	}
+	return -1;
+}
+
+/* Exact numeric literal. */
+static int cp_aux_numeric_literal (Node *n) {
+	n = cf_unwrap_expr(n);
+	return n && n->token == token_literal && n->value == token_number && n->literal_exact == 1;
+}
+
+/* Clock read, an auxiliary name, or arithmetic of those with numeric literals. */
+static int cp_aux_clock_expr (Node *n) {
+	n = cf_unwrap_expr(n);
+	if (!n) return 0;
+	if (cp_aux_clock_call(n) >= 0) return 1;
+	if (cp_aux_find(cp_aux_name, cp_aux_count, cp_aux_id(n)) >= 0) return 1;
+	if (n->token != token_expression || n->value != token_operator || n->child_kind != CHILD_NODES || !n->child.nodes) return 0;
+	NodeList *c = n->child.nodes;
+	if (n->props == token_subtract && c->length == 1) return cp_aux_clock_expr(c->items[0]);
+	if ((n->props == token_addition || n->props == token_subtract || n->props == token_multiply || n->props == token_division)
+			&& c->length == 2) {
+		int a = cp_aux_clock_expr(c->items[0]), b = cp_aux_clock_expr(c->items[1]);
+		return (a || b) && (a || cp_aux_numeric_literal(c->items[0])) && (b || cp_aux_numeric_literal(c->items[1]));
+	}
+	return 0;
+}
+
+/* Assignment node, with its right side stored to *rhs. */
+static Node *cp_aux_assignment (Node *n, Node **rhs) {
+	n = cf_unwrap_expr(cf_core(n));
+	if (!n || n->token != token_expression || n->value != token_operator
+			|| (n->props != token_assignment && n->props != token_initialize)
+			|| n->child_kind != CHILD_NODES || !n->child.nodes || n->child.nodes->length != 2) return NULL;
+	Node *lhs = n->child.nodes->items[0];
+	if (!cp_aux_id(lhs)) return NULL;
+	*rhs = n->child.nodes->items[1];
+	return lhs;
+}
+
+/* The one print the certified program is allowed to observe. */
+static int cp_aux_main_print (Node *n) {
+	Node *args = cp_call_prop(n, "console", "print");
+	Node *value = NULL;
+	return args && args->child_kind == CHILD_NODES && args->child.nodes && args->child.nodes->length == 1
+		&& cp_fixed_digits(args->child.nodes->items[0], &value) >= 0;
+}
+
+/* 1 = clock assignment, 2 = auxiliary print */
+static int cp_aux_stmt (Node *n) {
+	if (!cp_aux_enabled || !n) return 0;
+	n = cf_unwrap_expr(cf_core(n));
+	if (!n) return 0;
+	Node *rhs = NULL;
+	Node *lhs = cp_aux_assignment(n, &rhs);
+	if (lhs && cp_aux_find(cp_aux_name, cp_aux_count, cp_aux_id(lhs)) >= 0 && cp_aux_clock_expr(rhs)) return 1;
+	Node *args = cp_call_prop(n, "console", "print");
+	if (!args || args->child_kind != CHILD_NODES || !args->child.nodes || cp_aux_main_print(n)) return 0;
+	for (size_t i = 0; i < args->child.nodes->length; i++) {
+		Node *a = args->child.nodes->items[i];
+		if (!cp_aux_string(a) && !cp_aux_clock_expr(a) && !cp_aux_numeric_literal(a)) return 0;
+	}
+	return 2;
+}
+
+/* Collect clock bindings and auxiliary names. */
+static void cp_aux_discover (Node *n, int owner) {
+	if (!n) return;
+	Node *rhs = NULL;
+	Node *lhs = cp_aux_assignment(n, &rhs);
+	if (lhs && lhs->types == TYPE_DECLARED && cp_aux_clock_expr(rhs)) {
+		Text *name = cp_aux_id(lhs);
+		if (lhs->declared == token_integer || lhs->declared == token_float
+				|| cp_aux_find(cp_aux_name, cp_aux_count, name) >= 0 || cp_aux_count == CP_AUX) {
+			cp_aux_bad = 1;
+		} else {
+			cp_aux_name[cp_aux_count] = name;
+			cp_aux_owner[cp_aux_count++] = owner;
+		}
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes)
+		for (size_t i = 0; i < n->child.nodes->length; i++) cp_aux_discover(n->child.nodes->items[i], owner);
+}
+
+/* Reject an auxiliary name used outside the print path. */
+static void cp_aux_check_refs (Node *n, int owner) {
+	if (!n || cp_aux_bad) return;
+	Text *id = cp_aux_id(n);
+	if (id) {
+		int k = cp_aux_find(cp_aux_name, cp_aux_count, id);
+		if (k >= 0 && cp_aux_owner[k] != -1 && cp_aux_owner[k] != owner) cp_aux_bad = 1;
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes)
+		for (size_t i = 0; i < n->child.nodes->length; i++) cp_aux_check_refs(n->child.nodes->items[i], owner);
+}
+
+/* Check that auxiliary statements stay within the clock-and-print rules. */
+static void cp_aux_validate (Node *n, int owner) {
+	if (!n || cp_aux_bad) return;
+	Node *core = cf_core(n);
+	if (core && core->token == token_statement && core->value == token_import) return;
+	int aux = cp_aux_stmt(n);
+	if (aux) {
+		cp_aux_used = 1;
+		cp_aux_check_refs(n, owner);
+		return;
+	}
+	Text *id = cp_aux_id(n);
+	if (id) {
+		if (cp_aux_find(cp_aux_name, cp_aux_count, id) >= 0) cp_aux_bad = 1;
+		if (n->types == TYPE_DECLARED
+				&& (cp_aux_find(cp_clock_binding, cp_clock_count, id) >= 0 || text_eq(id, "console"))) cp_aux_bad = 1;
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		int property = n->token == token_expression && n->props == token_properties && n->child.nodes->length == 2;
+		for (size_t i = 0; i < n->child.nodes->length; i++) {
+			if (property && i == 1) continue;
+			cp_aux_validate(n->child.nodes->items[i], owner);
+		}
+	}
+}
+
+/* Find clock bindings the certified program may print. */
+static void cp_aux_prepare (Node *program) {
+	cp_clock_count = cp_aux_count = cp_aux_used = cp_aux_bad = 0;
+	if (!cp_aux_enabled || !program || !program->child.nodes) return;
+	NodeList *list = program->child.nodes;
+	int console = 0;
+	for (size_t i = 0; i < list->length; i++) {
+		Node *n = cf_core(list->items[i]);
+		if (!n || n->token != token_statement || n->value != token_import) continue;
+		if (n->child_kind != CHILD_NODES || !n->child.nodes) { cp_aux_bad = 1; continue; }
+		Node *spec = nodes_get(n->child.nodes, 0), *binding = nodes_get(n->child.nodes, 1);
+		if (!spec || !binding) { cp_aux_bad = 1; continue; }
+		if (spec->types != token_builtin || spec->child_kind != CHILD_STRS) continue;
+		Text *module = texts_join(spec->child.strs);
+		int kind = text_eq(module, "performance") ? 0 : text_eq(module, "date") ? 1 : -1;
+		Text *direct = cp_aux_id(binding);
+		if (direct && kind >= 0) {
+			if (cp_clock_count == CP_AUX || cp_aux_find(cp_clock_binding, cp_clock_count, direct) >= 0) cp_aux_bad = 1;
+			else { cp_clock_binding[cp_clock_count] = direct; cp_clock_kind[cp_clock_count++] = kind; }
+		} else if (binding->child_kind == CHILD_NODES && binding->child.nodes) {
+			for (size_t j = 0; j < binding->child.nodes->length; j++) {
+				Text *member = cp_aux_id(binding->child.nodes->items[j]);
+				if (!member) continue;
+				if (text_eq(module, "sys") && text_eq(member, "console")) console = 1;
+				if (kind >= 0 && text_eq(member, "now")) {
+					if (cp_clock_count == CP_AUX || cp_aux_find(cp_clock_binding, cp_clock_count, member) >= 0) cp_aux_bad = 1;
+					else { cp_clock_binding[cp_clock_count] = member; cp_clock_kind[cp_clock_count++] = kind + 2; }
+				}
+			}
+		}
+	}
+	if (!console) cp_aux_bad = 1;
+
+	for (size_t i = 0; i < list->length; i++) {
+		Node *n = cf_unwrap_expr(list->items[i]);
+		int owner = -1;
+		if (n && n->token == token_expression && n->props == token_assignment && n->child_kind == CHILD_NODES && n->child.nodes) {
+			Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
+			if (cp_aux_id(lhs) && rhs && rhs->token == token_literal && rhs->value == token_function)
+				owner = cp_fun_of(lhs);
+		}
+		cp_aux_discover(list->items[i], owner);
+	}
+	for (size_t i = 0; i < list->length; i++) {
+		Node *n = cf_unwrap_expr(list->items[i]);
+		int owner = -1;
+		if (n && n->token == token_expression && n->props == token_assignment && n->child_kind == CHILD_NODES && n->child.nodes) {
+			Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
+			if (cp_aux_id(lhs) && rhs && rhs->token == token_literal && rhs->value == token_function)
+				owner = cp_fun_of(lhs);
+		}
+		cp_aux_validate(list->items[i], owner);
+	}
+	for (int i = 0; i < cp_aux_count; i++) {
+		if (cp_aux_find(cp_clock_binding, cp_clock_count, cp_aux_name[i]) >= 0) cp_aux_bad = 1;
+	}
+	if (cp_aux_bad) {
+		cp_clock_count = cp_aux_count = cp_aux_used = 0;
+		cp_aux_enabled = 0;
+	}
+}
+
+/* Emit a clock read. */
+static void cp_aux_emit_clock (Buf *buf, Node *n, int owner) {
+	n = cf_unwrap_expr(n);
+	int k = cp_aux_clock_call(n);
+	if (k >= 0) {
+		put(buf, cp_clock_kind[k] % 2 ? "cf_clock_now(1)" : "cf_clock_now(0)");
+		return;
+	}
+	int v = cp_aux_find(cp_aux_name, cp_aux_count, cp_aux_id(n));
+	if (v >= 0) {
+		if (cp_aux_owner[v] >= 0 && cp_aux_owner[v] == owner) {
+			put(buf, "cp_clock_local");
+			put_i64(buf, v);
+		} else {
+			put(buf, "cf_clock_get(");
+			put_i64(buf, v);
+			put(buf, ")");
+		}
+		return;
+	}
+	if (cp_aux_numeric_literal(n)) {
+		put(buf, "any_to_dec(");
+		put_i64(buf, n->literal_coef);
+		put(buf, ",");
+		put_i64(buf, n->props);
+		put(buf, ")");
+		return;
+	}
+	NodeList *c = n->child.nodes;
+	if (c->length == 1) {
+		put(buf, "any_to_sub(any_to_dec(0,0),");
+		cp_aux_emit_clock(buf, c->items[0], owner);
+		put(buf, ")");
+		return;
+	}
+	put(buf, n->props == token_addition ? "any_to_add(" : n->props == token_subtract ? "any_to_sub("
+		: n->props == token_multiply ? "any_to_mul(" : "any_to_div(");
+	cp_aux_emit_clock(buf, c->items[0], owner);
+	put(buf, ",");
+	cp_aux_emit_clock(buf, c->items[1], owner);
+	put(buf, ")");
+}
+
+/* Emit an auxiliary statement. */
+static int cp_aux_emit (Buf *buf, Node *n) {
+	int aux = cp_aux_stmt(n);
+	if (!aux) return 0;
+	n = cf_unwrap_expr(cf_core(n));
+	int owner = cp_here ? cp_fn_ix : -1;
+	if (aux == 1) {
+		Node *rhs = NULL;
+		Node *lhs = cp_aux_assignment(n, &rhs);
+		int v = cp_aux_find(cp_aux_name, cp_aux_count, cp_aux_id(lhs));
+		put(buf, "{");
+		if (cp_aux_owner[v] >= 0) {
+			put(buf, "cp_clock_local");
+			put_i64(buf, v);
+			put(buf, "=");
+			cp_aux_emit_clock(buf, rhs, owner);
+			put(buf, ";}");
+		} else {
+			put(buf, "cf_clock_set(");
+			put_i64(buf, v);
+			put(buf, ",");
+			cp_aux_emit_clock(buf, rhs, owner);
+			put(buf, ");}");
+		}
+		return 1;
+	}
+	Node *args = cp_call_prop(n, "console", "print");
+	size_t count = args->child.nodes->length;
+	put(buf, "{i64 cp_log[");
+	put_i64(buf, (int64_t)(count ? count : 1));
+	put(buf, "];");
+	for (size_t i = 0; i < count; i++) {
+		Node *a = args->child.nodes->items[i];
+		put(buf, "cp_log[");
+		put_i64(buf, (int64_t)i);
+		put(buf, "]=");
+		Text *str = cp_aux_string(a);
+		if (str) {
+			put(buf, "str_to_any(_s");
+			put_i64(buf, string_slot(str));
+			put(buf, ")");
+		} else cp_aux_emit_clock(buf, a, owner);
+		put(buf, ";");
+	}
+	put(buf, "cf_capture_print(");
+	put_i64(buf, (int64_t)count);
+	put(buf, ",cp_log);}");
+	return 1;
+}
+
+/* Statement the certified program path can run. */
 static int cp_stmt_ok (Node *n) {
 	if (!n || cp_bad) return 0;
+	if (cp_aux_stmt(n)) return 1;
 	if (n->token == token_subroutine || (n->token == token_expression && n->value != token_operator)) return cp_body_ok(n);
 	Node *core = cf_core(n);
 	if (core && core->token == token_statement && core->value == token_import) return 1;
@@ -623,6 +988,7 @@ static int cp_stmt_ok (Node *n) {
 	return 0;
 }
 
+/* Collect top-level function literals. */
 static void cp_collect_funs (Node *program) {
 	if (!program || !program->child.nodes) return;
 	for (size_t i = 0; i < program->child.nodes->length; i++) {
@@ -637,22 +1003,26 @@ static void cp_collect_funs (Node *program) {
 	}
 }
 
+/* Whether the certified program path can take over the whole program. */
 static int cf_program_ready (Node *program);
 
+/* Emit a certified program expression. */
 static void cp_emit_expr (Buf *buf, Node *n);
+/* Emit one certified program statement. */
 static void cp_emit_stmt (Buf *buf, Node *n);
+/* Emit a statement list. */
 static void cp_emit_body (Buf *buf, Node *body);
 
-static Node *cp_here;
 static int cp_local[CP_NAMES];
-static int cp_fn_ix;
 static int cp_jobs;
 static int cp_in_par, cp_job_emit;
 static Node *cp_job_loop[32];
 static Node *cp_job_fn[32];
 static int cp_job_fn_ix[32];
+/* Whether n is a parameter of the function being emitted. */
 static int cp_param (Node *n);
 
+/* Mark names assigned in a function as locals. */
 static void cp_mark_locals (Node *n) {
 	if (!n) return;
 	Node *core = cf_core(n);
@@ -676,6 +1046,7 @@ static void cp_mark_locals (Node *n) {
 		for (size_t i = 0; i < n->child.nodes->length; i++) cp_mark_locals(n->child.nodes->items[i]);
 }
 
+/* Whether n is a parameter of the function being emitted. */
 static int cp_param (Node *n) {
 	if (!cp_here || !n || n->token != token_identifier || !n->child.str) return -1;
 	Node *params = cp_here->child.nodes ? cp_here->child.nodes->items[0] : NULL;
@@ -687,6 +1058,7 @@ static int cp_param (Node *n) {
 	return -1;
 }
 
+/* Emit a scalar name as a certified local. */
 static void cp_put_scalar (Buf *buf, Node *n) {
 	int p = cp_param(n);
 	if (p >= 0) {
@@ -708,6 +1080,7 @@ static void cp_put_scalar (Buf *buf, Node *n) {
 	put(buf, "]");
 }
 
+/* Emit a certified program expression. */
 static void cp_emit_expr (Buf *buf, Node *n) {
 	n = cf_unwrap_expr(n);
 	if (n->token == token_literal) {
@@ -787,6 +1160,7 @@ static void cp_emit_expr (Buf *buf, Node *n) {
 	put(buf, ")");
 }
 
+/* Whether n writes the array element at index. */
 static int cp_index_write (Node *n, Node *index) {
 	n = cf_unwrap_expr(n);
 	if (!n || n->props != token_assignment || !n->child.nodes) return 0;
@@ -797,6 +1171,7 @@ static int cp_index_write (Node *n, Node *index) {
 		&& text_equal(ix->child.str, index->child.str);
 }
 
+/* Loop body assigns locals and writes array elements only at the counted index. */
 static int cp_body_writes_only_index (Node *body, Node *index) {
 	body = cf_core(body);
 	if (!body || !body->child.nodes) return 0;
@@ -827,6 +1202,7 @@ static int cp_body_writes_only_index (Node *body, Node *index) {
 	return writes > 0;
 }
 
+/* Emit an array name. */
 static void cp_put_arr (Buf *buf, Node *arr) {
 	int p = cp_param(arr);
 	int id = arr && arr->token == token_identifier ? cp_id(arr) : -1;
@@ -834,6 +1210,7 @@ static void cp_put_arr (Buf *buf, Node *arr) {
 	else put_i64(buf, id);
 }
 
+/* See whether a loop only reads one array and writes another. */
 static int cp_alias_walk (Buf *buf, Node *n, int *writes, int *reads, Node **wn, Node **rn) {
 	if (!n) return 1;
 	Node *e = cf_unwrap_expr(n);
@@ -849,6 +1226,7 @@ static int cp_alias_walk (Buf *buf, Node *n, int *writes, int *reads, Node **wn,
 	return 1;
 }
 
+/* Emit a loop that copies or updates arrays without overlapping aliases. */
 static void cp_emit_alias (Buf *buf, Node *body) {
 	int writes = 0, reads = 0;
 	Node *wn[8], *rn[8];
@@ -862,8 +1240,28 @@ static void cp_emit_alias (Buf *buf, Node *body) {
 	}
 }
 
+/* Whether n mentions an auxiliary clock or print name. */
+static int cp_aux_contains (Node *n, unsigned *seen) {
+	if (!n) return 0;
+	if (cp_aux_stmt(n)) return 1;
+	Text *id = cp_aux_id(n);
+	if (id) {
+		int f = cp_fun_of(n);
+		if (f >= 0 && !(*seen & (1u << f))) {
+			*seen |= 1u << f;
+			if (cp_aux_contains(cp_fun[f], seen)) return 1;
+		}
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes)
+		for (size_t i = 0; i < n->child.nodes->length; i++)
+			if (cp_aux_contains(n->child.nodes->items[i], seen)) return 1;
+	return 0;
+}
+
+/* Emit one certified program statement. */
 static void cp_emit_stmt (Buf *buf, Node *n) {
 	Node *core = cf_core(n);
+	if (cp_aux_emit(buf, n)) return;
 	if (core && core->token == token_statement && core->value == token_import) return;
 	if (core && core->token == token_statement && core->value == token_return) {
 		put(buf, "return ");
@@ -908,6 +1306,10 @@ static void cp_emit_stmt (Buf *buf, Node *n) {
 		Node *index = init && init->child.nodes ? init->child.nodes->items[0] : NULL;
 		int independent = !cp_in_par && cp_here && index && index->token == token_identifier && cond && cond->props == token_less_than
 			&& cp_body_writes_only_index(core->child.nodes->items[1], index) && cp_jobs < 32;
+		if (independent && cp_aux_used) {
+			unsigned seen = 0;
+			if (cp_aux_contains(core, &seen)) independent = 0;
+		}
 		if (independent) {
 			int job = cp_jobs++;
 			cp_job_loop[job] = core;
@@ -1020,6 +1422,7 @@ static void cp_emit_stmt (Buf *buf, Node *n) {
 	}
 }
 
+/* Emit a statement list. */
 static void cp_emit_body (Buf *buf, Node *body) {
 	body = cf_core(body);
 	if (!body) return;
@@ -1035,11 +1438,13 @@ static void cp_emit_body (Buf *buf, Node *body) {
 	for (size_t i = 0; i < body->child.nodes->length; i++) cp_emit_stmt(buf, body->child.nodes->items[i]);
 }
 
-static int cf_program_ready (Node *program) {
+/* Try to compile the whole program in certified float. Returns 1 on success. */
+static int cf_program_try (Node *program) {
 	cp_n = cp_nf = cp_prints = cp_bad = 0;
 	cp_par = 0;
 	if (!program || program->token != token_subroutine || !program->child.nodes) return 0;
 	cp_collect_funs(program);
+	cp_aux_prepare(program);
 	for (size_t i = 0; i < program->child.nodes->length && !cp_bad; i++) if (!cp_stmt_ok(program->child.nodes->items[i])) {
 		cp_bad = 1;
 	}
@@ -1060,6 +1465,7 @@ static int cf_program_ready (Node *program) {
 			for (size_t i = 0; i < body->child.nodes->length; i++) {
 				Node *p = cf_unwrap_expr(body->child.nodes->items[i]);
 				if (!cp_is_print(p)) continue;
+				if (cp_aux_stmt(p)) continue;
 				Node *args = cp_call_prop(p, "console", "print");
 				Node *value = NULL;
 				if (!args || !args->child.nodes || cp_fixed_digits(args->child.nodes->items[0], &value) < 0) return 0;
@@ -1129,6 +1535,13 @@ static int cf_program_ready (Node *program) {
 			else { put(out, "cfv cp_p"); put_i64(out, i); }
 		}
 		put(out, "){");
+		for (int a = 0; a < cp_aux_count; a++) {
+			if (cp_aux_owner[a] == f) {
+				put(out, "i64 cp_clock_local");
+				put_i64(out, a);
+				put(out, "=nil_to_any(0);");
+			}
+		}
 		for (size_t i = 0; i < np; i++) {
 			int id = cp_id(params->child.nodes->items[i]);
 			if (!cp_array[id]) continue;
@@ -1146,7 +1559,8 @@ static int cf_program_ready (Node *program) {
 		put(out, "return cf_make(0,0);}");
 	}
 
-	put(out, "static int cf_try(void){cp_bad=0;mod_math();");
+	if (cp_aux_used) put(out, "static int cf_try_inner(void){cp_bad=0;mod_math();cf_capture_begin();");
+	else put(out, "static int cf_try(void){cp_bad=0;mod_math();");
 	for (int i = 0; i < cp_n; i++) {
 		put(out, "cp_a[");
 		put_i64(out, i);
@@ -1156,6 +1570,8 @@ static int cf_program_ready (Node *program) {
 	}
 	cp_emit_body(out, program);
 	put(out, "return !cp_bad;}");
+	if (cp_aux_used)
+		put(out, "static int cf_try(void){int ok=cf_try_inner();cf_capture_end(ok);return ok;}");
 	for (int job = 0; job < cp_jobs; job++) {
 		Node *core = cp_job_loop[job];
 		NodeList *head = core->child.nodes->items[0]->child.nodes;
@@ -1178,4 +1594,459 @@ static int cf_program_ready (Node *program) {
 		cp_here = NULL;
 	}
 	return 1;
+}
+
+
+/* ------------------------------------------------------------------ independent numeric regions
+
+   When the whole program cannot run in certified float, a contiguous top-level region may still do so.
+   Earlier pure declarations are replayed inside the region. Code outside the region runs normally,
+   provided it does not share the region's mutable state. */
+
+typedef struct {
+	Text **items;
+	size_t length;
+	size_t capacity;
+} CpNames;
+
+/* Whether set contains name. */
+static int cp_names_has (CpNames *set, Text *name) {
+	if (!name) return 0;
+	for (size_t i = 0; i < set->length; i++) if (text_equal(set->items[i], name)) return 1;
+	return 0;
+}
+
+/* Add name to set. */
+static void cp_names_add (CpNames *set, Text *name) {
+	if (!name || cp_names_has(set, name)) return;
+	if (set->length == set->capacity) {
+		size_t cap = set->capacity ? set->capacity * 2 : 16;
+		Text **items = realloc(set->items, cap * sizeof(Text *));
+		if (!items) ally_fatal("ally: out of memory");
+		set->items = items;
+		set->capacity = cap;
+	}
+	set->items[set->length++] = name;
+}
+
+/* Named property read. */
+static int cp_property_access (Node *n) {
+	return n && n->token == token_expression && n->child_kind == CHILD_NODES && n->child.nodes
+		&& n->child.nodes->length == 2
+		&& (n->props == token_properties || n->props == token_properties_optional
+			|| n->props == token_assignment_properties || n->props == token_assignment_properties_optional);
+}
+
+/* Identifier text, or NULL. */
+static Text *cp_ident (Node *n) {
+	return n && n->token == token_identifier && n->child_kind == CHILD_STR ? n->child.str : NULL;
+}
+
+/* mode 0: all referenced identifiers; mode 1: declarations only */
+static void cp_collect_names (Node *n, CpNames *set, int declarations) {
+	if (!n) return;
+	Text *id = cp_ident(n);
+	if (id && (!declarations || n->types == TYPE_DECLARED)) cp_names_add(set, id);
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		int property = cp_property_access(n);
+		for (size_t i = 0; i < n->child.nodes->length; i++) {
+			if (property && i == 1) continue;
+			cp_collect_names(n->child.nodes->items[i], set, declarations);
+		}
+	}
+	if (n->superclass) cp_collect_names(n->superclass, set, declarations);
+}
+
+/* Import statement. */
+static int cp_is_import (Node *n) {
+	n = cf_core(n);
+	return n && n->token == token_statement && n->value == token_import;
+}
+
+/* Import of a builtin the certified path can leave in place. */
+static int cp_builtin_import (Node *n) {
+	if (!cp_is_import(n)) return 0;
+	n = cf_core(n);
+	if (n->child_kind != CHILD_NODES) return 0;
+	Node *spec = nodes_get(n->child.nodes, 0);
+	return spec && spec->types == token_builtin && spec->child_kind == CHILD_STRS;
+}
+
+/* Declaration, with its initializer stored to *rhs. */
+static Node *cp_declaration (Node *n, Node **rhs) {
+	n = cf_unwrap_expr(n);
+	if (!n || n->token != token_expression || n->value != token_operator
+			|| (n->props != token_assignment && n->props != token_initialize)
+			|| n->child_kind != CHILD_NODES || !n->child.nodes || n->child.nodes->length != 2) return NULL;
+	Node *lhs = n->child.nodes->items[0];
+	if (!cp_ident(lhs) || lhs->types != TYPE_DECLARED) return NULL;
+	*rhs = cf_unwrap_expr(n->child.nodes->items[1]);
+	return lhs;
+}
+
+/* Expression built only from constants. */
+static int cp_constant_expr (Node *n, CpNames *constants) {
+	n = cf_unwrap_expr(n);
+	if (!n) return 0;
+	if (n->token == token_literal) return n->value == token_number && n->literal_exact == 1;
+	if (n->token == token_identifier) return cp_names_has(constants, cp_ident(n));
+	if (n->token != token_expression || n->value != token_operator || n->child_kind != CHILD_NODES || !n->child.nodes) return 0;
+	if (n->props == token_subtract && n->child.nodes->length == 1)
+		return cp_constant_expr(n->child.nodes->items[0], constants);
+	if ((n->props == token_addition || n->props == token_subtract || n->props == token_multiply || n->props == token_division)
+			&& n->child.nodes->length == 2)
+		return cp_constant_expr(n->child.nodes->items[0], constants) && cp_constant_expr(n->child.nodes->items[1], constants);
+	return 0;
+}
+
+/* Classify earlier declarations that can be repeated when the region starts.
+   1 = builtin import, 2 = function declaration, 3 = numeric constant expression. */
+static int cp_replay_kind (Node *n, CpNames *constants) {
+	if (cp_builtin_import(n)) return 1;
+	Node *rhs = NULL;
+	Node *lhs = cp_declaration(n, &rhs);
+	if (!lhs || !rhs) return 0;
+	if (rhs->token == token_literal && rhs->value == token_function) return lhs->constant ? 2 : 0;
+	if ((lhs->declared == token_decimal || lhs->declared == token_variable) && cp_constant_expr(rhs, constants)) return 3;
+	return 0;
+}
+
+/* Assignment operator. */
+static int cp_write_operator (int64_t p) {
+	return token_assignee(p) || p == token_initialize || p == token_increment || p == token_decrement
+		|| p == token_assignment_membership || p == token_assignment_properties
+		|| p == token_assignment_properties_optional;
+}
+
+/* Collect names n assigns. */
+static void cp_collect_writes (Node *n, CpNames *writes, Node *skip_declaration) {
+	if (!n) return;
+	Text *id = cp_ident(n);
+	if (id && n->types == TYPE_DECLARED && n != skip_declaration) cp_names_add(writes, id);
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		NodeList *c = n->child.nodes;
+		if (n->token == token_expression && c->length > 0) {
+			Node *lhs = cf_unwrap_expr(c->items[0]);
+			int write = cp_write_operator(n->props);
+			if (write && lhs) {
+				if (cp_ident(lhs)) cp_names_add(writes, cp_ident(lhs));
+				else if (lhs->child_kind == CHILD_NODES) cp_collect_names(lhs, writes, 0);
+			}
+		}
+		if ((n->value == token_for_in || n->value == token_for_of || n->props == token_for_in || n->props == token_for_of)
+				&& c->length > 0)
+			cp_collect_names(c->items[0], writes, 0);
+		for (size_t i = 0; i < c->length; i++) cp_collect_writes(c->items[i], writes, skip_declaration);
+	}
+	if (n->superclass) cp_collect_writes(n->superclass, writes, skip_declaration);
+}
+
+/* Whether the program imports module.member as local before end. */
+static int cp_import_binds (Node *program, size_t end, const char *module, const char *member, const char *local) {
+	int found = 0;
+	for (size_t i = 0; i < end; i++) {
+		Node *n = program->child.nodes->items[i];
+		if (!cp_builtin_import(n)) continue;
+		n = cf_core(n);
+		Node *spec = nodes_get(n->child.nodes, 0), *binding = nodes_get(n->child.nodes, 1);
+		if (!binding) continue;
+		Text *name = texts_join(spec->child.strs);
+		if (!text_eq(name, module)) continue;
+		if (!member) {
+			Text *id = cp_ident(binding);
+			if (id && text_eq(id, local)) found = 1;
+		} else if (binding->child_kind == CHILD_NODES && binding->child.nodes) {
+			for (size_t j = 0; j < binding->child.nodes->length; j++) {
+				Text *id = cp_ident(binding->child.nodes->items[j]);
+				if (id && text_eq(id, member) && text_eq(id, local)) found = 1;
+			}
+		}
+	}
+	return found;
+}
+
+/* Whether n prints a toFixed value. */
+static int cp_has_fixed_print (Node *n) {
+	if (!n) return 0;
+	Node *args = cp_call_prop(n, "console", "print");
+	Node *value = NULL;
+	if (args && args->child_kind == CHILD_NODES && args->child.nodes && args->child.nodes->length == 1
+			&& cp_fixed_digits(args->child.nodes->items[0], &value) >= 0) return 1;
+	if (n->child_kind == CHILD_NODES && n->child.nodes)
+		for (size_t i = 0; i < n->child.nodes->length; i++) if (cp_has_fixed_print(n->child.nodes->items[i])) return 1;
+	return 0;
+}
+
+/* Try compiling statements [left, right] as a certified region. */
+static int cp_region_try (Node *program, size_t left, size_t right) {
+	NodeList *list = program->child.nodes;
+	size_t len = list->length;
+	unsigned char *selected = calloc(len, 1);
+	unsigned char *replay = calloc(len, 1);
+	Node **items = malloc(len * sizeof(Node *));
+	if (!selected || !replay || !items) ally_fatal("ally: out of memory");
+	int result = 0;
+	CpNames used = {0}, declared = {0}, constants = {0}, replayed_constants = {0};
+	CpNames region_writes = {0}, outside_writes = {0};
+
+	for (size_t i = left; i <= right; i++) selected[i] = 1;
+
+	/* Earlier declarations that the region depends on. */
+	for (size_t i = 0; i < left; i++) {
+		replay[i] = (unsigned char)cp_replay_kind(list->items[i], &constants);
+		if (replay[i] == 3) {
+			Node *rhs = NULL;
+			Node *lhs = cp_declaration(list->items[i], &rhs);
+			cp_names_add(&constants, cp_ident(lhs));
+		}
+	}
+	int changed = 1;
+	while (changed) {
+		changed = 0;
+		used.length = 0;
+		for (size_t i = 0; i < len; i++) if (selected[i]) cp_collect_names(list->items[i], &used, 0);
+		for (size_t i = 0; i < left; i++) {
+			if (selected[i] || !replay[i]) continue;
+			CpNames binds = {0};
+			if (replay[i] == 1) {
+				Node *imp = cf_core(list->items[i]);
+				cp_collect_names(nodes_get(imp->child.nodes, 1), &binds, 0);
+			} else {
+				Node *rhs = NULL;
+				cp_names_add(&binds, cp_ident(cp_declaration(list->items[i], &rhs)));
+			}
+			for (size_t j = 0; j < binds.length; j++) {
+				if (cp_names_has(&used, binds.items[j])) {
+					selected[i] = 1;
+					changed = 1;
+					break;
+				}
+			}
+			free(binds.items);
+		}
+	}
+
+	size_t count = 0;
+	for (size_t i = 0; i < len; i++) {
+		if (!selected[i]) continue;
+		Node *n = list->items[i];
+		if (cp_is_import(n)) {
+			if (!cp_builtin_import(n)) goto done;
+			Node *imp = cf_core(n);
+			cp_collect_names(nodes_get(imp->child.nodes, 1), &declared, 0);
+		} else {
+			Node *core = cf_core(n);
+			if (core && core->token == token_statement && core->value == token_return) goto done;
+			cp_collect_names(n, &declared, 1);
+		}
+		items[count++] = n;
+		if (i < left && replay[i] == 3) {
+			Node *rhs = NULL;
+			cp_names_add(&replayed_constants, cp_ident(cp_declaration(n, &rhs)));
+		}
+	}
+
+	int console_ok = cp_import_binds(program, right + 1, "sys", "console", "console");
+	int math_ok = cp_import_binds(program, right + 1, "math", NULL, "math");
+	if (!console_ok) goto done;
+
+	/* Every value read by the region must originate in the region or its replayed declarations. */
+	for (size_t i = 0; i < used.length; i++) {
+		Text *name = used.items[i];
+		if (cp_names_has(&declared, name)) continue;
+		if (text_eq(name, "console") && console_ok) continue;
+		if (text_eq(name, "math") && math_ok) continue;
+		goto done;
+	}
+
+	/* Writes made by the region, excluding the replayed declarations themselves. */
+	for (size_t i = left; i <= right; i++) cp_collect_writes(list->items[i], &region_writes, NULL);
+	for (size_t i = 0; i < left; i++) {
+		if (!selected[i] || replay[i] != 2) continue;
+		Node *rhs = NULL;
+		Node *lhs = cp_declaration(list->items[i], &rhs);
+		cp_collect_writes(rhs, &region_writes, lhs);
+	}
+
+	for (size_t i = 0; i < len; i++) {
+		if (selected[i]) continue;
+		cp_collect_writes(list->items[i], &outside_writes, NULL);
+	}
+
+	for (size_t i = 0; i < len; i++) {
+		if (selected[i]) continue;
+		CpNames outside = {0};
+		cp_collect_names(list->items[i], &outside, 0);
+		int conflict = 0;
+		for (size_t j = 0; j < outside.length && !conflict; j++) {
+			Text *name = outside.items[j];
+			if (!cp_names_has(&used, name) && !cp_names_has(&declared, name)) continue;
+
+			int clock_builtin = 0;
+			for (size_t k = 0; k < len; k++) {
+				if (!cp_builtin_import(list->items[k])) continue;
+				Node *imp = cf_core(list->items[k]);
+				Node *spec = nodes_get(imp->child.nodes, 0), *binding = nodes_get(imp->child.nodes, 1);
+				Text *module = texts_join(spec->child.strs);
+				if (!text_eq(module, "performance") && !text_eq(module, "date")) continue;
+				CpNames binds = {0};
+				cp_collect_names(binding, &binds, 0);
+				if (cp_names_has(&binds, name)) clock_builtin = 1;
+				free(binds.items);
+			}
+			int builtin = clock_builtin || (text_eq(name, "console") && console_ok) || (text_eq(name, "math") && math_ok);
+			if (builtin) {
+				/* The import itself declares the builtin; any other declaration or write conflicts. */
+				if (cp_builtin_import(list->items[i])) continue;
+				if (cp_names_has(&outside_writes, name)) conflict = 1;
+				for (size_t k = 0; k < len && !conflict; k++) {
+					if (!selected[k] || cp_is_import(list->items[k])) continue;
+					CpNames d = {0};
+					cp_collect_names(list->items[k], &d, 1);
+					if (cp_names_has(&d, name)) conflict = 1;
+					free(d.items);
+				}
+				continue;
+			}
+
+			/* An earlier numeric constant may be read outside when neither side changes it. */
+			if (cp_names_has(&replayed_constants, name)
+					&& !cp_names_has(&region_writes, name)
+					&& !cp_names_has(&outside_writes, name)) continue;
+			conflict = 1;
+		}
+		free(outside.items);
+		if (conflict) goto done;
+	}
+
+	{
+		NodeList saved = *list;
+		list->items = items;
+		list->length = count;
+		list->capacity = count;
+		cp_aux_enabled = 0;
+		result = cf_program_try(program);
+		if (!result) {
+			cp_aux_enabled = 1;
+			result = cf_program_try(program);
+		}
+		*list = saved;
+	}
+	if (result) {
+		cp_partial_program = program;
+		cp_partial_start = left;
+		cp_partial_end = right;
+	}
+
+done:
+	free(selected);
+	free(replay);
+	free(items);
+	free(used.items);
+	free(declared.items);
+	free(constants.items);
+	free(replayed_constants.items);
+	free(region_writes.items);
+	free(outside_writes.items);
+	return result;
+}
+
+/* Whether n calls a function that prints. */
+static int cp_calls_printing_function (Node *n, CpNames *printers) {
+	if (!n) return 0;
+	if (n->token == token_expression && n->props == token_expression && n->child_kind == CHILD_NODES && n->child.nodes) {
+		Text *callee = cp_ident(nodes_get(n->child.nodes, 0));
+		if (cp_names_has(printers, callee)) return 1;
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes)
+		for (size_t i = 0; i < n->child.nodes->length; i++)
+			if (cp_calls_printing_function(n->child.nodes->items[i], printers)) return 1;
+	return 0;
+}
+
+/* Entry: whole-program certified float, then independent regions. */
+static int cf_program_ready (Node *program) {
+	cp_partial_program = NULL;
+	cp_aux_enabled = 0;
+	if (cf_program_try(program)) return 1;
+	cp_aux_enabled = 1;
+	if (cf_program_try(program)) return 1;
+	if (!program || program->token != token_subroutine || program->child_kind != CHILD_NODES || !program->child.nodes) return 0;
+	NodeList *list = program->child.nodes;
+	size_t len = list->length;
+	if (len < 2) return 0;
+
+	CpNames printers = {0};
+	for (size_t i = 0; i < len; i++) {
+		Node *n = cf_unwrap_expr(list->items[i]);
+		if (!n || n->token != token_expression || n->child_kind != CHILD_NODES || !n->child.nodes || n->child.nodes->length != 2) continue;
+		Node *lhs = n->child.nodes->items[0], *rhs = n->child.nodes->items[1];
+		if (cp_ident(lhs) && rhs && rhs->token == token_literal && rhs->value == token_function && cp_has_fixed_print(rhs))
+			cp_names_add(&printers, cp_ident(lhs));
+	}
+	if (!printers.length) return 0;
+
+	unsigned char *ok = calloc(len, 1);
+	if (!ok) ally_fatal("ally: out of memory");
+	cp_n = cp_nf = cp_prints = cp_bad = 0;
+	cp_collect_funs(program);
+	cp_aux_enabled = 1;
+	cp_aux_prepare(program);
+	int aux_available = cp_aux_enabled;
+	for (size_t i = 0; i < len; i++) {
+		Node *n = list->items[i];
+		if (!n) continue;
+		if (cp_is_import(n)) {
+			ok[i] = (unsigned char)cp_builtin_import(n);
+			continue;
+		}
+		Node *core = cf_core(n);
+		if (core && core->token == token_statement && core->value == token_return) continue;
+
+		/* Collect functions visible here, preferring those nearest to this statement when the
+		   certified path's function limit would otherwise be exceeded. */
+		cp_n = cp_nf = cp_prints = cp_bad = 0;
+		for (size_t j = 0; j < len; j++) {
+			Node *d = cf_unwrap_expr(list->items[j]);
+			if (!d || d->token != token_expression || d->props != token_assignment || d->child_kind != CHILD_NODES || !d->child.nodes) continue;
+			Node *lhs = nodes_get(d->child.nodes, 0), *rhs = nodes_get(d->child.nodes, 1);
+			if (!cp_ident(lhs) || !rhs || rhs->token != token_literal || rhs->value != token_function) continue;
+			if (cp_nf == CP_FUNS) break;
+			cp_fun[cp_nf] = rhs;
+			cp_fun_name[cp_nf++] = cp_ident(lhs);
+		}
+		cp_aux_enabled = aux_available;
+		ok[i] = (unsigned char)(cp_stmt_ok(n) && !cp_bad);
+	}
+
+	int budget = 256;
+	for (size_t center = 0; center < len && budget > 0; center++) {
+		if (!ok[center]) continue;
+		Node *rhs = NULL;
+		if (cp_declaration(list->items[center], &rhs) && rhs && rhs->token == token_literal && rhs->value == token_function) continue;
+		if (!cp_calls_printing_function(list->items[center], &printers)) continue;
+
+		size_t first = center, last = center;
+		while (first > 0 && ok[first - 1]) first--;
+		while (last + 1 < len && ok[last + 1]) last++;
+
+		/* Try the largest region first, then remove statements from either edge. */
+		size_t max_left = center - first, max_right = last - center;
+		for (size_t removed = 0; removed <= max_left + max_right && budget > 0; removed++) {
+			for (size_t dl = 0; dl <= removed && budget > 0; dl++) {
+				size_t dr = removed - dl;
+				if (dl > max_left || dr > max_right) continue;
+				size_t left = first + dl, right = last - dr;
+				budget--;
+				if (cp_region_try(program, left, right)) {
+					free(ok);
+					free(printers.items);
+					return 0;
+				}
+			}
+		}
+	}
+	free(ok);
+	free(printers.items);
+	return 0;
 }

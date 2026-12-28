@@ -1,3 +1,5 @@
+const benchStart = performance.now()
+
 const N = 1000
 
 let sum = 0, bytes = 0
@@ -25,3 +27,5 @@ for (let y = 0; y < N; y++) {
 	}
 }
 console.log(bytes, sum)
+
+console.log('clbg-elapsed-ms', performance.now() - benchStart)

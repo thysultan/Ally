@@ -1,6 +1,9 @@
 // the same program with the vectors and sums as flt (64-bit floats) and the counters as int (64-bit integers)
 import sys as {console}
 import math as math
+import performance as performance
+
+dec benchStart = performance.now()
 
 int N = 1000
 
@@ -54,3 +57,5 @@ fun main {
 }
 
 main()
+
+console.print('clbg-elapsed-ms', performance.now() - benchStart)

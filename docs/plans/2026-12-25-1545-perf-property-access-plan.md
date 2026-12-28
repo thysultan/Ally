@@ -186,7 +186,7 @@ U1 → U2 → U3 → U4 → U5 → U6 → U7 → U8. Allocation paths are remove
 **Dependencies:** none.
 
 **Files:**
-- `src/compiler.c`
+- `src/compile.c`
 - `etc/runtime.h`
 - `etc/runtime.c`
 - `tests/numbers/flt_general_reads.ally`, `tests/numbers/flt_general_reads.out`
@@ -215,7 +215,7 @@ U1 → U2 → U3 → U4 → U5 → U6 → U7 → U8. Allocation paths are remove
 **Dependencies:** U1.
 
 **Files:**
-- `src/compiler.c`
+- `src/compile.c`
 - `tests/numbers/flt_literal_operands.ally`, `tests/numbers/flt_literal_operands.out`
 
 **Approach:**
@@ -242,7 +242,7 @@ U1 → U2 → U3 → U4 → U5 → U6 → U7 → U8. Allocation paths are remove
 **Dependencies:** U1.
 
 **Files:**
-- `src/compiler.c`
+- `src/compile.c`
 - `etc/runtime.c`, `etc/runtime.h`
 - `tests/objects/literal_shapes.ally`, `tests/objects/literal_shapes.out`
 
@@ -272,7 +272,7 @@ U1 → U2 → U3 → U4 → U5 → U6 → U7 → U8. Allocation paths are remove
 **Dependencies:** U1.
 
 **Files:**
-- `src/compiler.c`
+- `src/compile.c`
 - `etc/runtime.h`, `etc/runtime.c`
 - `tests/numbers/polymorphic_sites.ally`, `tests/numbers/polymorphic_sites.out`
 
@@ -302,7 +302,7 @@ U1 → U2 → U3 → U4 → U5 → U6 → U7 → U8. Allocation paths are remove
 
 **Files:**
 - `etc/runtime.c`, `etc/runtime.h`
-- `src/compiler.c`
+- `src/compile.c`
 - `tests/objects/megamorphic_and_dynamic_keys.ally`, `tests/objects/megamorphic_and_dynamic_keys.out`
 
 **Approach:**
@@ -331,7 +331,7 @@ U1 → U2 → U3 → U4 → U5 → U6 → U7 → U8. Allocation paths are remove
 **Dependencies:** U4.
 
 **Files:**
-- `src/compiler.c`
+- `src/compile.c`
 - `tests/numbers/property_chains.ally`, `tests/numbers/property_chains.out`
 
 **Approach:**
@@ -359,7 +359,7 @@ U1 → U2 → U3 → U4 → U5 → U6 → U7 → U8. Allocation paths are remove
 
 **Files:**
 - `etc/runtime.c`, `etc/runtime.h`
-- `src/compiler.c` (only to export `_rs`, `_re` and their bounds, and the static shape words and site caches, to the runtime as roots)
+- `src/compile.c` (only to export `_rs`, `_re` and their bounds, and the static shape words and site caches, to the runtime as roots)
 - `tests/gc/short_lived_objects.ally`, `tests/gc/short_lived_objects.out`
 - `tests/gc/roots.ally`, `tests/gc/roots.out`
 
@@ -430,5 +430,5 @@ U1 → U2 → U3 → U4 → U5 → U6 → U7 → U8. Allocation paths are remove
 
 - Every requirement R1–R14 holds, shown by the Verification Contract gates.
 - Every unit's test scenarios exist as `.ally`/`.out` pairs under `tests/` and pass.
-- No code from abandoned approaches remains in `src/compiler.c` or `etc/runtime.*` (for example, unused single-entry site code once U4 lands).
+- No code from abandoned approaches remains in `src/compile.c` or `etc/runtime.*` (for example, unused single-entry site code once U4 lands).
 - Backups and scratch files used during the work (`/tmp/compiler_*.c`, hand-edited C) are not part of the diff.
