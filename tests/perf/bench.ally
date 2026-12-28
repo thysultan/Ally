@@ -46,9 +46,9 @@ time('fibint', () {
 })
 
 time('closure', () {
-	var n = 0
-	var add = (dec k) { n += k }
-	for dec i = 0, i < 30000000, i++ { add(1) }
+	int n = 0
+	var add = (int k) { n += k }
+	for int i = 0, i < 30000000, i++ { add(1) }
 	return n
 })
 

@@ -294,6 +294,8 @@ static int direct_pending, direct_hits;
    function live in _ilN, returns jump to _ieN, and a recursive call stays a call. */
 static Node *inline_fn;
 static int64_t inline_slot, inline_label = -1;
+/* Set while an assignment compiles its left operand, so a constant name still yields its slot. */
+static int identifier_target;
 static Node *inline_active[16];
 static int inline_depth;
 /* Tail-call compilation. tail_fn is the function whose body is being emitted, tail_label is the
@@ -338,6 +340,8 @@ static void shape_analyze (Node *program);
 static int inline_call_ok (Node *fn, Node *args);
 /* How many argument-area slots the inlined body needs. */
 static int64_t inline_stack_need (Node *n, int64_t need);
+/* Slots an inlined body needs for its parameters and locals. */
+static int64_t inline_slot_count (Node *fn);
 /* the operands of an operator whose value is discarded (a statement other than the last of its block,
    or any statement of a loop body, whose value the loop does not produce), and the loop body compiling */
 static NodeList *discarded_op;
@@ -565,7 +569,7 @@ static Text *compile_identifier (int64_t value, Node *child, Node *frame, int64_
 		put(&buf, "sub_close(pax);rax=sub_to_any(pax);");
 		return finish(&buf);
 	}
-	if (!child->self) {
+	if (!child->self && !identifier_target) {
 		Node *scope = child->frame ? child->frame : frame;
 		Node *target = child->target ? child->target : scope;
 		int field = child->types && target && target->types == token_subroutine;
@@ -4119,11 +4123,7 @@ static Text *lf_inline (Node *n, Node *frame) {
 	Node *fn = stable_callee(callee);
 	Node *params = fn->child.nodes->items[0];
 	Node *body = fn->child.nodes->items[1];
-	int64_t slots = fn->count > 0 ? fn->count : 1;
-	for (size_t i = 0; i < params->child.nodes->length; i++) {
-		Node *p = params->child.nodes->items[i];
-		if (p->index + 1 > slots) slots = p->index + 1;
-	}
+	int64_t slots = inline_slot_count(fn);
 	int64_t label = call_tmp++;
 	Buf buf = buf_new();
 	put(&buf, "({i64 _il");
@@ -6376,7 +6376,18 @@ static int lf_float_writes (Node *n, Node *frame) {
 }
 
 /* a loop whose field writes may be floats or decimals chooses by the values it starts with */
+/* a loop whose field writes may be floats or decimals chooses by the values it starts with.
+   A loop compiled inside another fast loop restores that loop's tables afterward. */
+static Text *compile_fast_loop_try (Node *n, Text *general);
 static Text *compile_fast_loop (Node *n, Text *general) {
+	if (!lf_live) return compile_fast_loop_try(n, general);
+	LfSave saved;
+	lf_save(&saved);
+	Text *text = compile_fast_loop_try(n, general);
+	lf_restore(&saved);
+	return text;
+}
+static Text *compile_fast_loop_try (Node *n, Text *general) {
 	if (cf_plain_fallback) return general;
 	int floats = lf_float_writes(n, n);
 	if (!floats) return compile_fast_loop_copy(n, general);
@@ -6449,18 +6460,26 @@ static int vl_prefix (Node *n) {
 static int vl_fits (Node *loop, Node *body) {
 	if (vl_off || !body || body->token != token_subroutine || body->child_kind != CHILD_NODES || !body->child.nodes) return 0;
 	if (body->types == token_subroutine || !hoist_pure(loop) || frame_has(body, token_continue)) return 0;
+	LfSave saved;
+	int held = lf_live;
+	if (held) lf_save(&saved);
 	lf_n = lf_nframes = lf_full = 0;
 	lf_collect_frames(loop);
 	lf_exclude_float = 1;
 	int lf_ok = !lf_full && lf_loop_ok(loop);
 	lf_exclude_float = 0;
+	int fits = 1;
 	if (lf_ok) {
-		for (int k = 0; k < lf_n; k++) if (lf_array[k] == 1) return 0;
+		for (int k = 0; k < lf_n; k++) if (lf_array[k] == 1) fits = 0;
 	}
-	NodeList *entries = body->child.nodes;
-	size_t fast = fast_suffix(entries, body), p = 0;
-	while (p < fast && vl_prefix(entries->items[p])) p++;
-	return p > 0 || (p == fast && fast < entries->length);
+	if (fits) {
+		NodeList *entries = body->child.nodes;
+		size_t fast = fast_suffix(entries, body), p = 0;
+		while (p < fast && vl_prefix(entries->items[p])) p++;
+		fits = p > 0 || (p == fast && fast < entries->length);
+	}
+	if (held) lf_restore(&saved);
+	return fits;
 }
 
 /* whether anything in n assigns a variable named name */
@@ -6735,7 +6754,7 @@ static Node *fun_nodes[FUN_MAX];
 static int fun_n;
 static Node *ready_id[READY_MAX];
 static int ready_n;
-static int inline_ok_fn[FUN_MAX], inline_pure_fn[FUN_MAX], memo_need_fn[FUN_MAX];
+static int inline_ok_fn[FUN_MAX], inline_pure_fn[FUN_MAX], memo_pure_fn[FUN_MAX], memo_need_fn[FUN_MAX];
 static void memo_classify (Node *program);
 
 /* Drop expression wrappers that only hold one child. */
@@ -7363,27 +7382,55 @@ static void init_walk (Node *n, unsigned char *ready) {
 	}
 }
 
-/* Whether an identifier's target frame is this function. */
+/* Whether an identifier is declared by this function or by a block inside it. */
 static int inline_local_id (Node *id, Node *fn) {
-	if (!id || id->token != token_identifier || id->global || id->self) return 0;
-	Node *target = id->target ? id->target : id->frame;
-	return target == fn;
-}
-
-/* A name declared by the function or by a block inside it. Captured outer names are not owned. */
-static int inline_owned_id (Node *id, Node *fn) {
-	if (!id || id->token != token_identifier || id->global || id->self) return 0;
+	if (!id || id->token != token_identifier || id->global || id->self || !fn) return 0;
 	Node *target = id->target ? id->target : id->frame;
 	for (int hops = 0; target && hops < 64; hops++, target = target->frame) if (target == fn) return 1;
 	return 0;
 }
 
-/* A pure body uses its own locals, reads no outer state, and changes nothing outside itself.
-   Statement blocks are part of that body. Object and array literals are not. */
-static int inline_pure (Node *n, Node *fn) {
+/* A name declared by the function or by a block inside it. Captured outer names are not owned. */
+static int inline_owned_id (Node *id, Node *fn) {
+	return inline_local_id(id, fn);
+}
+
+/* Raise slots to cover every local identifier declared by fn. */
+static int64_t inline_slot_walk (Node *n, Node *fn, int64_t slots) {
+	if (!n) return slots;
+	if (inline_local_id(n, fn) && n->index + 1 > slots) slots = n->index + 1;
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) slots = inline_slot_walk(n->child.nodes->items[i], fn, slots);
+	}
+	return slots;
+}
+
+/* Slots an inlined body needs for its parameters and locals. */
+static int64_t inline_slot_count (Node *fn) {
+	int64_t slots = fn && fn->count > 0 ? fn->count : 1;
+	if (!fn || !fn->child.nodes || !fn->child.nodes->length) return slots;
+	Node *params = fn->child.nodes->items[0];
+	if (params && params->child.nodes) {
+		for (size_t i = 0; i < params->child.nodes->length; i++) {
+			Node *p = params->child.nodes->items[i];
+			if (p && p->index + 1 > slots) slots = p->index + 1;
+		}
+	}
+	if (fn->child.nodes->length > 1) slots = inline_slot_walk(fn->child.nodes->items[1], fn, slots);
+	return slots;
+}
+
+/* A name the inlined body may read or write: a local, a captured variable, or a global. */
+static int inline_name_id (Node *id) {
+	return id && id->token == token_identifier && !id->self;
+}
+
+/* A pure body may use its own locals and other variables. It still makes no object, and it calls
+   only a stable name. Statement blocks are part of that body. Object and array literals are not. */
+static int inline_pure (Node *n, Node *fn, int closed) {
 	if (!n) return 1;
 	if (n->token == token_literal && (n->value == token_function || n->props == token_function)) return 0;
-	if (n->token == token_identifier) return inline_owned_id(n, fn);
+	if (n->token == token_identifier) return closed ? inline_owned_id(n, fn) : inline_name_id(n);
 	if (n->token == token_subroutine && (n->types == token_subroutine || n->types == token_membership)) return 0;
 	if (n->token == token_membership) return 0;
 	if (n->token == token_statement && (n->value == token_try || n->value == token_throw || n->value == token_break
@@ -7396,15 +7443,15 @@ static int inline_pure (Node *n, Node *fn) {
 			Node *callee = n->child_kind == CHILD_NODES && n->child.nodes ? bind_unwrap(n->child.nodes->items[0]) : NULL;
 			Node *args = n->child_kind == CHILD_NODES && n->child.nodes && n->child.nodes->length > 1 ? n->child.nodes->items[1] : NULL;
 			if (!stable_callee(callee)) return 0;
-			return inline_pure(args, fn);
+			return inline_pure(args, fn, closed);
 		}
 		if (assign_op(n->props)) {
 			Node *lhs = n->child_kind == CHILD_NODES && n->child.nodes ? bind_unwrap(n->child.nodes->items[0]) : NULL;
-			if (!inline_owned_id(lhs, fn)) return 0;
+			if (closed ? !inline_owned_id(lhs, fn) : !inline_name_id(lhs)) return 0;
 		}
 	}
 	if (n->child_kind == CHILD_NODES && n->child.nodes) {
-		for (size_t i = 0; i < n->child.nodes->length; i++) if (!inline_pure(n->child.nodes->items[i], fn)) return 0;
+		for (size_t i = 0; i < n->child.nodes->length; i++) if (!inline_pure(n->child.nodes->items[i], fn, closed)) return 0;
 	}
 	return 1;
 }
@@ -7430,16 +7477,16 @@ static int inline_fn_ok (Node *fn) {
 }
 
 /* Whether every call in the tree is to a function classified as pure. */
-static int inline_calls_pure (Node *n) {
+static int inline_calls_pure (Node *n, int *pure) {
 	if (!n) return 1;
 	if (n->token == token_expression && n->value == token_operator && n->props == token_expression
 			&& n->child_kind == CHILD_NODES && n->child.nodes) {
 		Node *fn = stable_callee(n->child.nodes->items[0]);
 		int64_t name = fun_lookup(fn);
-		if (name < 0 || name >= FUN_MAX || !inline_pure_fn[name]) return 0;
+		if (name < 0 || name >= FUN_MAX || !pure[name]) return 0;
 	}
 	if (n->child_kind == CHILD_NODES && n->child.nodes) {
-		for (size_t i = 0; i < n->child.nodes->length; i++) if (!inline_calls_pure(n->child.nodes->items[i])) return 0;
+		for (size_t i = 0; i < n->child.nodes->length; i++) if (!inline_calls_pure(n->child.nodes->items[i], pure)) return 0;
 	}
 	return 1;
 }
@@ -7501,26 +7548,36 @@ static void inline_classify (void) {
 		Node *fn = fun_nodes[i];
 		inline_ok_fn[i] = 0;
 		inline_pure_fn[i] = 0;
+		memo_pure_fn[i] = 0;
 		if (!fn || fn->superclass || node_suspends(fn) || node_yields(fn)) continue;
 		if (fn->types == token_subroutine && !constructor_value_only(fn)) continue;
 		if (frame_has(fn, token_try) || !inline_params_ok(fn)) continue;
 		Node *body = fn->child.nodes->items[1];
 		/* a def body is stamped token_subroutine; it is still the statement list to classify */
 		if (!body || (body->types && fn->types != token_subroutine) || body->child_kind != CHILD_NODES || !body->child.nodes) continue;
-		int pure = 1;
-		for (size_t s = 0; s < body->child.nodes->length; s++) if (!inline_pure(body->child.nodes->items[s], fn)) pure = 0;
+		int pure = 1, closed = 1;
+		for (size_t s = 0; s < body->child.nodes->length; s++) {
+			if (!inline_pure(body->child.nodes->items[s], fn, 0)) pure = 0;
+			if (!inline_pure(body->child.nodes->items[s], fn, 1)) closed = 0;
+		}
 		inline_pure_fn[i] = pure;
 		inline_ok_fn[i] = pure;
+		memo_pure_fn[i] = closed;
 	}
 	for (int changed = 1; changed; ) {
 		changed = 0;
 		for (int i = 0; i < fun_n; i++) {
-			if (!inline_pure_fn[i]) continue;
-			Node *body = fun_nodes[i]->child.nodes->items[1];
-			if (inline_calls_pure(body)) continue;
-			inline_pure_fn[i] = 0;
-			inline_ok_fn[i] = 0;
-			changed = 1;
+			Node *body = fun_nodes[i] && fun_nodes[i]->child.nodes && fun_nodes[i]->child.nodes->length > 1
+				? fun_nodes[i]->child.nodes->items[1] : NULL;
+			if (inline_pure_fn[i] && !inline_calls_pure(body, inline_pure_fn)) {
+				inline_pure_fn[i] = 0;
+				inline_ok_fn[i] = 0;
+				changed = 1;
+			}
+			if (memo_pure_fn[i] && !inline_calls_pure(body, memo_pure_fn)) {
+				memo_pure_fn[i] = 0;
+				changed = 1;
+			}
 		}
 	}
 }
@@ -8196,11 +8253,7 @@ static Text *compile_stable_call (Node *callee, Node *args, Node *fn, Node *fram
 static Text *compile_inline_call (Node *fn, Node *args, Node *frame, int64_t stack, int64_t index) {
 	Node *params = fn->child.nodes->items[0];
 	Node *body = fn->child.nodes->items[1];
-	int64_t slots = fn->count > 0 ? fn->count : 1;
-	for (size_t i = 0; i < params->child.nodes->length; i++) {
-		Node *p = params->child.nodes->items[i];
-		if (p->index + 1 > slots) slots = p->index + 1;
-	}
+	int64_t slots = inline_slot_count(fn);
 	int64_t label = call_tmp++;
 	Buf buf = buf_new();
 	put(&buf, "{i64 _il");
@@ -8483,7 +8536,7 @@ static void memo_classify (Node *program) {
    only when reuse is proven and the body contains a call or a loop. */
 static int memo_arity (Node *fn) {
 	int64_t name = fun_lookup(fn);
-	if (name < 0 || name >= FUN_MAX || !inline_pure_fn[name] || !memo_need_fn[name]) return 0;
+	if (name < 0 || name >= FUN_MAX || !memo_pure_fn[name] || !memo_need_fn[name]) return 0;
 	if (!fn->child.nodes || !fn->child.nodes->items[0] || !fn->child.nodes->items[0]->child.nodes) return 0;
 	NodeList *params = fn->child.nodes->items[0]->child.nodes;
 	size_t n = params->length;
@@ -8688,7 +8741,10 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 		put(&buf, "{f64 _fv=");
 		put_text(&buf, compile_flt_expr(rhs, frame, stack, index));
 		put(&buf, ";");
+		int saved_target = identifier_target;
+		identifier_target = 1;
 		put_text(&buf, compile_dispatch(value, lhs, frame, stack, index));
+		identifier_target = saved_target;
 		put(&buf, "*pax=f64_to_bits(_fv);pax[");
 		put_i64(&buf, lit_cap);
 		put(&buf, "]=key_to_flt(rax);}");
@@ -9072,7 +9128,10 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 		int64_t t = call_tmp++;
 		Buf fused = buf_new();
 		put(&fused, "{");
+		int saved_target = identifier_target;
+		identifier_target = 1;
 		put_text(&fused, compile_dispatch(value, lhs, frame, stack, index));
+		identifier_target = saved_target;
 		put(&fused, "i64 _fc");
 		put_i64(&fused, t);
 		put(&fused, "=rax;p64 _fp");
@@ -9103,7 +9162,10 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 	Text *args = NULL;
 	Buf buf = buf_new();
 	put(&buf, "{");
+	int saved_target = identifier_target;
+	if (assign_op(value)) identifier_target = 1;
 	put_text(&buf, compile_dispatch(value, nodes_get(child, 0), frame, stack, index));
+	identifier_target = saved_target;
 	put(&buf, "i64 rbx=rax;p64 pbx=pax;{");
 	if (d >= 0) {
 		Node *params = direct_node[d]->child.nodes->items[0];
@@ -9499,7 +9561,10 @@ static Text *compile_while_copy (int64_t value, NodeList *child, Node *frame, in
 static Text *compile_for_of_bind (int64_t value, Node *head, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
 	put(&buf, "{");
+	int saved_target = identifier_target;
+	identifier_target = 1;
 	put_text(&buf, compile_dispatch(value, node_at(head, 0), frame, stack, index));
+	identifier_target = saved_target;
 	put(&buf, "i64 rbx=rax;p64 pbx=pax;*pbx=rax;}");
 	return finish(&buf);
 }
