@@ -1,0 +1,131 @@
+// Regex benchmarks. Run with: npm run perf -- regex
+// Each case warms up three times, then reports the best of three timed runs.
+import sys as {console}
+import performance as performance
+
+str long = str.repeat('the quick brown fox jumps over the lazy dog. ', 100) + 'needle 2026-12-28 echo-echo'
+str email = str.repeat('alice', 1) + '@example.com'
+str records = str.repeat('alice@example.com 123, bob@example.com 456, ', 20)
+str backtrack = str.repeat('a', 12)
+str behind = str.repeat('x', 100) + '2026-12-28 echo'
+
+def measure (name, body) {
+	var result = null
+	for int w = 0, w < 3, w++ { result = body() }
+	dec best = 0
+	for int r = 0, r < 3, r++ {
+		dec start = performance.now()
+		result = body()
+		dec elapsed = performance.now() - start
+		if r == 0 || elapsed < best { best = elapsed }
+	}
+	console.print(name, best, 'ms', result)
+}
+
+measure('literal', () {
+	int sum = 0
+	for int i = 0, i < 1000000, i++ {
+		var r = #/([a-z]+)@([a-z]+)\.com/i
+		sum += sizeof r.source
+	}
+	return sum
+})
+
+rex p_anchored = #/^[a-z]+@[a-z]+\.[a-z]+$/
+measure('anchored', () {
+	int sum = 0
+	for int i = 0, i < 200000, i++ {
+		if rex.test(p_anchored, email) { sum += 1 }
+	}
+	return sum
+})
+
+rex p_search = #/needle/
+measure('search', () {
+	int sum = 0
+	for int i = 0, i < 3000, i++ {
+		sum += str.search(long, p_search)
+	}
+	return sum
+})
+
+rex p_miss = #/absent/
+measure('miss', () {
+	int sum = 0
+	for int i = 0, i < 3000, i++ {
+		if rex.test(p_miss, long) { sum += 1 }
+	}
+	return sum
+})
+
+rex p_ignorecase = #/NEEDLE/i
+measure('ignorecase', () {
+	int sum = 0
+	for int i = 0, i < 1500, i++ {
+		sum += str.search(long, p_ignorecase)
+	}
+	return sum
+})
+
+rex p_alternation = #/cat|wolf|bird|fish|needle/
+measure('alternation', () {
+	int sum = 0
+	for int i = 0, i < 200, i++ {
+		sum += str.search(long, p_alternation)
+	}
+	return sum
+})
+
+rex p_digits = #/\d{4}-\d{2}-\d{2}/
+measure('digits', () {
+	int sum = 0
+	for int i = 0, i < 3000, i++ {
+		sum += str.search(long, p_digits)
+	}
+	return sum
+})
+
+rex p_backref = #/\b([a-z]+)-\1\b/
+measure('backref', () {
+	int sum = 0
+	for int i = 0, i < 400, i++ {
+		sum += str.search(long, p_backref)
+	}
+	return sum
+})
+
+rex p_replace = #/(\d+)/g
+measure('replace', () {
+	int sum = 0
+	for int i = 0, i < 5000, i++ {
+		sum += sizeof str.replace(records, p_replace, '[$1]')
+	}
+	return sum
+})
+
+rex p_split = #/,\s*/
+measure('split', () {
+	int sum = 0
+	for int i = 0, i < 5000, i++ {
+		sum += sizeof str.split(records, p_split)
+	}
+	return sum
+})
+
+rex p_backtrack = #/^a*a*a*b$/
+measure('backtrack', () {
+	int sum = 0
+	for int i = 0, i < 3000, i++ {
+		if rex.test(p_backtrack, backtrack) { sum += 1 }
+	}
+	return sum
+})
+
+rex p_lookbehind = #/(?<=2026-12-28 )echo/
+measure('lookbehind', () {
+	int sum = 0
+	for int i = 0, i < 2000, i++ {
+		sum += str.search(behind, p_lookbehind)
+	}
+	return sum
+})

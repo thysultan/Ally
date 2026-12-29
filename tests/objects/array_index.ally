@@ -1,0 +1,5 @@
+import sys as {console}
+var arr = [1, 2, 3]
+console.print(sizeof arr)
+console.print(arr[0])
+console.print(arr[2])

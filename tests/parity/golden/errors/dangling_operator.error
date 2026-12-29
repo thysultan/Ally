@@ -1,0 +1,2 @@
+exit 1
+tests/parity/errors/dangling_operator.ally:1:12: ally: syntax error

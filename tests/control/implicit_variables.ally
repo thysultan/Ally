@@ -1,0 +1,13 @@
+import sys as {console}
+
+for i = 0, i < 3, i++ {
+	console.print(i)
+}
+
+var r = switch a = 1 {
+	case 1 => 10
+	else 20
+}
+console.print(r)
+
+console.print(b = 42, b)

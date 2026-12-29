@@ -1,0 +1,27 @@
+import sys as {console}
+dec sq = 9
+var name = "x"
+var o = {sq: sq, n: name, t: sq + 1}
+console.print(o.sq, o.n, o.t)
+var p = {a: 1, b: a + 1, c: {a: a * 10}}
+console.print(p.a, p.b, p.c.a)
+var self = {v: 3, get: () { return self.v * 2 }}
+console.print(self.get())
+var fact = (dec n) { return n <= 1 ? 1 : n * fact(n - 1) }
+console.print(fact(5))
+def shadow (dec x) {
+	{
+		dec x = x + 1
+		console.print(x)
+	}
+	return x
+}
+console.print(shadow(4))
+def mk (dec sq) {
+	return {sq: sq, dbl: sq * 2, m: () { return sq }}
+}
+var q = mk(6)
+console.print(q.sq, q.dbl, q.m())
+var name2 = "n"
+var r = {name2}
+console.print(r.name2)

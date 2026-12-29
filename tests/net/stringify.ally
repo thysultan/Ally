@@ -1,0 +1,44 @@
+import sys as {console}
+import net as {stringify, parse}
+
+var words = ['', 'a', 'ab', 'abc', 'abcd', 'abcde', 'abcdefgh', 'ab"cd', 'abcd\\efgh', "line\nnext\tend"]
+for int i = 0, i < 10, i++ { console.print(stringify(words[i])) }
+
+var records = []
+for int i = 0, i < 4, i++ {
+	records[i] = {id: i, name: 'record', skip: fun {}, nested: {id: i + 1, name: 'inner'}}
+}
+console.print(stringify(records))
+console.print(stringify(records))
+records[1].extra = true
+records[2].skip = 'shown'
+console.print(stringify(records))
+console.print(stringify(parse(stringify(records))))
+
+var ints = []
+for int i = 0, i < 5, i++ {
+	int v = i * 12345 - 20000
+	ints[i] = v
+}
+console.print(stringify(ints))
+ints[5] = 'changed'
+console.print(stringify(ints))
+
+flt h = 1.5
+var floats = []
+floats[0] = h
+floats[1] = h * 2
+console.print(stringify(floats))
+var field = {x: 1, y: 2}
+field.x = h
+console.print(stringify(field))
+console.print(stringify(field))
+
+console.print(stringify([0, -12, 1.2300, 0.00001, 1234567890123456, 1e30, -1e-30]))
+console.print(stringify({[1, 'one'], [null, 'none']}))
+
+var first = stringify({a: 'first'})
+var second = stringify([1, 2, 3])
+console.print(first, second)
+first += '!'
+console.print(first)

@@ -1,0 +1,61 @@
+import sys as {console}
+var log = []
+def a (dec n) {
+	try {
+		if n > 1 { return n * 2 }
+		throw "small"
+	} catch e {
+		return -1
+	}
+}
+def b (dec n) {
+	try {
+		return n + 1
+	} finally {
+		log[sizeof log] = "fin" + n
+	}
+	return 0
+}
+def c (dec n) {
+	try {
+		try {
+			if n == 1 { return "inner" }
+			throw "x"
+		} finally {
+			log[sizeof log] = "in"
+		}
+	} catch e {
+		return "caught " + e
+	} finally {
+		log[sizeof log] = "out"
+	}
+	return "end"
+}
+def d () {
+	try {
+		var g = (dec k) { try { return k * 3 } finally { log[sizeof log] = "g" } }
+		return g(4)
+	} finally {
+		log[sizeof log] = "d"
+	}
+}
+def e2 () {
+	try { var q = 1 } catch e { return 9 }
+	return 5
+}
+console.print(a(5), a(0), b(3), c(1), c(2), d(), e2())
+console.print(log)
+def f2 () {
+	try {
+		try { throw "a" } catch e { throw "re-" + e } finally { log[sizeof log] = "f2in" }
+	} catch e {
+		return e
+	}
+}
+def f3 () {
+	try { throw 5 } catch e if e > 10 { return "big" } finally { log[sizeof log] = "f3" }
+	return "unreached"
+}
+console.print(f2())
+try { console.print(f3()) } catch e { console.print("outer caught", e) }
+console.print(log)

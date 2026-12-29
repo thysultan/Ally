@@ -1,0 +1,52 @@
+import sys as {console}
+
+fun make flt x, flt y, flt z {
+	return {x: x, y: y, z: z}
+}
+
+fun swapped flt x, flt y {
+	return {y: y, x: x}
+}
+
+fun mixed flt x {
+	return {name: "p", x: x, inner: {x: x * 2}, half: x / 2}
+}
+
+fun reads flt x {
+	return {x: x, y: x + 1}
+}
+
+fun run {
+	flt sum = 0
+	for int i = 0, i < 1000, i++ {
+		var o = make(i, i + 1, i + 2)
+		sum += o.x + o.y + o.z
+	}
+	return sum
+}
+
+console.print(run())
+
+var a = make(1, 2, 3)
+var b = make(4, 5, 6)
+var c = swapped(7, 8)
+console.print(a.x + b.y + c.x + c.y)
+
+var m = mixed(10)
+console.print(m.name, m.x, m.inner.x, m.half)
+
+var r = reads(3)
+console.print(r.x, r.y)
+
+a.w = 9
+a.x = a.x + 0.5
+console.print(a.x, a.y, a.z, a.w)
+
+var keys = ""
+for k in a {
+	keys = keys + k
+}
+console.print(keys)
+
+b.x = "s"
+console.print(b.x, b.y, b.z)

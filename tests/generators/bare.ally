@@ -1,0 +1,10 @@
+import sys as {console}
+
+fun nums {
+	yield
+	yield 1
+}
+
+for var x of nums() {
+	console.print(x)
+}

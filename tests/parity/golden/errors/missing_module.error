@@ -1,0 +1,2 @@
+exit 1
+tests/parity/errors/missing_module.ally:1:33: ally: missing module ./does_not_exist

@@ -1,0 +1,11 @@
+import sys as {console}
+var a = [1, 2, 3]
+var e = []
+var b = [1, 2]
+fun three var x, var y, var z => [x, y, z]
+console.print([...a], [0, ...a, 4], [...a, ...a])
+console.print([...e, 9], [...e], sizeof [...e])
+console.print([...'ab'], sizeof [...'a😀b'])
+console.print(three(...b, 3), three(0, ...e, 9))
+console.print([...[1]], [...[1, 2]], [...[]], [...[], 7], [0, ...[1, 2], 3])
+console.print(three(...[1, 2], 3), three(0, ...[], 9))

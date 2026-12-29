@@ -1,0 +1,74 @@
+// the same program with the random values and cumulative probabilities as flt (64-bit floats) and the counters
+// and generator state as int (64-bit integers)
+import sys as {console}
+import performance as performance
+
+dec benchStart = performance.now()
+
+int N = 250000
+int WIDTH = 60
+int IM = 139968
+int IA = 3877
+int IC = 29573
+int last = 42
+
+str ALU = 'GGCCGGGCGCGGTGGCTCACGCCTGTAATCCCAGCACTTTGGGAGGCCGAGGCGGGCGGATCACCTGAGGTCAGGAGTTCGAGACCAGCCTGGCCAACATGGTGAAACCCCGTCTCTACTAAAAATACAAAAATTAGCCGGGCGTGGTGGCGCGCGCCTGTAATCCCAGCTACTCGGGAGGCTGAGGCAGGAGAATCGCTTGAACCCGGGAGGCGGAGGTTGCAGTGAGCCGAGATCGCGCCACTGCACTCCAGCCTGGGCGACAGAGCGAGACTCCGTCTCAAAAA'
+
+fun random flt max {
+	last = (last * IA + IC) % IM
+	return max * last / IM
+}
+
+fun repeatFasta str src, int n {
+	int len = sizeof src
+	int pos = 0
+	while n > 0 {
+		int lineLen = WIDTH
+		if n < WIDTH { lineLen = n }
+		str line = ''
+		for int i = 0, i < lineLen, i++ {
+			line += src[pos]
+			pos++
+			if pos == len { pos = 0 }
+		}
+		console.print(line)
+		n -= lineLen
+	}
+}
+
+fun randomFasta var chars, var probs, int n {
+	int count = sizeof chars
+	var cumulative = []
+	flt acc = 0
+	for int i = 0, i < count, i++ {
+		acc += probs[i]
+		cumulative[i] = acc
+	}
+	while n > 0 {
+		int lineLen = WIDTH
+		if n < WIDTH { lineLen = n }
+		str line = ''
+		for int i = 0, i < lineLen, i++ {
+			flt r = random(1)
+			int k = 0
+			while k < count - 1 && r >= cumulative[k] { k++ }
+			line += chars[k]
+		}
+		console.print(line)
+		n -= lineLen
+	}
+}
+
+var iubChars = ['a', 'c', 'g', 't', 'B', 'D', 'H', 'K', 'M', 'N', 'R', 'S', 'V', 'W', 'Y']
+var iubProbs = [0.27, 0.12, 0.12, 0.27, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02]
+var sapChars = ['a', 'c', 'g', 't']
+var sapProbs = [0.3029549426680, 0.1979883004921, 0.1975473066391, 0.3015094502008]
+
+console.print('>ONE Homo sapiens alu')
+repeatFasta(ALU, 2 * N)
+console.print('>TWO IUB ambiguity codes')
+randomFasta(iubChars, iubProbs, 3 * N)
+console.print('>THREE Homo sapiens frequency')
+randomFasta(sapChars, sapProbs, 5 * N)
+
+console.print('clbg-elapsed-ms', performance.now() - benchStart)

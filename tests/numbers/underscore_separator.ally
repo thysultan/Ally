@@ -1,0 +1,7 @@
+import sys as {console}
+
+dec a = 64_000
+dec b = 1_000.2_5
+dec c = 0xff_f0
+dec d = 1e3
+console.print(a, b, c, d)

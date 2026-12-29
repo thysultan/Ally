@@ -1,0 +1,16 @@
+ell
+i
+null
+{source:a,flags:i}
+false
+true
+false
+false
+true true
+2 [source,flags] true true
+true
+false
+{source:changed,flags:i} {source:a,flags:i} {source:a,flags:i} true
+true 1 [b,b] bxb
+null null null
+{source:,flags:} true

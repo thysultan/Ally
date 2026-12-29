@@ -1,0 +1,12 @@
+import sys as {console}
+fun counter {
+  var n = 0
+  return () {
+    n += 1
+    return n
+  }
+}
+var c = counter()
+console.print(c())
+console.print(c())
+console.print(c())

@@ -1,0 +1,2 @@
+fun lib { return 11 }
+export {lib}

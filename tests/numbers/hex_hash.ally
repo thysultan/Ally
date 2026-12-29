@@ -1,0 +1,5 @@
+import sys as {console}
+
+dec a = 64.5
+dec b = #0366d6
+console.print(b, b == 0x0366d6, #A, #a, 0xAF, #ff_ff)

@@ -1,0 +1,49 @@
+import sys as {console}
+import performance as performance
+
+int N = 20000000
+var held = null
+dec start = 0
+dec sum = 0
+dec sink = 0
+int odd = 1
+int even = 2
+
+fun one { return 1 }
+
+fun object {
+	held = {n: 1}
+	return held
+}
+
+fun awaited int a, int b, int c {
+	if a % 2 == 0 { return await c }
+	return await b
+}
+
+sum = 0
+start = performance.now()
+for int i = 0, i < N, i++ { sum += one() }
+console.print('call', performance.now() - start, 'ms', sum)
+
+sum = 0
+start = performance.now()
+for int i = 0, i < N, i++ { sum += await one() }
+console.print('await', performance.now() - start, 'ms', sum)
+
+sum = 0
+start = performance.now()
+for int i = 0, i < N, i++ { sum += object().n }
+console.print('object', performance.now() - start, 'ms', sum)
+
+sum = 0
+start = performance.now()
+for int i = 0, i < N, i++ { sum += (await object()).n }
+console.print('await_object', performance.now() - start, 'ms', sum)
+
+sum = 0
+start = performance.now()
+for int i = 0, i < 2000, i++ { sum += await awaited(i, odd, even) }
+dec elapsed = performance.now() - start
+sink += sum
+console.print('await_fn', elapsed, 'ms', sink)

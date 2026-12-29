@@ -1,0 +1,2 @@
+import sys as {console}
+console.print(1, 'a', 2.5)

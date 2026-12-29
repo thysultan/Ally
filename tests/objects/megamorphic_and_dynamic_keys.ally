@@ -1,0 +1,74 @@
+import sys as {console}
+
+fun m0 flt x, flt y { return {x: x, y: y} }
+fun m1 flt y, flt x { return {y: y, x: x} }
+fun m2 flt a, flt x, flt y { return {a: a, x: x, y: y} }
+fun m3 flt x, flt b, flt y { return {x: x, b: b, y: y} }
+fun m4 flt c, flt d, flt x, flt y { return {c: c, d: d, x: x, y: y} }
+fun m5 flt e, flt y, flt f, flt x { return {e: e, y: y, f: f, x: x} }
+fun m6 flt g, flt h, flt i, flt x, flt y { return {g: g, h: h, i: i, x: x, y: y} }
+fun m7 flt j, flt k, flt y, flt x { return {j: j, k: k, y: y, x: x} }
+
+var arr = [m0(1, 2), m1(3, 4), m2(0, 5, 6), m3(7, 0, 8), m4(0, 0, 9, 10), m5(0, 11, 0, 12), m6(0, 0, 0, 13, 14), m7(0, 0, 15, 16)]
+
+fun sum8 int n {
+	flt sum = 0
+	for int r = 0, r < n, r++ {
+		var o = arr[r & 7]
+		sum += o.x + o.y
+	}
+	return sum
+}
+console.print(sum8(8000))
+
+fun bump8 int n {
+	for int r = 0, r < n, r++ {
+		var o = arr[r & 7]
+		o.x += 1
+	}
+}
+bump8(16)
+console.print(sum8(8))
+
+arr[5].x = "no"
+fun guarded int n {
+	flt sum = 0
+	for int r = 0, r < n, r++ {
+		var o = arr[r & 7]
+		if r & 7 != 5 {
+			sum += o.x + o.y
+		}
+	}
+	return sum
+}
+console.print(guarded(80))
+
+var keys = ['a', 'b', 'c', 'd']
+var rec = {a: 1.5, b: 2.5, c: 3.5, d: 4.5}
+fun dyn int n {
+	flt sum = 0
+	for int r = 0, r < n, r++ {
+		var k = keys[r & 3]
+		sum += rec[k]
+	}
+	return sum
+}
+console.print(dyn(400))
+
+var missing = rec['zz']
+console.print(missing)
+
+fun dynset int n {
+	for int r = 0, r < n, r++ {
+		var k = keys[r & 3]
+		flt v = rec[k]
+		rec[k] = v * 2
+	}
+}
+dynset(4)
+console.print(rec.a, rec.b, rec.c, rec.d)
+
+var made = 'a' + 'b'
+rec[made] = 7
+rec['c'] = "text"
+console.print(rec.ab, rec[made], rec['ab'], rec.c, rec['c'])

@@ -1,0 +1,6 @@
+import sys as {console}
+obj object = {dec len = 0, str text = 'q'}
+obj array = [['hello'], ['world']]
+fun name dec age, obj subjects, obj person => 'return' + age
+fun twice var a => a * 2
+console.print(object.text, object, array, name(1, [], {}), twice(4))

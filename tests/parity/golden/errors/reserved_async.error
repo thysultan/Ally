@@ -1,0 +1,2 @@
+exit 1
+tests/parity/errors/reserved_async.ally:1:10: ally: invalid variable

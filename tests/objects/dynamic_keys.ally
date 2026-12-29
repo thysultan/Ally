@@ -1,0 +1,12 @@
+import sys as {console}
+var o = {var a = 1}
+console.print(o.missing, sizeof o)
+o.b = 2
+o.a = 10
+console.print(o.a, o.b, sizeof o, o)
+var d = {}
+var k = "x"
+d[k] = 42
+d["y"] = 99
+d[k] = 7
+console.print(d[k], d["y"], d["z"], sizeof d, d)

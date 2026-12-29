@@ -1,0 +1,6 @@
+import sys as {console}
+dec n = 4
+fl_ok = 0
+dec f = 1
+var x = 'x'
+console.print(n, f, x)

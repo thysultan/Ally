@@ -1,0 +1,12 @@
+import sys as {console}
+obj d = {['age', 27], ['year', 1989]}
+console.print(d, d['age'], d.year, sizeof d, typeof d, 'age' in d, keyof d)
+var k = {}
+obj e = {[k, 27], ['year', 1989], [1, 'one']}
+console.print(e[k], e[{}], e[1], sizeof e, sizeof {[1, '1']})
+obj f = {var a = 1, ['b', 2], var c = 3}
+console.print(f, f.a, f.b, f.c)
+console.print('foo' in {var foo = 1}, 'bar' in {var foo = 1}, k in e)
+e['year'] = 2000
+e['nope'] = 1
+console.print(e['year'], sizeof e, [5, 6][1])

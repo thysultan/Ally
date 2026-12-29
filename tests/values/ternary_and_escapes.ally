@@ -1,0 +1,6 @@
+import sys as {console}
+var c = 0
+c += 1 > 0 ? 1 : 0
+c += 0 > 1 ? 5 : 2
+console.print(c)
+console.print(sizeof "a\nb", sizeof "a\tb", sizeof "a\\b", str.charCodeAt("a\nb", 1), str.charCodeAt("a\nb", 2))

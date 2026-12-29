@@ -1,0 +1,32 @@
+import sys as {console}
+
+var table = {}
+for dec i = 0, i < 50, i++ { table[i] = i * i }
+console.print(sizeof table, table[7], table[7.0], table[70e-1], table[49], table[50])
+table[1.0] = 'one'
+console.print(sizeof table, table[1])
+
+var names = {}
+for dec i = 0, i < 20, i++ { names['n' + i] = i }
+str word = 'abc'
+names['a'] = 'letter'
+console.print(names[word[0]], names['n19'], names['n20'], sizeof names)
+
+var keyA = [1]
+var keyB = [1]
+var refs = {}
+for dec i = 0, i < 10, i++ { refs['pad' + i] = i }
+refs[keyA] = 'A'
+console.print(refs[keyA], refs[keyB], refs['pad9'])
+
+var wide = {a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10}
+wide.k = 11
+wide.a = 100
+console.print(wide.a, wide.j, wide.k, wide.z, sizeof wide)
+
+var copy = {...table, extra: true}
+console.print(sizeof copy, copy[49], copy[1], copy.extra)
+
+var zero = {}
+for dec i = 0, i < 12, i++ { zero[i - 1] = 'v' + i }
+console.print(zero[0], zero[-1], zero[10], sizeof zero)

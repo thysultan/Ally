@@ -1,0 +1,66 @@
+import sys as {console}
+import performance as performance
+
+dec benchStart = performance.now()
+
+dec N = 10
+
+var perm = []
+var perm1 = []
+var count = []
+for dec i = 0, i < N, i++ {
+	perm[i] = 0
+	perm1[i] = i
+	count[i] = 0
+}
+dec maxFlips = 0
+dec checksum = 0
+dec permCount = 0
+dec r = N
+var running = true
+while running {
+	while r != 1 {
+		count[r - 1] = r
+		r--
+	}
+	for dec i = 0, i < N, i++ { perm[i] = perm1[i] }
+	dec flips = 0
+	dec k = perm[0]
+	while k != 0 {
+		dec lo = 0
+		dec hi = k
+		while lo < hi {
+			dec t = perm[lo]
+			perm[lo] = perm[hi]
+			perm[hi] = t
+			lo++
+			hi--
+		}
+		flips++
+		k = perm[0]
+	}
+	if flips > maxFlips { maxFlips = flips }
+	if permCount % 2 == 0 { checksum += flips } else { checksum -= flips }
+	var advancing = true
+	while advancing {
+		if r == N {
+			advancing = false
+			running = false
+		} else {
+			dec p0 = perm1[0]
+			for dec i = 0, i < r, i++ { perm1[i] = perm1[i + 1] }
+			perm1[r] = p0
+			count[r] = count[r] - 1
+			if count[r] > 0 {
+				advancing = false
+			} else {
+				r++
+			}
+		}
+	}
+	permCount++
+}
+console.print(checksum)
+console.print('Pfannkuchen(' + N + ') = ' + maxFlips)
+
+console.print('clbg-elapsed-ms', performance.now() - benchStart)

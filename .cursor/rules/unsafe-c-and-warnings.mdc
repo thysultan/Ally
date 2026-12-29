@@ -1,0 +1,16 @@
+---
+description: Always use the faster unsafe C form, and ignore C warnings and errors whenever a binary can still be produced.
+alwaysApply: true
+---
+
+# Unsafe C and compiler diagnostics
+
+Performance is the first priority. When the unsafe form is faster, use it: `__thread`, `restrict`, `always_inline`, unaligned loads, computed gotos, inline assembly, unchecked indexing, and overflow the surrounding code has already ruled out. A safe form that adds a call, a lock, a branch, or a bounds check is the wrong choice.
+
+- Example: a certified loop index whose interval holds one integer is converted with `(i64)llround(v)` and used with no second range check.
+- The failure that matters is a crash or a wrong result, including a segfault. A diagnostic from the C compiler is not a reason to pick the slower form.
+
+Builds of the compiler, the runtime, and generated programs pass `-w -Wno-everything`. Those flags silence warnings and every diagnostic the compiler will still compile through, including ones it otherwise treats as errors.
+
+- If the compiler can still emit the binary, the build succeeds.
+- A compile stops only when no binary can be produced, such as a syntax error, an undeclared identifier, or a missing link symbol.

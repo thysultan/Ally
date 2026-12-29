@@ -1,0 +1,58 @@
+import sys as {console}
+
+var held = 0
+
+fun one { return 1 }
+console.print(one())
+
+fun add a, b { return a + b }
+console.print(add(2, 3))
+
+fun inc a { return a + 1 }
+fun twice a { return inc(inc(a)) }
+console.print(twice(3))
+
+fun side {
+	held = held + 1
+	return held
+}
+console.print(side())
+console.print(side())
+
+fun scale = (flt x) => x * 2
+console.print(scale(1.25))
+scale = fun (x) { return 'other ' + x }
+console.print(scale(1.25))
+
+fun fib int n {
+	if n < 2 { return n }
+	return fib(n - 1) + fib(n - 2)
+}
+console.print(fib(10))
+
+fun wide a {
+	return a + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1
+}
+console.print(wide(1))
+
+fun pick a {
+	if a < 0 { return 0 - a }
+	return a
+}
+console.print(pick(-4))
+console.print(pick(4))
+
+fun early { return later() }
+fun later { return 7 }
+console.print(early())
+
+fun counter {
+	var n = 0
+	return () {
+		n += 1
+		return n
+	}
+}
+var c = counter()
+console.print(c())
+console.print(c())

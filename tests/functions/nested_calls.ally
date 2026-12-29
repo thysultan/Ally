@@ -1,0 +1,8 @@
+import sys as {console}
+
+var props = {
+	var a = 1
+	var b = 2
+	var d = (var x) => x * 4
+}
+console.print(props.a, props.b, props.d(2))

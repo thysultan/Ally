@@ -1,0 +1,22 @@
+import sys as {console}
+import math as math
+
+dec N = 100
+
+fun calc {
+	var a = []
+	for dec i = 0, i < N, i++ {
+		a[i] = i + 1
+	}
+	dec s = 0
+	for dec j = 0, j < N, j++ {
+		s += a[j]
+	}
+	console.print(dec.toFixed(math.sqrt(s), 4))
+}
+
+var message = 'before'
+console.print(message)
+calc()
+message = 'after'
+console.print(message, N)

@@ -1,0 +1,29 @@
+import net as {serve, stringify}
+
+fun ready {
+	await 1
+	return 'async-ok'
+}
+
+fun handler req {
+	if req.path == '/echo' {
+		return {status: 200, body: req.body}
+	}
+	if req.path == '/json' {
+		obj headers = {}
+		headers['content-type'] = 'application/json'
+		return {status: 200, headers: headers, body: stringify({n: 3})}
+	}
+	if req.path == '/missing' {
+		return {status: 404, body: 'no'}
+	}
+	if req.path == '/throw' {
+		throw 'boom'
+	}
+	if req.path == '/await' {
+		return await ready()
+	}
+	return 'hello ' + req.method + ' ' + req.path
+}
+
+serve({port: 18782, hostname: '127.0.0.1'}, handler)

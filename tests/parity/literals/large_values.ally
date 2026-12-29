@@ -1,0 +1,2 @@
+import sys as {console}
+console.print(9007199254740993, 1e21, 123456789012345678)

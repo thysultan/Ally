@@ -1,0 +1,11 @@
+import sys as {console}
+fun pick var x {
+  switch x {
+    case 1 => return 'a'
+    case 2 => return 'b'
+    else => return 'c'
+  }
+}
+console.print(pick(1))
+console.print(pick(2))
+console.print(pick(9))

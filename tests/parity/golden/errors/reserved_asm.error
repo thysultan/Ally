@@ -1,0 +1,2 @@
+exit 1
+tests/parity/errors/reserved_asm.ally:1:8: ally: invalid variable

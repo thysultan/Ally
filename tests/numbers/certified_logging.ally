@@ -1,0 +1,23 @@
+import sys as {console}
+import math as math
+import performance as performance
+
+console.print('begin')
+dec started = performance.now()
+
+fun calc {
+	var a = []
+	for dec i = 0, i < 100, i++ {
+		a[i] = i + 1
+	}
+	dec s = 0
+	for dec j = 0, j < 100, j++ {
+		s += a[j]
+	}
+	console.print('calculating')
+	console.print(dec.toFixed(math.sqrt(s), 4))
+	console.print('difference', started - started)
+}
+
+calc()
+console.print('end')

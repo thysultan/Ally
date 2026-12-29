@@ -1,0 +1,5 @@
+import sys as {console}
+
+var {a, b, c} = {a: 1, b: 2, c: 3}
+var [x, y, z] = [10, 20, 30]
+console.print(a, b, c, x, y, z)

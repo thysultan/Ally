@@ -1,0 +1,3 @@
+import './dep.ally' as {dep}
+fun value { return dep() }
+export {value}

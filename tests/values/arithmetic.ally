@@ -1,0 +1,4 @@
+import sys as {console}
+console.print(10 - 4)
+console.print(17 % 5)
+console.print(7 / 2)

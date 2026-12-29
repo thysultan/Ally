@@ -1,0 +1,2 @@
+import sys as {console}
+console.print(2 ** 10)

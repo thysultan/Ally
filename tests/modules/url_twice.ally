@@ -1,0 +1,4 @@
+import sys as {console}
+import 'https://127.0.0.1:18781/add.ally' as {add}
+import 'https://127.0.0.1:18781/add.ally' as remote
+console.print(add(1, 1), remote.add(2, 2))

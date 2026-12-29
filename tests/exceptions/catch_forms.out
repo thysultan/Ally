@@ -1,0 +1,8 @@
+bare 1
+default 1
+default 5
+big 5
+other 0
+rethrown 0
+finally
+rethrown 9

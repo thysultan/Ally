@@ -1,0 +1,10 @@
+---
+description: Ally's shared vocabulary lives in docs/CONCEPTS.md. Apply when reading, writing, or locating the project glossary.
+alwaysApply: true
+---
+
+# Domain vocabulary
+
+The project glossary is `docs/CONCEPTS.md`. Read it when canonical names for project terms matter, including dec, equal-exponent arithmetic, Fiber, and Generator. The DEC64 layout and the same-scale fast path are in `docs/dec64-arithmetic.md`.
+
+When a workflow looks for `CONCEPTS.md`, use `docs/CONCEPTS.md` and write glossary updates there.

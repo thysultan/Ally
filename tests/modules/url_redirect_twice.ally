@@ -1,0 +1,4 @@
+import sys as {console}
+import 'https://127.0.0.1:18781/redir-dep' as {value}
+import 'https://127.0.0.1:18781/redir-dep' as remote
+console.print(value(), remote.value())

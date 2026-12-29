@@ -1,0 +1,7 @@
+import sys as {console}
+
+def vec (dec x, dec y, dec z) {}
+fun dot (obj a, obj b) {
+	return a.x * b.x + a.y * b.y + a.z * b.z
+}
+console.print(dot(vec(1, 2, 3), vec(4, 5, 6)))

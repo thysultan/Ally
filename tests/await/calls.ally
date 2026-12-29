@@ -1,0 +1,28 @@
+import sys as {console}
+
+fun one {
+	return 1
+}
+
+fun wrap {
+	return await one()
+}
+
+fun plain {
+	held = {n: 4}
+	return held
+}
+
+var held = null
+
+console.print(wrap())
+console.print(await wrap())
+console.print(plain().n)
+console.print((await plain()).n)
+
+fun maybe var x {
+	return await x
+}
+
+console.print(maybe(5))
+console.print(await maybe(6))

@@ -1,0 +1,7 @@
+import sys as {console}
+var q = [7, 8]
+console.print(...q)
+console.print(1, ...q, 9)
+console.print([0, ...q])
+fun f var a, var b, var c => [a, b, c]
+console.print(f(...q, 3), f(0, ...q))

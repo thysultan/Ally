@@ -1,0 +1,25 @@
+import sys as {console}
+
+fun make flt x, flt y, flt z {
+	return {x: x, y: y, z: z}
+}
+
+fun run int n {
+	flt sum = 0
+	for int r = 0, r < n, r++ {
+		var o = make(r & 7, (r + 1) & 7, (r + 2) & 7)
+		sum += o.x + o.y + o.z
+	}
+	return sum
+}
+
+console.print(flt.toFixed(run(5000000), 0))
+
+var words = []
+for int i = 0, i < 20000, i++ {
+	var s = "w" + i
+	if i % 1000 == 0 {
+		words[sizeof words] = s
+	}
+}
+console.print(sizeof words, words[0], words[19])

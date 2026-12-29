@@ -1,0 +1,7 @@
+import sys as {console}
+for dec i = 0, i < 3, i++ { console.print(i) }
+dec pixels = 0
+for dec y = 0, y < 4, y++ {
+	for dec x = 0, x < 4, x++ { pixels++ }
+}
+console.print(pixels)

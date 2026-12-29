@@ -1,0 +1,6 @@
+import sys as {console}
+
+dec a = 64.5
+str s = 1
+obj o = 'x'
+console.print(a, s, o)

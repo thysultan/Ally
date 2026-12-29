@@ -1,0 +1,22 @@
+import sys as {console}
+import net as {fetch, parse}
+
+console.print('start')
+
+fun load url {
+	var got = await fetch(url)
+	return got
+}
+
+var pending = load('http://127.0.0.1:18780/data.json')
+console.print('after')
+var got = await pending
+console.print(got.ok, got.status, parse(got.body).n)
+var missing = await load('http://127.0.0.1:18780/missing.ally')
+console.print(missing.status)
+
+try {
+	await fetch(1)
+} catch var e {
+	console.print('caught')
+}

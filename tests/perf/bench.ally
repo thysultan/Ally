@@ -1,0 +1,98 @@
+import sys as {console}
+import performance as performance
+import math as math
+
+def time (name, body) {
+	dec start = performance.now()
+	var result = body()
+	console.print(name, performance.now() - start, 'ms', result)
+}
+
+fun fib (dec n) {
+	if n < 2 { return n }
+	return fib(n - 1) + fib(n - 2)
+}
+
+// raw int arguments miss the whole-number memo table, so this stays a naive recursion
+fun fibint int n {
+	if n < 2 { return n }
+	return fibint(n - 1) + fibint(n - 2)
+}
+
+time('loop', () {
+	dec sum = 0
+	for dec i = 0, i < 60000000, i++ { sum += i }
+	return sum
+})
+
+time('decimal', () {
+	dec sum = 0
+	for dec i = 0, i < 25000000, i++ { sum += 0.1 }
+	return sum
+})
+
+time('decimal03', () {
+	dec x = 10000000.3
+	for dec i = 0, i < 10000000, i++ { x -= 1 }
+	return x
+})
+
+time('fib', () {
+	return fib(35)
+})
+
+time('fibint', () {
+	return fibint(35)
+})
+
+time('closure', () {
+	int n = 0
+	var add = (int k) { n += k }
+	for int i = 0, i < 30000000, i++ { add(1) }
+	return n
+})
+
+time('array', () {
+	dec sum = 0
+	for dec r = 0, r < 24, r++ {
+		var items = []
+		for dec i = 0, i < 800000, i++ { items[i] = i * 2 }
+		for dec i = 0, i < 800000, i++ { sum += items[i] }
+	}
+	return sum
+})
+
+time('object', () {
+	var point = {x: 0, y: 0}
+	for dec i = 0, i < 4000000, i++ {
+		point.x += 1
+		point.y += point.x
+	}
+	return point.y
+})
+
+time('string', () {
+	dec n = 0
+	for dec r = 0, r < 5, r++ {
+		str text = ''
+		for dec i = 0, i < 2000000, i++ { text += 'x' }
+		n += sizeof text
+	}
+	return n
+})
+
+time('math', () {
+	flt sum = 0
+	for flt i = 1, i < 1500000, i++ { sum += math.sqrt(i) }
+	return sum
+})
+
+time('dictionary', () {
+	dec sum = 0
+	for dec r = 0, r < 9, r++ {
+		var table = {}
+		for dec i = 0, i < 80000, i++ { table['k' + i] = i }
+		for dec i = 0, i < 80000, i++ { sum += table['k' + i] }
+	}
+	return sum
+})

@@ -1,0 +1,53 @@
+// float reads on the general path: alternating shapes, boxed fields, non-number fields, and a key added mid-loop
+import sys as {console}
+
+fun xy flt x, flt y { return {x: x, y: y} }
+fun yx flt y, flt x { return {y: y, x: x} }
+
+fun alternating {
+	var objs = [xy(1.5, 2), yx(3, 4.25), xy(5, 6), yx(7.5, 8)]
+	flt sum = 0
+	for int i = 0, i < 1000, i++ {
+		var o = objs[i & 3]
+		sum += o.x + o.y
+	}
+	return sum
+}
+
+fun boxed {
+	var o = {x: 1, y: 2}
+	o.x = 2.5
+	flt sum = 0
+	for int i = 0, i < 4, i++ {
+		sum += o.x
+	}
+	return sum
+}
+
+fun mixed {
+	var objs = [xy(1, 2), {x: '3', y: 4}]
+	flt sum = 0
+	for int i = 0, i < 2, i++ {
+		var o = objs[i]
+		sum += o.y
+	}
+	return sum
+}
+
+fun added {
+	var objs = [xy(1, 2), xy(3, 4), xy(5, 6)]
+	flt sum = 0
+	for int i = 0, i < 6, i++ {
+		var o = objs[i % 3]
+		if i == 2 {
+			objs[1].z = 10
+		}
+		sum += o.x + o.y
+	}
+	return sum
+}
+
+console.print(flt.toFixed(alternating(), 2))
+console.print(flt.toFixed(boxed(), 2))
+console.print(flt.toFixed(mixed(), 2))
+console.print(flt.toFixed(added(), 2))

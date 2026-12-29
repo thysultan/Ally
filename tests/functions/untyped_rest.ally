@@ -1,0 +1,9 @@
+import sys as {console}
+
+fun f (...args) { return args }
+var g = (...args) => args
+def vec (dec x) {
+	obj memory = 0..8
+	fun execute (...args) => memory[8] * x
+}
+console.print(f(1, 2), g(3), vec(2).execute())

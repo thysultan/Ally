@@ -1,0 +1,2 @@
+import 'https://127.0.0.1:18781/builtins.ally' as remote
+remote.console.print(remote.show())

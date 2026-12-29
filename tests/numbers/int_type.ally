@@ -1,0 +1,51 @@
+// int is a 64-bit integer: arithmetic wraps, / and % truncate toward zero, shift counts are taken mod 64, and
+// anything assigned to an int is truncated toward zero, saturating at the i64 range
+import sys as {console}
+
+int a = 7
+int b = 2
+console.print(a + b, a - b, a * b, a / b, a % b, -a / b, -a % b)
+console.print(a & b, a | b, a ^ b, a << 3, -a >> 1, -1 >>> 60, a << 65)
+console.print(a < b, a > b, a == 7, a != 7, a <= 7, a >= 8)
+console.print(7 / 2, a / 2.0, a / 2, typeof a, typeof (a / 2))
+
+int big = 9223372036854775807
+console.print(big + 1 == -9223372036854775807 - 1, big - 9223372036854775806)
+int t = 3.9
+int u = -3.9
+int s = '42'
+int n = null
+int huge = 1e30
+console.print(t, u, s, n, huge == big, int(2.5) + 1, int('x'))
+
+flt h = 0.5
+int c = h * 9
+console.print(c, h * a, a + h)
+for int i = 0, i < 3, i++ { console.print(i) }
+
+int k = 10
+k += 5
+k -= 1
+k *= 3
+k /= 4
+k %= 7
+k <<= 2
+k |= 1
+k ^= 3
+k &= 14
+k >>= 1
+console.print(k, k++, k, k--, k)
+
+var arr = [10, 20, 30]
+int j = 1
+console.print(arr[j], arr[j + 1], arr[-j], arr[j * 5])
+arr[j + 2] = 40
+console.print(arr, arr[0] / 7, int(arr[0] / 7))
+
+fun twice int x { return x * 2 }
+console.print(twice(21), twice(2.7))
+var add = fun int x, int y { return x + y }
+console.print(add(1, 2), add('3', 4.9))
+
+try { console.print(a / (b - 2)) } catch err { console.print(err) }
+try { console.print(a % 0) } catch err { console.print(err) }

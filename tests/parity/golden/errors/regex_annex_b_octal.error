@@ -1,0 +1,2 @@
+exit 1
+tests/parity/errors/regex_annex_b_octal.ally:1:6: ally: invalid regular expression

@@ -1,0 +1,2 @@
+import sys as {console}
+console.print(true && false, true || false, !true, !0)

@@ -1,0 +1,9 @@
+import sys as {console}
+fun fail {
+  throw 'deep'
+}
+try {
+  fail()
+} catch var e {
+  console.print(e)
+}

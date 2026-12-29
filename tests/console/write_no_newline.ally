@@ -1,0 +1,2 @@
+import sys as {console}
+console.write('no newline')
