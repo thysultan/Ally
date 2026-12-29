@@ -1,0 +1,17 @@
+import sys as {console}
+
+// An optimizing build can keep only the block header of a tree node across the
+// second recursive call. Collection has to treat that header as a reference,
+// or the left child is freed and the node comes back with a null child.
+fun bottomUp flt depth {
+	if depth == 0 { return [null, null] }
+	return [bottomUp(depth - 1), bottomUp(depth - 1)]
+}
+
+fun broken var node, int depth {
+	if depth == 0 { return node[0] != null || node[1] != null }
+	if node[0] == null || node[1] == null { return true }
+	return broken(node[0], depth - 1) || broken(node[1], depth - 1)
+}
+
+console.print(broken(bottomUp(21), 21) ? 0 : 1)

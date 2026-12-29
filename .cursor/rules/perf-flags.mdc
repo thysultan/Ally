@@ -1,13 +1,13 @@
 ---
-description: Non-tcc Ally builds default to -O3 --lto, the most aggressive driver flags.
+description: Non-tcc Ally builds default to -O2 --lto.
 alwaysApply: true
 ---
 
 # Default build flags
 
-Every Ally build that is not `--tcc` uses `-O3 --lto`. That is the driver default: `-O3` for the generated C, and LTO so the program and the runtime are optimized together.
+Every Ally build that is not `--tcc` uses `-O2 --lto`. That is the driver default: `-O2` for the generated C, and LTO so the program and the runtime are optimized together.
 
 - `ally file.ally`, `tests/perf.mjs`, `tests/props.mjs`, `tests/clbg.mjs`, and any timed or Node comparison use that default.
 - `--tcc` stays the fast unoptimized test build. Do not add LTO to it.
-- An explicit `-O0`, `-O1`, `-O2`, or `-Os` still overrides the optimization level. LTO stays on unless the build is `--tcc`.
+- An explicit `-O0`, `-O1`, `-O3`, or `-Os` still overrides the optimization level. LTO stays on unless the build is `--tcc`.
 - Example: `./builds/ally --name perf__regex tests/perf/regex.ally`

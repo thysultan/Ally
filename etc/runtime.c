@@ -2617,9 +2617,18 @@ static p64 gc_block (u64 p, heap_chunk_t **in) {
 	gc_hint = c;
 	p64 b;
 	if (c->large) {
+		if (p == (u64)c->start) p += 16;
 		b = (p64)(c->start + 16);
 	} else {
 		if (p >= (u64)c->fresh) return 0;
+		/* The allocator hands out the header, and an optimizing build may keep that
+		   address rather than the payload. The starts bit is on the payload, 16 bytes later. */
+		if (!(p & 15) && p + 16 < (u64)c->fresh) {
+			u64 payload = p + 16;
+			u64 pi = (payload - (u64)c->start) >> 4;
+			u64 self = (p - (u64)c->start) >> 4;
+			if (!(c->starts[self >> 6] & (1ULL << (self & 63))) && (c->starts[pi >> 6] & (1ULL << (pi & 63)))) p = payload;
+		}
 		u64 i = (p - (u64)c->start) >> 4;
 		/* Most heap references name the block payload, so a set starts bit ends the lookup. */
 		if (!(p & 15) && (c->starts[i >> 6] & (1ULL << (i & 63)))) {

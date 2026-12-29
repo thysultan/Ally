@@ -7,7 +7,7 @@
  * A large program is written as several C files, <name>.<i>.c, compiled at once and linked;
  * --parts sets how many.
  * --emit writes the generated C to stdout instead of building. The golden comparison uses it.
- * -O<level> sets the optimization level for the generated C (default -O3).
+ * -O<level> sets the optimization level for the generated C (default -O2).
  * A cc build also links with -flto, so the program and the runtime are optimized together.
  * --lto is accepted and is already the default for a cc build.
  * --tcc builds with tcc, which compiles many times faster than cc but does not optimize; tests build
@@ -744,7 +744,7 @@ typedef enum { RUNTIME_OBJECT, RUNTIME_LTO, RUNTIME_SHARED } RuntimeKind;
 
 /* <root>/builds/obj/runtime.o (or runtime.lto.o, or the shared library), compiled from
  * <root>/etc/runtime.c when missing or older than runtime.c, runtime.h, or runtime-regex.h.
- * The LTO object is cc -O3 -flto; the others are cc -O2.
+ * The LTO object is cc -O2 -flto; the others are cc -O2.
  * Builds run in parallel, so it is compiled under a private name and renamed into place. */
 static char *runtime_object (const char *root, const char *build, RuntimeKind kind) {
 	char *etc = cat(root, "/etc");
@@ -758,7 +758,7 @@ static char *runtime_object (const char *root, const char *build, RuntimeKind ki
 	char pid[32];
 	snprintf(pid, sizeof pid, ".%ld", (long)getpid());
 	char *temporary = cat(object, pid);
-	char *argv[20] = {"cc", cat("-I", etc), kind == RUNTIME_LTO ? "-O3" : "-O2", "-w", "-Wno-everything",
+	char *argv[20] = {"cc", cat("-I", etc), "-O2", "-w", "-Wno-everything",
 		source, "-o", temporary};
 	size_t at = 8;
 	if (kind == RUNTIME_SHARED) {
@@ -932,7 +932,7 @@ static void write_key (const char *key_path, const char *key) {
 }
 
 /* Writes <build>/<stem>.c, then compiles it with the runtime into <build>/<stem>: with cc at the
- * optimization level level (i.e. "-O3"), or with tcc, which does not optimize. A cc build links
+ * optimization level level (i.e. "-O2"), or with tcc, which does not optimize. A cc build links
  * runtime.lto.o with -flto. A large program is built in parts only when LTO is off. A program whose C, command and runtime are those
  * of the executable already there is not built again, which also spares the operating system's check
  * of a new executable on its first launch; <build>/<stem>.key records them. */
@@ -1031,7 +1031,7 @@ int main (int argc, char **argv) {
 	size_t parts = 0;
 	const char *file = NULL;
 	const char *name = NULL;
-	const char *level = "-O3";
+	const char *level = "-O2";
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--emit") == 0) {
 			emit = 1;
