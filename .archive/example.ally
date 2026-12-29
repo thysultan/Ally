@@ -1,3 +1,0 @@
-import sys as {console}
-
-console.print('Hello, World!')
