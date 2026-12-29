@@ -12,11 +12,27 @@
 
 Text state_value;
 Node *state_child = NULL;
-double state_token = 1;
+long state_token = 1;
 long state_index = 0;
 long state_line = 1;
 long state_column = 1;
 static long state_line_start = 0;
+static int state_ascii = 1;
+/* Character classes for units 0..127: 1 digit, 2 word, 4 sign. */
+static unsigned char lex_class[128];
+static int lex_class_ready;
+
+static void lex_class_init (void) {
+	if (lex_class_ready) return;
+	for (int c = 0; c < 128; c++) {
+		unsigned char k = 0;
+		if (c >= '0' && c <= '9') k |= 1;
+		if (c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) k |= 2;
+		if (c == '!' || c == '%' || c == '&' || c == '^' || c == '|' || c == '~' || (c > 41 && c < 48) || (c > 57 && c < 65)) k |= 4;
+		lex_class[c] = k;
+	}
+	lex_class_ready = 1;
+}
 double state_caret = 0;
 int64_t state_count = 0;
 Text *state_path = NULL;
@@ -24,54 +40,70 @@ TextList *state_files = NULL;
 int state_url_depth = 0;
 Loaded (*state_loader) (Text *spec, Text *from) = NULL;
 
-/* charCodeAt(i): NaN past either end, like JavaScript. */
-static double raw_char (long i) {
-	if (i < 0 || (size_t)i >= state_value.length) return NAN;
+/* charCodeAt(i): -1 past either end. Callers that need a unit treat that as absent. */
+static long raw_char (long i) {
+	if (i < 0 || (size_t)i >= state_value.length) return -1;
+	if (state_value.bytes) return state_value.bytes[i];
+	if (!state_value.units) return -1;
 	return state_value.units[i];
 }
 
+/* Source unit at i, or 0 when the cursor is past the end. */
+static long src_unit (long i) {
+	long c = raw_char(i);
+	return c < 0 ? 0 : c;
+}
+
 /* lexer_code() uses charCodeAt(i) | 0, so out-of-range reads become 0. */
-static double code_or_zero (long i) {
-	double c = raw_char(i);
-	return isnan(c) ? 0 : c;
+static long code_or_zero (long i) {
+	long c = raw_char(i);
+	return c < 0 ? 0 : c;
 }
 
-/* Index arithmetic: the JavaScript indexes are integers, so truncation is exact. */
-static long ix (double value) {
-	return (long)value;
+static long *lex_nl;
+static int lex_nl_n, lex_nl_cap;
+
+/* Index every newline so a non-adjacent jump can recover line and column without rescanning from the start. */
+static void lex_index_lines (void) {
+	lex_nl_n = 0;
+	if (!state_value.units && !state_value.bytes) return;
+	for (size_t i = 0; i < state_value.length; i++) {
+		if (src_unit((long)i) != '\n') continue;
+		if (lex_nl_n == lex_nl_cap) {
+			int next = lex_nl_cap ? lex_nl_cap * 2 : 64;
+			long *grown = realloc(lex_nl, (size_t)next * sizeof(long));
+			if (!grown) ally_fatal("ally: out of memory");
+			lex_nl = grown;
+			lex_nl_cap = next;
+		}
+		lex_nl[lex_nl_n++] = (long)i;
+	}
 }
 
-/* Recompute line and column from the start of the source. */
+/* Recompute line and column from the newline index. */
 static void locate_index (long index) {
-	long line = 1;
-	long column = 1;
-	long start = 0;
 	size_t limit = state_value.length;
 	if (index < 0) index = 0;
 	if ((size_t)index > limit) index = (long)limit;
-	if (state_value.units) {
-		for (long i = 0; i < index; i++) {
-			if (state_value.units[i] == '\n') {
-				line++;
-				column = 1;
-				start = i + 1;
-			} else {
-				column++;
-			}
-		}
+	int lo = 0, hi = lex_nl_n;
+	while (lo < hi) {
+		int mid = (lo + hi) / 2;
+		if (lex_nl[mid] < index) lo = mid + 1;
+		else hi = mid;
 	}
-	state_line = line;
-	state_column = column;
+	long start = lo ? lex_nl[lo - 1] + 1 : 0;
+	state_line = lo + 1;
+	state_column = index - start + 1;
 	state_line_start = start;
 }
 
 /* Move the cursor to an absolute index and keep line and column in step. */
-double lexer_jump (double value) {
-	long next = ix(value);
+long lexer_jump (long value) {
+	long next = value;
 	long prev = state_index;
 	state_index = next;
 	if (next == prev + 1) {
-		if (prev >= 0 && (size_t)prev < state_value.length && state_value.units[prev] == '\n') {
+		if (prev >= 0 && (size_t)prev < state_value.length && src_unit(prev) == '\n') {
 			state_line++;
 			state_column = 1;
 			state_line_start = next;
@@ -96,40 +128,53 @@ void lexer_restore_index (long index) {
 	locate_index(index);
 }
 
+/* Restore a saved cursor, including the line and column already known for that index. */
+void lexer_restore_at (long index, long line, long column, long line_start) {
+	state_index = index;
+	state_line = line;
+	state_column = column;
+	state_line_start = line_start;
+	lex_index_lines();
+}
+
+long lexer_line_start (void) {
+	return state_line_start;
+}
+
 /* Advance one unit. */
-double lexer_move (double value) {
-	lexer_jump((double)(state_index + 1));
+long lexer_move (long value) {
+	lexer_jump(state_index + 1);
 	return value;
 }
 
 /* Step back one unit. */
-double lexer_back (double value) {
-	lexer_jump((double)(state_index - 1));
+long lexer_back (long value) {
+	lexer_jump(state_index - 1);
 	return value;
 }
 
 /* Read the unit at value into state_token. Once a read passes the end, state_token stays 0. */
-double lexer_code (double value) {
+long lexer_code (long value) {
 	if (state_token) {
-		state_token = code_or_zero(ix(value));
+		state_token = code_or_zero(value);
 	}
 	return state_token;
 }
 
 /* Look ahead value units and store the result in state_token. */
-double lexer_char (double value) {
+long lexer_char (long value) {
 	state_token = lexer_look(value);
 	return state_token;
 }
 
 /* Last unit stored by lexer_char or lexer_code. */
-double lexer_scan (void) {
+long lexer_scan (void) {
 	return state_token;
 }
 
 /* Unit at the cursor plus value, without moving. */
-double lexer_look (double value) {
-	return lexer_code((double)state_index + value);
+long lexer_look (long value) {
+	return lexer_code(state_index + value);
 }
 
 /* lexer_hash: the hash step, with ToInt32 for the << operands (KTD3). */
@@ -144,9 +189,9 @@ double lexer_hash (double value, double index) {
 }
 
 /* Source slice from value to index, swapping the ends if needed. */
-Text *lexer_subs (double value, double index) {
-	long start = ix(value);
-	long end = ix(index);
+Text *lexer_subs (long value, long index) {
+	long start = value;
+	long end = index;
 	long length = (long)state_value.length;
 	if (start < 0) start = 0;
 	if (end < 0) end = 0;
@@ -157,22 +202,31 @@ Text *lexer_subs (double value, double index) {
 		start = end;
 		end = swap;
 	}
-	return text_make(state_value.units + start, (size_t)(end - start));
+	if (state_value.bytes) {
+		size_t count = (size_t)(end - start);
+		uint16_t *units = arena_alloc(ally_arena, (count + 1) * sizeof(uint16_t));
+		for (size_t i = 0; i < count; i++) units[i] = state_value.bytes[start + (long)i];
+		return text_intern(units, count);
+	}
+	return text_intern(state_value.units + start, (size_t)(end - start));
 }
 
 /* Decimal digit. */
-double lexer_numb (double value) {
-	return (value > 47 && value < 58) ? 1 : 0;
+long lexer_numb (long value) {
+	if ((unsigned long)value < 128) return (lex_class[value] & 1) != 0;
+	return 0;
 }
 
 /* Identifier unit: letter, underscore, or a unit above 127. */
-double lexer_word (double value) {
-	return ((value == 95 || value > 127) || (value > 64 && value < 91) || (value > 96 && value < 123)) ? 1 : 0;
+long lexer_word (long value) {
+	if ((unsigned long)value < 128) return (lex_class[value] & 2) != 0;
+	return value > 127;
 }
 
 /* Operator punctuation. */
-double lexer_sign (double value) {
-	return ((value == 33 || value == 37 || value == 38 || value == 94 || value == 124 || value == 126) || (value > 41 && value < 48) || (value > 57 && value < 65)) ? 1 : 0;
+long lexer_sign (long value) {
+	if ((unsigned long)value < 128) return (lex_class[value] & 4) != 0;
+	return 0;
 }
 
 /* Node pushed back by the parser, or NULL. */
@@ -195,6 +249,7 @@ static long state_error_column = 1;
 
 /* Start lexing a source text. */
 void lexer_open (Text *value) {
+	lex_class_init();
 	state_value = *value;
 	state_child = NULL;
 	state_token = 1;
@@ -202,6 +257,14 @@ void lexer_open (Text *value) {
 	state_line = 1;
 	state_column = 1;
 	state_line_start = 0;
+	state_ascii = state_value.bytes != NULL;
+	if (!state_ascii && state_value.units) {
+		state_ascii = 1;
+		for (size_t i = 0; i < state_value.length; i++) {
+			if (state_value.units[i] > 127) { state_ascii = 0; break; }
+		}
+	}
+	lex_index_lines();
 	state_loaded = 1;
 	if (!entry_path_set && state_path) {
 		entry_path = *state_path;
@@ -241,46 +304,66 @@ static const char *error_source_name (void) {
 	return out;
 }
 
-/* Skip units at or below space. Returns 10 when a newline was skipped. */
-double lexer_whitespace (double value) {
-	while (lexer_char(0)) {
-		if (lexer_scan() > 32) {
-			break;
-		}
-		/* JavaScript evaluates lexer_scan() before lexer_move(10) in the comparison */
-		double scanned = lexer_scan();
-		lexer_move(10);
-		if (scanned == 10) {
-			value = 10;
-		}
+/* Advance the cursor across one unit and keep line and column in step. */
+static void lex_step (void) {
+	long prev = state_index;
+	state_index = prev + 1;
+	if (prev >= 0 && (size_t)prev < state_value.length && src_unit(prev) == '\n') {
+		state_line++;
+		state_column = 1;
+		state_line_start = state_index;
+	} else if ((size_t)state_index <= state_value.length) {
+		state_column++;
 	}
+}
+
+/* Skip units at or below space. Returns 10 when a newline was skipped. */
+long lexer_whitespace (long value) {
+	size_t n = state_value.length;
+	while ((size_t)state_index < n) {
+		long scanned = src_unit(state_index);
+		if (!scanned || scanned > 32) break;
+		if (scanned == 10) value = 10;
+		lex_step();
+	}
+	state_token = (size_t)state_index < n ? src_unit(state_index) : 0;
+	(void)state_ascii;
 	return value;
 }
 
 /* Skip a line comment or a block comment. Block comments are not nested: the first closing pair ends them. */
-double lexer_comment (double value) {
+long lexer_comment (long value) {
+	size_t n = state_value.length;
 	if (value == 47) {
-		/* // */
-		lexer_move(lexer_move(0));
-		while (lexer_char(0)) {
-			if (lexer_move(lexer_scan()) == 10) {
-				break;
-			}
+		lex_step();
+		lex_step();
+		while ((size_t)state_index < n) {
+			long scanned = src_unit(state_index);
+			if (!scanned) break;
+			lex_step();
+			if (scanned == 10) break;
 		}
+		state_token = (size_t)state_index < n ? src_unit(state_index) : 0;
 		return 1;
 	}
 	if (value == 42) {
-		/* block comment */
-		lexer_move(lexer_move(0));
-		while (lexer_char(0)) {
-			if (lexer_move(lexer_scan()) == value) {
-				if (lexer_char(0) == 47) {
-					return lexer_move(1);
+		/* Same steps as the JavaScript port: a non-star unit advances twice. */
+		lex_step();
+		lex_step();
+		while ((size_t)state_index < n && src_unit(state_index)) {
+			long scanned = src_unit(state_index);
+			lex_step();
+			if (scanned == 42) {
+				if ((size_t)state_index < n && src_unit(state_index) == 47) {
+					lex_step();
+					state_token = (size_t)state_index < n ? src_unit(state_index) : 0;
+					return 1;
 				}
 			} else {
-				lexer_move(0);
+				lex_step();
 			}
 		}
+		state_token = (size_t)state_index < n ? src_unit(state_index) : 0;
 		return 1;
 	}
 	lexer_look(0);
@@ -308,7 +391,8 @@ double lexer_number (double value) {
 	} else if (lexer_numb(lexer_scan())) {
 		return lexer_octal(lexer_move(0));
 	} else {
-		return lexer_move(value);
+		lexer_move(0);
+		return value;
 	}
 }
 
@@ -316,8 +400,9 @@ double lexer_number (double value) {
 double lexer_octal (double value) {
 	do {
 		if (lexer_numb(lexer_scan())) {
-			double digit = lexer_scan();
-			value = lexer_move(value * 8 + digit - 48);
+			long digit = lexer_scan();
+			value = value * 8 + (double)digit - 48;
+			lexer_move(0);
 		} else if (lexer_word(lexer_scan())) {
 			lexer_move(0);
 		} else {
@@ -332,8 +417,9 @@ double lexer_binary (double value, double index) {
 	(void)index;
 	while (lexer_char(0)) {
 		if (lexer_numb(lexer_scan())) {
-			double digit = lexer_scan() == 49 ? 1 : 0;
-			value = lexer_move(value * 2 + digit);
+			long digit = lexer_scan() == 49 ? 1 : 0;
+			value = value * 2 + (double)digit;
+			lexer_move(0);
 		} else if (lexer_word(lexer_scan())) {
 			lexer_move(0);
 		} else {
@@ -347,14 +433,17 @@ double lexer_binary (double value, double index) {
 double lexer_decimal (double value, double index) {
 	do {
 		if (lexer_numb(lexer_scan())) {
-			double digit = lexer_scan();
-			value = lexer_move(value * 10 + (digit - 48));
+			long digit = lexer_scan();
+			value = value * 10 + (double)(digit - 48);
+			lexer_move(0);
 		} else if (lexer_scan() == 46 && lexer_numb(lexer_look(1))) {
-			index = lexer_move((double)(state_index + 1));
+			lexer_move(0);
+			index = state_index;
 		} else if (lexer_scan() == 95) {
 			lexer_move(0);
 			if (index) index++;
 		} else if (lexer_word(lexer_scan())) {
+			/* Advance before classifying the letter, matching the original move-and-compare. */
 			if (lexer_move(lexer_scan()) == 101) {
 				if (lexer_numb(lexer_char(0)) || lexer_scan() == 45 || lexer_scan() == 43) {
 					/* the JavaScript try/finally always returns value here */
@@ -385,9 +474,10 @@ double lexer_hexadecimal (double value) {
 		if (lexer_scan() == 95) {
 			lexer_move(0);
 		} else if (lexer_numb(lexer_scan()) || lexer_word(lexer_scan())) {
-			double digit = (double)(((int)lexer_scan()) & 15);
-			double letter = lexer_scan() >= 65 ? 9 : 0;
-			value = lexer_move(value * 16 + digit + letter);
+			long digit = lexer_scan() & 15;
+			long letter = lexer_scan() >= 65 ? 9 : 0;
+			value = value * 16 + (double)(digit + letter);
+			lexer_move(0);
 		} else {
 			break;
 		}
@@ -396,12 +486,12 @@ double lexer_hexadecimal (double value) {
 }
 
 /* Line terminators that cannot appear in a regex literal. */
-static int regex_line_terminator (double value) {
+static int regex_line_terminator (long value) {
 	return value == 10 || value == 13 || value == 0x2028 || value == 0x2029;
 }
 
 /* Characters the lexer accepts while scanning regex flags. */
-static int regex_flag_char (double value) {
+static int regex_flag_char (long value) {
 	return lexer_word(value) || lexer_numb(value) || value == 36;
 }
 
@@ -423,7 +513,7 @@ Text *lexer_regex (Text **flags) {
 	int escaped = 0;
 
 	for (;;) {
-		double scanned = lexer_char(0);
+		long scanned = lexer_char(0);
 		if (!scanned) {
 			regex_error("unterminated regular expression", start_line, start_column);
 		}
@@ -459,7 +549,7 @@ Text *lexer_regex (Text **flags) {
 			break;
 		}
 		if (scanned == 40 && lexer_look(1) == 63 && lexer_look(2) == 60) {
-			double lead = lexer_look(3);
+			long lead = lexer_look(3);
 			if (lead != 61 && lead != 33) {
 				regex_error("named groups are not supported", state_line, state_column);
 			}
@@ -467,13 +557,13 @@ Text *lexer_regex (Text **flags) {
 		lexer_move(0);
 	}
 
-	Text *pattern = lexer_subs((double)pattern_start, (double)state_index);
+	Text *pattern = lexer_subs(pattern_start, state_index);
 	lexer_move(0);
 
 	long flags_start = state_index;
 	int seen_g = 0, seen_i = 0, seen_m = 0, seen_s = 0;
 	while (regex_flag_char(lexer_char(0))) {
-		double flag = lexer_scan();
+		long flag = lexer_scan();
 		long flag_line = state_line;
 		long flag_column = state_column;
 		int *seen = NULL;
@@ -486,29 +576,31 @@ Text *lexer_regex (Text **flags) {
 		*seen = 1;
 		lexer_move(0);
 	}
-	if (flags) *flags = lexer_subs((double)flags_start, (double)state_index);
+	if (flags) *flags = lexer_subs(flags_start, state_index);
 	return pattern;
 }
 
 /* String or template body, collecting pieces and escape rewrites. */
-double lexer_template (double value, double index_start, TextList *props) {
-	double index = index_start;
+double lexer_template (long value, long index_start, TextList *props) {
+	long index = index_start;
 	while (lexer_char(0)) {
 		if (lexer_scan() == value || value < 0) {
 			break;
 		}
-		double scanned = lexer_scan();
+		long scanned = lexer_scan();
 		if (scanned == 34 || scanned == 39) {
 			/* " and ' : the JavaScript reads index before reassigning it to state_index */
-			double start = index;
-			index = (double)state_index;
-			Text *head = lexer_subs(start, lexer_move(index));
+			long start = index;
+			index = state_index;
+			lexer_move(0);
+			Text *head = lexer_subs(start, index);
 			texts_push(props, text_concat(head, text_ascii("\\")));
 		} else if (scanned == 10) {
 			/* \n */
-			double start = index;
-			index = (double)state_index;
-			Text *head = lexer_subs(start, lexer_move(index));
+			long start = index;
+			index = state_index;
+			lexer_move(0);
+			Text *head = lexer_subs(start, index);
 			texts_push(props, text_concat(head, text_ascii("\\n\\")));
 		} else if (scanned == 64) {
 			/* @ */
@@ -526,19 +618,19 @@ double lexer_template (double value, double index_start, TextList *props) {
 		}
 	}
 
-	double end = lexer_move((double)state_index);
+	long end = state_index;
+	lexer_move(0);
 	texts_push(props, lexer_subs(index, end));
-	index = end;
-	return value;
+	return (double)value;
 }
 
 /* Hash an identifier or keyword as it is scanned. */
-double lexer_identity (double value, double index, double props) {
+double lexer_identity (double value, long index, double props) {
 	do {
 		if (lexer_word(lexer_scan()) || lexer_numb(lexer_scan())) {
 			props = value;
-			value = lexer_hash(props, (double)state_index - index);
-			lexer_move(value);
+			value = lexer_hash(props, (double)(state_index - index));
+			lexer_move(0);
 		} else {
 			break;
 		}
@@ -548,13 +640,13 @@ double lexer_identity (double value, double index, double props) {
 }
 
 /* Hash an operator, stopping at the longest token the table knows. */
-double lexer_operator (double value, double index, double props) {
+double lexer_operator (double value, long index, double props) {
 	do {
 		if (value && lexer_scan() == 44) break;
 		if (lexer_sign(lexer_scan())) {
 			props = value;
-			value = lexer_hash(props, (double)state_index - index);
-			lexer_move(value);
+			value = lexer_hash(props, (double)(state_index - index));
+			lexer_move(0);
 			if (token_argument(value) < 2) {
 				if (value != token_logical_not || lexer_look(0) != 61) {
 					return value;
@@ -688,7 +780,6 @@ int64_t token_identity (int64_t value) {
 		case token_integer:
 		case token_nil:
 		case token_string:
-		case token_rex:
 		case token_object:
 		case token_definite:
 		case token_function:
@@ -915,6 +1006,15 @@ Text text_from_utf8 (Arena *arena, const unsigned char *bytes, size_t count) {
 	uint16_t *units = arena_alloc(arena, (count + 1) * sizeof(uint16_t));
 	size_t length = 0;
 	size_t at = 0;
+	int ascii = 1;
+	for (size_t i = 0; i < count; i++) {
+		if (bytes[i] >= 0x80) { ascii = 0; break; }
+	}
+	if (ascii) {
+		for (size_t i = 0; i < count; i++) units[i] = bytes[i];
+		Text text = {units, count};
+		return text;
+	}
 	while (at < count) {
 		uint32_t code = utf8_next(bytes, count, &at);
 		if (code >= 0x10000) {
@@ -978,6 +1078,54 @@ size_t text_to_utf8 (Arena *arena, Text text, unsigned char **out) {
 	}
 	*out = bytes;
 	return length;
+}
+
+static Text **intern_tab;
+static int intern_cap, intern_n;
+
+static uint32_t intern_hash (const uint16_t *units, size_t length) {
+	uint32_t h = 2166136261u ^ (uint32_t)length;
+	for (size_t i = 0; i < length; i++) {
+		h ^= units[i];
+		h *= 16777619u;
+	}
+	return h;
+}
+
+/* Same units share one Text for the rest of the compile. */
+Text *text_intern (const uint16_t *units, size_t length) {
+	if (!intern_cap || (intern_n + 1) * 2 > intern_cap) {
+		int next = intern_cap ? intern_cap * 2 : 1024;
+		Text **grown = calloc((size_t)next, sizeof(Text *));
+		if (!grown) ally_fatal("ally: out of memory");
+		if (intern_tab) {
+			for (int i = 0; i < intern_cap; i++) {
+				Text *text = intern_tab[i];
+				if (!text) continue;
+				uint32_t mask = (uint32_t)next - 1;
+				for (uint32_t s = intern_hash(text->units, text->length) & mask;; s = (s + 1) & mask) {
+					if (!grown[s]) { grown[s] = text; break; }
+				}
+			}
+			free(intern_tab);
+		}
+		intern_tab = grown;
+		intern_cap = next;
+	}
+	uint32_t mask = (uint32_t)intern_cap - 1;
+	for (uint32_t s = intern_hash(units, length) & mask;; s = (s + 1) & mask) {
+		Text *text = intern_tab[s];
+		if (!text) break;
+		if (text->length == length && (!length || memcmp(text->units, units, length * sizeof(uint16_t)) == 0)) return text;
+	}
+	Text *text = text_make(units, length);
+	for (uint32_t s = intern_hash(units, length) & mask;; s = (s + 1) & mask) {
+		if (!intern_tab[s]) {
+			intern_tab[s] = text;
+			intern_n++;
+			return text;
+		}
+	}
 }
 
 /* Copy UTF-16 units into the arena. */
@@ -1045,14 +1193,14 @@ int lexer_integer_number (long start, long end, int64_t *value) {
 	if (start < 0 || start >= end || (size_t)end > state_value.length) return 0;
 	uint64_t base = 10, v = 0;
 	long i = start;
-	if (end - start > 2 && state_value.units[start] == '0') {
-		uint16_t b = state_value.units[start + 1];
+	if (end - start > 2 && src_unit(start) == '0') {
+		long b = src_unit(start + 1);
 		base = b == 'x' || b == 'X' ? 16 : b == 'b' || b == 'B' ? 2 : b == 'o' || b == 'O' ? 8 : 10;
 		if (base != 10) i += 2;
 	}
 	int digits = 0;
 	for (; i < end; i++) {
-		uint16_t u = state_value.units[i];
+		long u = src_unit(i);
 		uint64_t d;
 		if (u == '_') continue;
 		if (u >= '0' && u <= '9') d = u - '0';
@@ -1074,15 +1222,15 @@ int lexer_integer_number (long start, long end, int64_t *value) {
    first rounded to a binary double. Returns 0 for anything else (hex, octal, binary, suffixes). */
 int lexer_exact_number (long start, long end, int64_t *coef, int64_t *exponent) {
 	if (start >= end || start < 0 || (size_t)end > state_value.length) return 0;
-	uint16_t first = state_value.units[start];
+	long first = src_unit(start);
 	if (first < '0' || first > '9') return 0;
-	if (first == '0' && start + 1 < end && state_value.units[start + 1] != '.' && state_value.units[start + 1] != 'e' && state_value.units[start + 1] != 'E') return 0;
+	if (first == '0' && start + 1 < end && src_unit(start + 1) != '.' && src_unit(start + 1) != 'e' && src_unit(start + 1) != 'E') return 0;
 	__int128 c = 0;
 	int64_t e = 0;
 	int digits = 0, point = 0;
 	long i = start;
 	for (; i < end; i++) {
-		uint16_t u = state_value.units[i];
+		long u = src_unit(i);
 		if (u >= '0' && u <= '9') {
 			if (digits < 36) {
 				c = c * 10 + (u - '0');
@@ -1094,20 +1242,94 @@ int lexer_exact_number (long start, long end, int64_t *coef, int64_t *exponent) 
 		else break;
 	}
 	if (i < end) {
-		uint16_t u = state_value.units[i++];
+		long u = src_unit(i++);
 		if (u != 'e' && u != 'E') return 0;
 		int negative = 0;
-		if (i < end && (state_value.units[i] == '-' || state_value.units[i] == '+')) negative = state_value.units[i++] == '-';
+		if (i < end && (src_unit(i) == '-' || src_unit(i) == '+')) negative = src_unit(i++) == '-';
 		if (i >= end) return 0;
 		int64_t x = 0;
 		for (; i < end; i++) {
-			uint16_t d = state_value.units[i];
+			long d = src_unit(i);
 			if (d < '0' || d > '9') return 0;
 			if (x < 100000) x = x * 10 + (d - '0');
 		}
 		e += negative ? -x : x;
 	}
 	return dec_literal_pack(c, e, coef, exponent);
+}
+
+/* One walk of a number spelling: exact DEC64 fields, and the integer value when it fits. */
+void lexer_number_info (long start, long end, int64_t *coef, int64_t *exponent, int64_t *integer, int *exact, int *whole) {
+	*exact = 0;
+	*whole = 0;
+	*coef = 0;
+	*exponent = 0;
+	*integer = 0;
+	if (start < 0 || start >= end || (size_t)end > state_value.length) return;
+	long first = src_unit(start);
+	uint64_t base = 10;
+	long i = start;
+	if (end - start > 2 && first == '0') {
+		long b = src_unit(start + 1);
+		base = b == 'x' || b == 'X' ? 16 : b == 'b' || b == 'B' ? 2 : b == 'o' || b == 'O' ? 8 : 10;
+		if (base != 10) i += 2;
+	}
+	int digits = 0, point = 0, plain = first >= '0' && first <= '9' && base == 10;
+	if (plain && first == '0' && start + 1 < end && src_unit(start + 1) != '.' && src_unit(start + 1) != 'e' && src_unit(start + 1) != 'E') plain = 0;
+	__int128 c = 0;
+	int64_t e = 0, digits_seen = 0;
+	uint64_t v = 0;
+	int int_ok = 1, int_digits = 0;
+	for (; i < end; i++) {
+		long u = src_unit(i);
+		if (u == '_') continue;
+		if (plain && !point && u == '.') { point = 1; int_ok = 0; continue; }
+		if (plain && (u == 'e' || u == 'E')) break;
+		uint64_t d;
+		if (u >= '0' && u <= '9') d = u - '0';
+		else if (u >= 'a' && u <= 'f') d = u - 'a' + 10;
+		else if (u >= 'A' && u <= 'F') d = u - 'A' + 10;
+		else { int_ok = 0; plain = 0; break; }
+		if (d >= base) { int_ok = 0; plain = 0; break; }
+		if (plain) {
+			if (digits < 36) {
+				c = c * 10 + (int64_t)d;
+				if (c) digits++;
+				if (point) e--;
+			} else if (!point) e++;
+		}
+		if (int_ok) {
+			if (v > (UINT64_C(9223372036854775807) - d) / base) int_ok = 0;
+			else { v = v * base + d; int_digits++; }
+		}
+		digits_seen++;
+	}
+	if (plain && i < end) {
+		long u = src_unit(i++);
+		if (u != 'e' && u != 'E') plain = 0;
+		else {
+			int negative = 0;
+			if (i < end && (src_unit(i) == '-' || src_unit(i) == '+')) negative = src_unit(i++) == '-';
+			if (i >= end) plain = 0;
+			int64_t x = 0;
+			for (; plain && i < end; i++) {
+				long d = src_unit(i);
+				if (d < '0' || d > '9') { plain = 0; break; }
+				if (x < 100000) x = x * 10 + (d - '0');
+			}
+			if (plain) e += negative ? -x : x;
+		}
+		int_ok = 0;
+	} else if (i < end) {
+		int_ok = 0;
+		plain = 0;
+	}
+	if (plain) *exact = dec_literal_pack(c, e, coef, exponent);
+	if (int_ok && int_digits) {
+		*integer = (int64_t)v;
+		*whole = 1;
+	}
+	(void)digits_seen;
 }
 
 /* Packs a non-negative coefficient and exponent into DEC64 with one rounding, half away from zero.

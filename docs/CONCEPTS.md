@@ -31,12 +31,12 @@ A generator and a function that awaits both run on a fiber. Suspending saves tha
 
 ## Regex
 
-### rex
+### regex
 
-An object with `source` and `flags` properties and a compiled regular expression. Programs write one as `#/pattern/flag`.
+An object with `source` and `flags` properties, a shared `test` method, and a compiled regular expression. Programs write one as `#/pattern/flag`.
 *Avoid:* RegExp, regex string
 
-The type keyword is `rex`. Each evaluation of a regex literal creates a new object, and `typeof` returns `'object'`. `#` followed by hex digits stays a number. Matching uses UTF-16 code units. The first-slice flags are `g`, `i`, `m`, and `s`. Programs match with `rex.test`, `str.search`, `str.split`, `str.replace`, and `str.replaceAll`. Named groups and Annex B legacy octal are compile errors. A match that exceeds 100000 backtrack steps or a backtrack stack of 16384 throws.
+A regex is an object, not a separate type. Each evaluation of a regex literal creates a new object, and `typeof` returns `'object'`. `#` followed by hex digits stays a number. Matching uses UTF-8 scalars. The first-slice flags are `g`, `i`, `m`, and `s`. Programs match with `test`, `str.search`, `str.split`, `str.replace`, and `str.replaceAll`. Named groups and Annex B legacy octal are compile errors. A match that exceeds 100000 backtrack steps or a backtrack stack of 16384 throws.
 
 ### Regex bytecode
 

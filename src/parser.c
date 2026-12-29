@@ -6,6 +6,13 @@
 
 #define TOKEN_SUPER TOKEN_H5('s','u','p','e','r')
 
+typedef struct LookHit LookHit;
+static LookHit **look_tab;
+static int look_cap, look_n;
+static void look_reset (void);
+static void look_push (Node *entry, long pos);
+static void const_hash_put (Node *node, int at);
+
 /* ------------------------------------------------------------------ helpers */
 
 /* Empty node list. */
@@ -116,7 +123,7 @@ static Node *parse_next (void);
 /* Put a node back so the next peek returns it. */
 static Node *parse_prev (Node *value);
 /* Dispatch a scanned character to a literal, group, or operator node. */
-static Node *parse_scan (double value);
+static Node *parse_scan (long value);
 /* Number literal, with exact DEC64 coefficient and exponent when the spelling allows. */
 static Node *parse_number (double value, long start);
 /* Regex literal: pattern and flags as two strings on the node. */
@@ -198,7 +205,15 @@ static void parse_constants (Node *child);
 
 /* Scan the next token into a node. */
 static Node *parse_node (void) {
-	return parse_scan(lexer_char(0));
+	for (;;) {
+		long value = lexer_char(0);
+		if (value == 9 || value == 10 || value == 32) {
+			lexer_whitespace(lexer_move(value));
+			continue;
+		}
+		if (value == 47 && lexer_comment(lexer_look(1))) continue;
+		return parse_scan(value);
+	}
 }
 
 /* Next node without consuming it. */
@@ -220,7 +235,7 @@ static Node *parse_prev (Node *value) {
 }
 
 /* Dispatch a scanned character to a literal, group, or operator node. */
-static Node *parse_scan (double value) {
+static Node *parse_scan (long value) {
 	switch ((int)value) {
 		case 93: case 125: case 41: case 0:
 			return NULL;
@@ -237,11 +252,11 @@ static Node *parse_scan (double value) {
 			lexer_whitespace(lexer_move(value));
 			return parse_node();
 		case 34: case 39: case -34: case -39: {
-			double delim = value < 0 ? -value : lexer_move(value);
-			double start = (double)state_index;
+			long delim = value < 0 ? -value : lexer_move(value);
+			long start = state_index;
 			TextList *parts = texts_new();
 			double result = lexer_template(delim, start, parts);
-			return parse_template(result, start, parts);
+			return parse_template(result, (double)start, parts);
 		}
 		case 35:
 			if (lexer_look(1) == 47) {
@@ -262,12 +277,12 @@ static Node *parse_scan (double value) {
 				return parse_number(lexer_number(0), start);
 			}
 			if (lexer_word(value)) {
-				double start = (double)state_index;
+				long start = state_index;
 				double hash = lexer_identity(0, start, 0);
-				return parse_identity(hash, start, (double)state_index);
+				return parse_identity(hash, (double)start, (double)state_index);
 			}
 			{
-				double start = (double)state_index;
+				long start = state_index;
 				double hash = lexer_operator(0, start, 0);
 				return parse_operator(hash);
 			}
@@ -279,9 +294,10 @@ static Node *parse_scan (double value) {
 /* Number literal, with exact DEC64 coefficient and exponent when the spelling allows. */
 static Node *parse_number (double value, long start) {
 	Node *node = lexer_node_num(token_literal, token_number, (int64_t)state_caret, value);
-	int64_t coef, exponent;
-	node->literal_exact = start >= 0 ? lexer_exact_number(start, state_index, &coef, &exponent) : 0;
-	node->literal_integer = start >= 0 && lexer_integer_number(start, state_index, &node->literal_int);
+	int64_t coef = 0, exponent = 0;
+	node->literal_exact = 0;
+	node->literal_integer = 0;
+	if (start >= 0) lexer_number_info(start, state_index, &coef, &exponent, &node->literal_int, &node->literal_exact, &node->literal_integer);
 	if (node->literal_exact) {
 		node->literal_coef = coef;
 		node->props = exponent;
@@ -318,7 +334,7 @@ static Node *parse_template (double value, double props, TextList *child) {
 /* Identifier, keyword, or type keyword from a hashed name. */
 static Node *parse_identity (double value, double props, double child) {
 	int64_t hash = (int64_t)value;
-	return lexer_node_str(token_identity(hash), token_identifier, token_identify(hash), lexer_subs(props, child));
+	return lexer_node_str(token_identity(hash), token_identifier, token_identify(hash), lexer_subs((long)props, (long)child));
 }
 
 /* Operator token. */
@@ -378,9 +394,15 @@ static Node *parse_collection (int64_t props) {
 
 /* Parse the file, verify scopes, then check constant bindings. */
 Node *parse_program (int64_t value, Node *child) {
+	LookHit **saved_tab = look_tab;
+	int saved_cap = look_cap, saved_n = look_n;
+	look_reset();
 	child = parse_collection(token_subroutine);
 	child = parse_verify(value, child, child, list0(), 0, 0, 0, child, list0());
 	parse_constants(child);
+	look_tab = saved_tab;
+	look_cap = saved_cap;
+	look_n = saved_n;
 	return child;
 }
 
@@ -685,7 +707,7 @@ static Node *parse_priority (int64_t value, Node *child, Node *right, int64_t pr
 		if (props == token_iterable || props == token_direction) {
 			return parse_operation(props, list2(child, parse_dispatch(props, parse_next(), token_expression)));
 		}
-		if (props == token_yield && (lexer_whitespace((double)value) == 10 || !parse_peek())) {
+		if (props == token_yield && (lexer_whitespace(value) == 10 || !parse_peek())) {
 			return parse_operation(props, list0());
 		}
 		int64_t prec = token_priority(props) < 28 ? token_logical_not : props;
@@ -885,7 +907,7 @@ static Node *parse_keywords (int64_t value, Node *child, Node *right, int64_t pr
 		case token_break:
 		case token_return:
 		case token_continue:
-			if (lexer_whitespace((double)value) == (double)value) {
+			if (lexer_whitespace(value) == value) {
 				if ((child = parse_peek()) != NULL) {
 					if (child->token == token_keyword) {
 						if (child->props == token_else || child->props == token_case || child->props == token_catch || child->props == token_finally) {
@@ -1112,7 +1134,8 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 				if (declare) {
 					entry->declared = entry->types;
 					entry->types = TYPE_DECLARED;
-					nodes_set(stack, (long)count++, entry);
+					nodes_set(stack, (long)count, entry);
+					look_push(entry, (long)count++);
 					if (!index && (child->props == token_initialize || child->props == token_assignment)) {
 						declared_here = entry;
 					}
@@ -1186,10 +1209,75 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 	return child;
 }
 
+/* Declarations on the verify stack, newest first, hashed by name. */
+typedef struct LookHit {
+	long pos;
+	Node *node;
+	struct LookHit *prev;
+} LookHit;
+
+static uint32_t look_hash (int64_t props) {
+	uint64_t x = (uint64_t)props;
+	x ^= x >> 33;
+	x *= 0xff51afd7ed558ccdULL;
+	x ^= x >> 33;
+	return (uint32_t)x;
+}
+
+/* Drop the lookup table so a nested parse starts empty. */
+static void look_reset (void) {
+	look_tab = NULL;
+	look_cap = 0;
+	look_n = 0;
+}
+
+/* Remember a declaration at this stack position. */
+static void look_push (Node *entry, long pos) {
+	if (!entry) return;
+	if (!look_cap || (look_n + 1) * 2 > look_cap) {
+		int next = look_cap ? look_cap * 2 : 1024;
+		LookHit **grown = arena_alloc(ally_arena, (size_t)next * sizeof(LookHit *));
+		memset(grown, 0, (size_t)next * sizeof(LookHit *));
+		if (look_tab) {
+			for (int i = 0; i < look_cap; i++) {
+				/* Walk newest-first, then prepend oldest-first so the grown chain stays newest-first. */
+				LookHit *ordered = NULL;
+				for (LookHit *hit = look_tab[i]; hit; ) {
+					LookHit *prev = hit->prev;
+					hit->prev = ordered;
+					ordered = hit;
+					hit = prev;
+				}
+				for (LookHit *hit = ordered; hit; ) {
+					LookHit *prev = hit->prev;
+					uint32_t slot = look_hash(hit->node->props) & (uint32_t)(next - 1);
+					hit->prev = grown[slot];
+					grown[slot] = hit;
+					hit = prev;
+				}
+			}
+		}
+		look_tab = grown;
+		look_cap = next;
+	}
+	LookHit *hit = arena_alloc(ally_arena, sizeof(LookHit));
+	hit->pos = pos;
+	hit->node = entry;
+	uint32_t slot = look_hash(entry->props) & (uint32_t)(look_cap - 1);
+	hit->prev = look_tab[slot];
+	look_tab[slot] = hit;
+	look_n++;
+}
+
 /* Find a name on the verify stack and record its slot, frame, and constant flags. */
 static Node *parse_lookup (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count) {
-	while (count > index) {
-		Node *entry = nodes_get(stack, (long)--count);
+	if (!look_tab || !child) return NULL;
+	uint32_t slot = look_hash(child->props) & (uint32_t)(look_cap - 1);
+	for (LookHit *hit = look_tab[slot]; hit; hit = hit->prev) {
+		Node *entry = hit->node;
+		if (hit->pos >= count || hit->pos < index) continue;
+		/* A later scope reuses stack slots. The hash still names the old node, but the live stack does not. */
+		if (nodes_get(stack, hit->pos) != entry) continue;
 		if (entry && entry != parse_declaring && child->props == entry->props) {
 			child->types = 0;
 			child->declared = entry->declared;
@@ -1298,8 +1386,9 @@ static void parse_import (Node *child, Node *frame) {
 		texts_push(state_files, loaded.path);
 		Text saved_value = state_value;
 		Node *saved_child = state_child;
-		double saved_token = state_token;
+		long saved_token = state_token;
 		long saved_index = state_index;
+		long saved_line = state_line, saved_column = state_column, saved_line_start = lexer_line_start();
 		Text *saved_path = state_path;
 
 		state_path = loaded.path;
@@ -1313,7 +1402,7 @@ static void parse_import (Node *child, Node *frame) {
 		state_value = saved_value;
 		state_child = saved_child;
 		state_token = saved_token;
-		lexer_restore_index(saved_index);
+		lexer_restore_at(saved_index, saved_line, saved_column, saved_line_start);
 		state_path = saved_path;
 
 		child->module = module;
@@ -1338,6 +1427,39 @@ static void const_decl_add (Node *node) {
 		const_decl_cap = next;
 	}
 	const_decls[const_decl_n++] = node;
+	const_hash_put(node, (int)const_decl_n - 1);
+}
+
+static int *const_tab, const_tab_cap;
+static uint32_t const_mix (Node *decl) {
+	uint64_t x = decl->state == 0 ? (uint64_t)decl->value : (uint64_t)(uintptr_t)decl->frame;
+	x ^= (uint64_t)decl->index * 0x9e3779b97f4a7c15ULL;
+	x ^= x >> 33;
+	x *= 0xff51afd7ed558ccdULL;
+	return (uint32_t)x;
+}
+static int const_decl_match (Node *decl, Node *use) {
+	if (use->global) return decl->state == 0 && decl->index == use->index && decl->value == use->value;
+	return decl->index == use->index && decl->frame == (use->target ? use->target : use->frame);
+}
+static void const_hash_put (Node *node, int at) {
+	if (!const_tab_cap || (int)const_decl_n * 2 > const_tab_cap) {
+		int next = const_tab_cap ? const_tab_cap * 2 : 64;
+		while ((int)const_decl_n * 2 > next) next *= 2;
+		const_tab = arena_alloc(ally_arena, (size_t)next * sizeof(int));
+		for (int i = 0; i < next; i++) const_tab[i] = -1;
+		const_tab_cap = next;
+		for (size_t i = 0; i + 1 < const_decl_n; i++) {
+			uint32_t mask = (uint32_t)const_tab_cap - 1;
+			for (uint32_t s = const_mix(const_decls[i]) & mask;; s = (s + 1) & mask) {
+				if (const_tab[s] < 0) { const_tab[s] = (int)i; break; }
+			}
+		}
+	}
+	uint32_t mask = (uint32_t)const_tab_cap - 1;
+	for (uint32_t s = const_mix(node) & mask;; s = (s + 1) & mask) {
+		if (const_tab[s] < 0) { const_tab[s] = at; return; }
+	}
 }
 
 /* Drop wrapper expressions that only hold one child. */
@@ -1351,16 +1473,18 @@ static Node *const_unwrap (Node *node) {
 
 /* Declaration a use refers to, if any. */
 static Node *const_decl_of (Node *use) {
-	if (!use || use->token != token_identifier) return NULL;
-	for (size_t i = 0; i < const_decl_n; i++) {
-		Node *decl = const_decls[i];
-		if (use->global) {
-			if (decl->state == 0 && decl->index == use->index && decl->value == use->value) return decl;
-		} else if (decl->index == use->index && decl->frame == (use->target ? use->target : use->frame)) {
-			return decl;
-		}
+	if (!use || use->token != token_identifier || !const_tab) return NULL;
+	uint32_t mask = (uint32_t)const_tab_cap - 1;
+	Node key = {0};
+	key.state = use->global ? 0 : 1;
+	key.value = use->value;
+	key.index = use->index;
+	key.frame = use->target ? use->target : use->frame;
+	for (uint32_t s = const_mix(&key) & mask;; s = (s + 1) & mask) {
+		int at = const_tab[s];
+		if (at < 0) return NULL;
+		if (const_decl_match(const_decls[at], use)) return const_decls[at];
 	}
-	return NULL;
 }
 
 /* Assignment operators that would change a constant binding. */
@@ -1476,6 +1600,8 @@ static void parse_constants (Node *child) {
 	const_decls = NULL;
 	const_decl_n = 0;
 	const_decl_cap = 0;
+	const_tab = NULL;
+	const_tab_cap = 0;
 	const_collect(child);
 	while (const_alias_pass(child)) {}
 	const_copy_frozen(child);

@@ -1,16 +1,17 @@
 ell
 i
 null
-{source:a,flags:i}
+{source:a,flags:i,test:function}
 false
 true
 false
 false
 true true
-2 [source,flags] true true
+3 [source,flags,test] true true true
+true
 true
 false
-{source:changed,flags:i} {source:a,flags:i} {source:a,flags:i} true
+{source:changed,flags:i,test:function} {source:a,flags:i,test:function} {source:a,flags:i,test:function} true
 true 1 [b,b] bxb
 null null null
-{source:,flags:} true
+{source:,flags:,test:function} true

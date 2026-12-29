@@ -1,0 +1,30 @@
+import sys as {console}
+
+// an empty array that is never written stays empty
+var empty = []
+console.print(empty, sizeof empty, 0 in empty, 20 in empty)
+
+// a later index write is enough to preallocate; length stays 0 until that write
+var a = []
+console.print(sizeof a)
+a[0] = 1
+a[1] = 2
+console.print(a, sizeof a)
+
+// a write inside a later branch still counts
+var b = []
+if 1 {
+	b[0] = 7
+}
+console.print(b, sizeof b)
+
+// reassignment before any index write leaves the first empty array alone
+var c = []
+c = [9]
+c[0] = 8
+console.print(c)
+
+// a fill loop writes the empty array
+var d = []
+for int i = 0, i < 3, i++ { d[i] = i * 2 }
+console.print(d, sizeof d, 20 in d)

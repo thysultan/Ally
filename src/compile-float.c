@@ -439,7 +439,7 @@ static size_t cf_region (Buf *buf, NodeList *entries, size_t at, Node *block, in
 	for (size_t i = at; i < end; i++) {
 		if (in_loop || i + 1 < entries->length) discard(entries->items[i]);
 		put(buf, "{");
-		put_text(buf, compile_dispatch(value, entries->items[i], block, stack, (int64_t)i));
+		{Buf *emit_saved=emit_sink;emit_sink=buf;compile_dispatch(value, entries->items[i], block, stack, (int64_t)i);emit_sink=emit_saved;}
 		put(buf, "}");
 	}
 	cf_plain_fallback = 0;
@@ -1993,6 +1993,18 @@ static int cf_program_ready (Node *program) {
 	cp_aux_enabled = 1;
 	cp_aux_prepare(program);
 	int aux_available = cp_aux_enabled;
+	Node *saved_fun[CP_FUNS];
+	Text *saved_name[CP_FUNS];
+	int saved_nf = 0;
+	for (size_t j = 0; j < len; j++) {
+		Node *d = cf_unwrap_expr(list->items[j]);
+		if (!d || d->token != token_expression || d->props != token_assignment || d->child_kind != CHILD_NODES || !d->child.nodes) continue;
+		Node *lhs = nodes_get(d->child.nodes, 0), *rhs = nodes_get(d->child.nodes, 1);
+		if (!cp_ident(lhs) || !rhs || rhs->token != token_literal || rhs->value != token_function) continue;
+		if (saved_nf == CP_FUNS) break;
+		saved_fun[saved_nf] = rhs;
+		saved_name[saved_nf++] = cp_ident(lhs);
+	}
 	for (size_t i = 0; i < len; i++) {
 		Node *n = list->items[i];
 		if (!n) continue;
@@ -2005,16 +2017,10 @@ static int cf_program_ready (Node *program) {
 
 		/* Collect functions visible here, preferring those nearest to this statement when the
 		   certified path's function limit would otherwise be exceeded. */
-		cp_n = cp_nf = cp_prints = cp_bad = 0;
-		for (size_t j = 0; j < len; j++) {
-			Node *d = cf_unwrap_expr(list->items[j]);
-			if (!d || d->token != token_expression || d->props != token_assignment || d->child_kind != CHILD_NODES || !d->child.nodes) continue;
-			Node *lhs = nodes_get(d->child.nodes, 0), *rhs = nodes_get(d->child.nodes, 1);
-			if (!cp_ident(lhs) || !rhs || rhs->token != token_literal || rhs->value != token_function) continue;
-			if (cp_nf == CP_FUNS) break;
-			cp_fun[cp_nf] = rhs;
-			cp_fun_name[cp_nf++] = cp_ident(lhs);
-		}
+		cp_n = cp_prints = cp_bad = 0;
+		cp_nf = saved_nf;
+		memcpy(cp_fun, saved_fun, (size_t)saved_nf * sizeof(Node *));
+		memcpy(cp_fun_name, saved_name, (size_t)saved_nf * sizeof(Text *));
 		cp_aux_enabled = aux_available;
 		ok[i] = (unsigned char)(cp_stmt_ok(n) && !cp_bad);
 	}

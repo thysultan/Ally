@@ -1,0 +1,53 @@
+import sys as {console}
+import performance as performance
+
+def time (name, body) {
+	dec start = performance.now()
+	var result = body()
+	console.print(name, performance.now() - start, 'ms', result)
+}
+
+// empty arrays that are written within the first grow of 8
+time('short', () {
+	int sum = 0
+	for int r = 0, r < 6000000, r++ {
+		var items = []
+		items[0] = r
+		items[1] = r + 1
+		items[2] = r + 2
+		sum += items[0] + items[2]
+	}
+	return sum
+})
+
+// fill the 8 slots a proven empty array now receives up front
+time('fill8', () {
+	int sum = 0
+	for int r = 0, r < 5000000, r++ {
+		var items = []
+		for int i = 0, i < 8, i++ { items[i] = r + i }
+		for int i = 0, i < 8, i++ { sum += items[i] }
+	}
+	return sum
+})
+
+// never written and only measured: the compiler drops these arrays
+time('idle', () {
+	int n = 0
+	for int r = 0, r < 8000000, r++ {
+		var items = []
+		n += sizeof items
+	}
+	return n
+})
+
+// grow well past the first 8 slots, so later grows dominate
+time('grow', () {
+	int sum = 0
+	for int r = 0, r < 400000, r++ {
+		var items = []
+		for int i = 0, i < 64, i++ { items[i] = r + i }
+		for int i = 0, i < 64, i++ { sum += items[i] }
+	}
+	return sum
+})

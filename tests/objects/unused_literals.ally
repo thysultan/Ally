@@ -1,0 +1,120 @@
+import sys as {console}
+
+// nothing uses these, so they are never built
+fun unused (dec n) {
+	var list = [n, 'a', [true, null]]
+	var point = {x: n, y: {z: 1}}
+	return n + 1
+}
+console.print(unused(1))
+
+// only measured, so sizeof is a constant
+fun measured () {
+	var items = [1, 2, 3]
+	var empty = []
+	var point = {x: 1, y: 2}
+	return '' + sizeof items + sizeof empty + sizeof point + (sizeof items + 1)
+}
+console.print(measured())
+
+int total = 0
+for int i = 0, i < 5, i++ {
+	var pair = [i, i]
+	if i > 2 { total += sizeof pair }
+	total += 1
+}
+console.print(total)
+
+// held only by another unused literal
+fun held () {
+	var inner = [1]
+	var outer = {inner: inner, list: [inner, inner]}
+	return 'held'
+}
+console.print(held())
+
+// a function returns its last statement, and a jump without a value keeps the one before it
+fun last () { var x = [1, 2] }
+fun last_in_if () { if 1 { var x = [3] } }
+fun last_in_for () { for var v of [1, 2] { var x = [v] } }
+fun before_return () {
+	var x = [4]
+	return
+}
+fun before_break () {
+	while 1 {
+		var x = [5]
+		break
+	}
+}
+fun before_empty () {
+	var x = [6]
+	{ return }
+}
+console.print(last(), last_in_if(), last_in_for(), before_return(), before_break(), before_empty())
+
+// elements that do something still run
+int calls = 0
+fun count () { calls += 1
+	return calls }
+fun effects () {
+	var x = [count(), {a: count()}]
+	return calls
+}
+console.print(effects(), calls)
+
+// a function can read the variable before it is stored
+fun captured () {
+	fun read () { return sizeof later }
+	var early = read()
+	var later = [1, 2, 3]
+	return [early, read()]
+}
+console.print(captured())
+
+// the variables of a def are fields of its instance
+def Box (v) {
+	var items = [1, 2]
+	var size = v
+}
+var box = Box(4)
+console.print(box.items, box.size)
+
+// any other use keeps the array
+fun kept () {
+	var a = [1]
+	var b = a
+	b[0] = 2
+	var c = []
+	c[0] = 3
+	var d = [4, 5]
+	var e = [6]
+	e = [7, 8]
+	var f = [9]
+	var g = {f: f}
+	var h = [1, 2]
+	dec sum = 0
+	for var v of h { sum += v }
+	return [a, c, [...d], sizeof e, g.f, sum, typeof f, sizeof a]
+}
+console.print(kept())
+
+// the same name in an outer block, as a key, and as a parameter
+fun names (list) {
+	var size = sizeof list
+	{
+		var list = [1, 2, 3]
+		size += sizeof list
+	}
+	var key = [1]
+	var other = {key: 'k'}
+	return [size, other.key, sizeof key, sizeof list]
+}
+console.print(names([1]))
+
+// an int variable holds the array converted to a number
+fun converted () {
+	int n = [1, 2]
+	return sizeof n
+}
+console.print(converted())

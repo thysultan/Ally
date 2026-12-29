@@ -2,7 +2,7 @@
 # Warnings and ignorable errors are silenced; see .cursor/rules/unsafe-c-and-warnings.mdc.
 CC ?= cc
 CWARN ?= -w -Wno-everything
-CFLAGS ?= -std=c11 -O2 $(CWARN)
+CFLAGS ?= -std=c11 -O3 -flto $(CWARN)
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 SRC := $(ROOT)/src
 BUILD := $(ROOT)/builds

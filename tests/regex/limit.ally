@@ -1,7 +1,7 @@
 import sys as {console}
 
 try {
-	console.print(rex.test(#/(a+)+b/, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'))
+	console.print(#/(a+)+b/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'))
 	console.print('miss')
 } catch err {
 	console.print(err)

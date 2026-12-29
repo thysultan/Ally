@@ -9,19 +9,22 @@
 #include <stdlib.h>   // malloc, realloc, free, exit, strtoll
 #include <string.h>   // memset, memcpy, memcmp
 #include <setjmp.h>   // jmp_buf
-#include <stdint.h>
+#include <stdint.h>   // uint_least32_t, uint64_t, int64_t
 #include <time.h>     // time, seeds math.random
 #include <errno.h>    // EEXIST
 #include <sys/stat.h> // mkdir
 #include <unistd.h>   // access
 
 // typings
-// a fast path the generated code should contain inline rather than call
+// a small fast path the generated code should contain inline rather than call
 #define hot static inline __attribute__((always_inline))
-// char32_t for string constants. macOS does not ship <uchar.h>, so the type is declared here.
+// a fast path whose body is too large to force inline at every call site
+#define warm static inline
+// Unicode scalar for case maps, regex atoms, and character values.
+// String storage is UTF-8 bytes; s32 is a pointer to those bytes.
 typedef uint_least32_t char32_t;
 typedef char32_t c32;
-typedef char32_t* s32;
+typedef unsigned char* s32;
 typedef char* p08;
 typedef signed char i08;
 typedef unsigned char u08;
@@ -229,6 +232,30 @@ static inline p64 new_to_get (i64 count, i64 size) {
 	return block;
 }
 
+// A raw integer or f64 slot block. Collection does not scan these words, and a fill writes every live slot,
+// so leftover bytes from a reused span can stay until the stores cover them. The kind is set here so a
+// collection between this allocation and arr_kind does not treat the leftover words as pointers.
+static inline p64 new_raw_get (i64 count, i64 size) {
+	i64 bytes = count * size;
+	if (bytes < 32) bytes = 32;
+	bytes = (bytes + 15) & ~15LL;
+	i64 need = bytes + 16;
+	p08 at;
+	if (__builtin_expect(heap_end - heap_top >= need && need <= ALLY_CHUNK_BYTES / 4, 1)) {
+		at = heap_top;
+		heap_top += need;
+		u64 i = (u64)(at + 16 - heap_base) >> 4;
+		heap_bits[i >> 6] |= 1ULL << (i & 63);
+	} else {
+		at = heap_alloc_slow(need);
+	}
+	p64 block = (p64)(at + 16);
+	block[-2] = bytes;
+	block[-1] = 0;
+	blk_kind_set(block, KIND_RAWI);
+	return block;
+}
+
 // one block holding a 4-word object and slot_bytes of slots behind an inline memory header.
 // zero clears the whole block when it came from reused heap, and always clears the slots when asked.
 static inline p64 boxed_new (i64 slot_bytes, p64 *mem, int zero) {
@@ -278,11 +305,30 @@ static inline p64 sub_cap_new (i64 n, i64 cap, p64 *mem) {
 	return obj;
 }
 
-// an array of n slots in the same block as its object; slots start zeroed
+// an array of n slots in the same block as its object. Runtime arrays start with
+// room for at least 8 slots; length stays n. Unused slots start at zero because
+// GC traces the whole inline block.
 static inline p64 arr_lit_new (i64 n, p64 *mem) {
-	p64 obj = boxed_new(n * (i64)sizeof(i64), mem, 0);
+	i64 slots = n < 8 ? 8 : n;
+	p64 obj = boxed_new(slots * (i64)sizeof(i64), mem, 0);
+	i64 cap = (i64)(blk_size(*mem) / sizeof(i64));
+	if (cap > n) memset(*mem + n, 0, (size_t)(cap - n) * sizeof(i64));
 	len_to_set(obj, n);
 	blk_kind_set(obj, KIND_ARR);
+	return obj;
+}
+
+// An empty array with a separate slot block of cap slots. Length stays 0 until a write.
+// Boxed slot blocks are traced for their whole capacity, so the unused slots start at zero.
+static inline p64 arr_empty_new (i64 cap, p64 *mem) {
+	p64 obj = new_to_get(0, 8);
+	blk_kind_set(obj, KIND_ARR);
+	len_to_set(obj, 0);
+	p64 slots = new_to_get(cap, sizeof(i64));
+	memset(slots, 0, (size_t)blk_size(slots));
+	blk_kind_set(slots, KIND_VALS);
+	mem_to_set(obj, slots);
+	*mem = slots;
 	return obj;
 }
 
@@ -311,6 +357,8 @@ static inline p64 arr_lit_new (i64 n, p64 *mem) {
 #define arr_is_f64(obj) ((((p64)(obj))[0] & 3) == 1)
 #define arr_is_int(obj) ((((p64)(obj))[0] & 3) == 3)
 #define arr_raw_len(obj) (((p64)(obj))[0] >> 2)
+// Slot capacity of an array memory block. A missing block holds no slots.
+hot u64 arr_slot_cap (p64 mem) { return mem ? (u64)blk_size(mem) / sizeof(i64) : 0; }
 // Turn a raw f64 or integer array back into an array of boxed values, restoring its length.
 void arr_plain (p64 obj);
 // If v is a raw array, restore it to boxed values, then return the object behind v.
@@ -527,7 +575,7 @@ i64 ally_math_sqrt (i64 v);
 // square root rounded once into DEC64: scale the coefficient to 36 or 37 digits with an even exponent,
 // take the integer root, append a sticky digit when the root is inexact, then round that once.
 // Generated cc builds contain this body. tcc has no __int128, so those builds call the runtime copy.
-hot i64 ally_sqrt_pack (unsigned __int128 m, i64 e) {
+warm i64 ally_sqrt_pack (unsigned __int128 m, i64 e) {
 	unsigned __int128 top = 10000000000000000000ULL;
 	u64 q, rem;
 	int k;
@@ -559,7 +607,7 @@ hot i64 ally_sqrt_pack (unsigned __int128 m, i64 e) {
 }
 
 // Square-root a nonnegative dec64 with an integer root and a sticky digit, then pack once; a negative coefficient returns null.
-hot i64 ally_sqrt_dec (i64 v) {
+warm i64 ally_sqrt_dec (i64 v) {
 	i64 c = get_to_cof(v), e = any_to_exo(v);
 	if (c < 0) return IS_NIL;
 	if (c == 0) return 0;
@@ -611,7 +659,7 @@ i64 num_cmp_mixed (i64 a, i64 b);
 
 #ifndef __TINYC__
 // exponents more than 17 apart: align exactly through a gap of 20, otherwise keep 20 extra digits and a sticky digit
-hot i64 num_add_far (i64 a, i64 b, i64 sign) {
+warm i64 num_add_far (i64 a, i64 b, i64 sign) {
 	i64 ea = (i08)a, eb = (i08)b;
 	i64 x = a >> 8, y = b >> 8;
 	if (sign < 0) y = -y;
@@ -747,7 +795,7 @@ hot i64 any_to_lte (i64 a, i64 b) { return var_to_any(val_order(a, b) <= 0); }
 // Return true when a does not order before b.
 hot i64 any_to_gte (i64 a, i64 b) { return var_to_any(val_order(a, b) >= 0); }
 
-// Return true when a and b are strings with the same code units.
+// Return true when a and b are strings with the same UTF-8 bytes.
 int str_eq (i64 a, i64 b);
 // Box v in a one-slot object tagged as a number or a string according to kind.
 p64 any_to_box (i64 v, i64 kind);
@@ -800,7 +848,7 @@ hot i64 any_to_ump (i64 a, i64 b) { return var_to_any(!val_eq(a, b)); }
 // integers (exponent 0) multiply, divide exactly and take remainders on the coefficients directly. With
 // b's exponent byte zero, a's coefficient times b is the product shifted into place, and it overflows
 // i64 exactly when the product leaves 56 bits. Other products that still fit i64 pack in place.
-hot i64 any_to_mul (i64 a, i64 b) {
+warm i64 any_to_mul (i64 a, i64 b) {
 	i64 r;
 	if (((a | b) & 0xFF) == 0 && !__builtin_mul_overflow(a >> 8, b, &r)) return r;
 	if (!any_is_nan(a) && !any_is_nan(b)) {
@@ -828,7 +876,7 @@ static inline i64 dec_udigits64 (u64 m) {
 }
 
 // scale into 64 bits and divide there; a 128-bit dividend covers the rest that still fits
-hot i64 num_div_fast (i64 a, i64 b) {
+warm i64 num_div_fast (i64 a, i64 b) {
 	if (any_is_nan(a) || any_is_nan(b)) return any_to_div_wide(a, b);
 	i64 xa = a >> 8, xb = b >> 8;
 	if (xb == 0) return IS_NIL;
@@ -886,8 +934,10 @@ hot i64 any_to_mod (i64 a, i64 b) {
 #ifndef __TINYC__
 #if defined(ALLY_RUNTIME)
 #define fused_fn i64
+#define fused_wide i64
 #else
 #define fused_fn hot i64
+#define fused_wide warm i64
 #endif
 
 // Return true when a coefficient fits the 56-bit signed dec64 range.
@@ -1050,7 +1100,7 @@ static inline __attribute__((always_inline)) unsigned __int128 dec_quo_p10 (unsi
 }
 
 // Pack an unrounded fused sum the way GitHub multiply_size then new does.
-static inline __attribute__((always_inline)) i64 dec_pack_fused (__int128 sum, i64 e);
+static inline i64 dec_pack_fused (__int128 sum, i64 e);
 
 // Quotient and remainder of a 128-bit magnitude divided by 10^k, for k in 1..24.
 static inline __attribute__((always_inline)) unsigned __int128 dec_divmod_p10 (unsigned __int128 m, i64 k, unsigned __int128 *rem) {
@@ -1070,7 +1120,7 @@ static inline __attribute__((always_inline)) unsigned __int128 dec_divmod_p10 (u
 
 // Round an unrounded fused sum once, half away from zero, matching the GitHub multiply-add value.
 // One division decides the kept digits. A second division runs only when that round no longer fits.
-static inline __attribute__((always_inline)) i64 dec_pack_fused_fast (__int128 c, i64 e) {
+static inline i64 dec_pack_fused_fast (__int128 c, i64 e) {
 	if (!c) return 0;
 	if (e >= -127 && e <= 127 && c >= DEC_COF_MIN && c <= DEC_COF_MAX)
 		return cof_to_dec((i64)c) | exp_to_dec(e);
@@ -1098,7 +1148,7 @@ static inline __attribute__((always_inline)) i64 dec_pack_fused_fast (__int128 c
 }
 
 // Pack an unrounded fused sum the way GitHub multiply_size then new does.
-static inline __attribute__((always_inline)) i64 dec_pack_fused (__int128 sum, i64 e) {
+static inline i64 dec_pack_fused (__int128 sum, i64 e) {
 	if (!sum) return 0;
 	int neg = sum < 0;
 	unsigned __int128 mag = neg ? (unsigned __int128)(-sum) : (unsigned __int128)sum;
@@ -1119,7 +1169,7 @@ static inline i64 dec_neg_num (i64 v) {
 }
 
 // Compute a*b/d on dec64 coefficients so the quotient rounds once.
-fused_fn dec_mul_div (i64 a, i64 b, i64 d) {
+fused_wide dec_mul_div (i64 a, i64 b, i64 d) {
 	i64 ca = a >> 8, ea = (i08)a, cb = b >> 8, eb = (i08)b, cd = d >> 8, ed = (i08)d;
 	if (ea == -128 || eb == -128) {
 		i64 oc = ea == -128 ? cb : ca;
@@ -1148,7 +1198,7 @@ fused_fn dec_mul_div (i64 a, i64 b, i64 d) {
 
 // Wide multiply-add: the exact sum does not fit in 128 bits. Scale, drop digits with a sticky
 // remainder, then shrink through dec_new_github, matching github.com/douglascrockford/DEC64.
-static __attribute__((always_inline)) inline i64 dec_mul_add_wide (i64 a, i64 b, i64 c) {
+static inline i64 dec_mul_add_wide (i64 a, i64 b, i64 c) {
 	i64 ca = a >> 8, ea = (i08)a, cb = b >> 8, eb = (i08)b, cc = c >> 8, ec = (i08)c;
 	int neg_p = (ca < 0) != (cb < 0);
 	u64 xa = ca < 0 ? 0 - (u64)ca : (u64)ca;
@@ -1226,7 +1276,7 @@ static __attribute__((always_inline)) inline i64 dec_mul_add_wide (i64 a, i64 b,
 }
 
 // Compute a*b+c on dec64 coefficients so the sum rounds once; a zero product returns c.
-fused_fn dec_mul_add (i64 a, i64 b, i64 c) {
+fused_wide dec_mul_add (i64 a, i64 b, i64 c) {
 	if (((a | b | c) & 0xFF) == 0) {
 		i64 ca = a >> 8, cb = b >> 8, cc = c >> 8;
 		__int128 prod = (__int128)ca * cb;
@@ -1269,26 +1319,27 @@ fused_fn dec_mul_add (i64 a, i64 b, i64 c) {
 }
 
 // Fused multiply-divide when all three arguments are numbers or null, otherwise divide the product.
-fused_fn any_mul_div (i64 a, i64 b, i64 c) {
+fused_wide any_mul_div (i64 a, i64 b, i64 c) {
 	if (any_dec_nil(a) && any_dec_nil(b) && any_dec_nil(c)) return dec_mul_div(a, b, c);
 	return any_to_div(any_to_mul(a, b), c);
 }
 // Fused multiply-add when all three arguments are numbers or null, otherwise add the product.
-fused_fn any_mul_add (i64 a, i64 b, i64 c) {
+fused_wide any_mul_add (i64 a, i64 b, i64 c) {
 	if (any_dec_nil(a) && any_dec_nil(b) && any_dec_nil(c)) return dec_mul_add(a, b, c);
 	return any_to_add(any_to_mul(a, b), c);
 }
 // Fused multiply-subtract when all three arguments are numbers or null, otherwise subtract c from the product.
-fused_fn any_mul_sub (i64 a, i64 b, i64 c) {
+fused_wide any_mul_sub (i64 a, i64 b, i64 c) {
 	if (any_dec_nil(a) && any_dec_nil(b) && any_dec_nil(c)) return dec_mul_add(a, b, dec_neg_num(c));
 	return any_to_sub(any_to_mul(a, b), c);
 }
 // Compute a - b*c, fused when all three arguments are numbers or null.
-fused_fn any_sub_mul (i64 a, i64 b, i64 c) {
+fused_wide any_sub_mul (i64 a, i64 b, i64 c) {
 	if (any_dec_nil(a) && any_dec_nil(b) && any_dec_nil(c)) return dec_mul_add(b, dec_neg_num(c), a);
 	return any_to_sub(a, any_to_mul(b, c));
 }
 #undef fused_fn
+#undef fused_wide
 #else
 // Fused multiply-divide when all three arguments are numbers or null, otherwise divide the product.
 i64 any_mul_div (i64 a, i64 b, i64 c);
@@ -1663,8 +1714,24 @@ hot i64 idx_get_i (i64 container, i64 i) {
 void idx_put_i (i64 container, i64 i, i64 v);
 // Return 1 when v is already a raw integer array, or when an empty array was just marked as one; otherwise 0.
 int arr_int_ready (i64 v);
+// Grow a raw integer array and store v at its new end. The caller has already checked that i is that end.
+int idx_grow_raw_i (i64 container, i64 v);
+// Finish a raw integer store that the spare-capacity append did not take: a negative index, or a grow.
+int idx_put_raw_i_slow (i64 container, i64 i, i64 v);
 // Store integer v raw at i of a raw integer array when that write fits, growing at the end; return 0 otherwise.
-int idx_put_raw_i (i64 container, i64 i, i64 v);
+// A write at the current length with spare capacity stays here, so a dense fill does not call out.
+hot int idx_put_raw_i (i64 container, i64 i, i64 v) {
+	p64 obj = any_to_val(container, p64);
+	if (!arr_is_int(obj)) return 0;
+	i64 n = arr_raw_len(obj);
+	p64 mem = mem_to_get(obj, p64);
+	if (i == n && (u64)n < arr_slot_cap(mem)) {
+		mem[n] = v;
+		obj[0] = (n + 1) << 2 | 3;
+		return 1;
+	}
+	return idx_put_raw_i_slow(container, i, v);
+}
 // element-wise decimal add or subtract of two arrays, or of one array and a scalar.
 // SIMD handles equal-exponent number pairs; every other pair falls back to the ordinary operators.
 // Returns the first index it did not write, so a fast loop can resume when an array is short.
@@ -1722,17 +1789,25 @@ i64 fun_of_str (i64 arc, p64 arv, p64 are);
 i64 fun_of_mem (i64 arc, p64 arv, p64 are);
 // Stub callable stored on an object; it returns null.
 i64 fun_of_sub (i64 arc, p64 arv, p64 are);
-// Build a regex object with source and flags, and store the compiled pattern in the object's header word.
+// Receiver of the current method call, so a shared method can see its object.
+i64 call_recv_get (void);
+void call_recv_set (i64 v);
+// Shared regex.test function and its property key.
+i64 rex_test_value (void);
+i64 rex_test_key (void);
+// Build a regex object with source, flags, and the shared test method.
 hot i64 rex_lit (p64 rex, i64 source, i64 flags, i64 source_key, i64 flags_key) {
 	p64 mem;
-	p64 obj = sub_lit_new(2, &mem);
+	p64 obj = sub_lit_new(3, &mem);
 	env_to_set(obj, 0);
 	// The object's own header word [-1] holds the compiled pattern.
 	obj[-1] = (i64)rex;
 	mem[0] = source;
 	mem[1] = flags;
-	mem[2] = source_key;
-	mem[3] = flags_key;
+	mem[2] = rex_test_value();
+	mem[3] = source_key;
+	mem[4] = flags_key;
+	mem[5] = rex_test_key();
 	fun_to_set(obj, (i64)&fun_of_sub);
 	return sub_to_any(obj);
 }
@@ -1874,9 +1949,9 @@ i64 mod_net (void);
 i64 mod_date (void);
 // Return the performance module with now, creating it on the first call.
 i64 mod_performance (void);
-// Return the code unit at index i of a string, or null when i is out of range.
+// Return the byte at index i of a string, or null when i is out of range.
 i64 typ_str_charCodeAt (i64 arc, p64 arv);
-// Build a string from the given code units, or null when an argument is not a number.
+// Build a string from the given character codes, or null when an argument is not a number.
 i64 typ_str_fromCharCode (i64 arc, p64 arv);
 // Return a slice of a string; negative positions count from the end, and the result is empty when the range is empty.
 i64 typ_str_slice (i64 arc, p64 arv);
@@ -1934,12 +2009,24 @@ i64 typ_str_padEnd (i64 arc, p64 arv);
 i64 typ_str_repeat (i64 arc, p64 arv);
 // Return the first string followed by every later string argument, or null when an argument is not a string.
 i64 typ_str_concat (i64 arc, p64 arv);
-// Compare two strings by code unit and return -1, 0, or 1.
+// Compare two strings by UTF-8 bytes and return -1, 0, or 1.
 i64 typ_str_localeCompare (i64 arc, p64 arv);
 // Return the string unchanged when form is NFC, NFD, NFKC, NFKD, or omitted; otherwise null.
 i64 typ_str_normalize (i64 arc, p64 arv);
 // Return the string argument itself.
 i64 typ_str_toString (i64 arc, p64 arv);
+// Format any value as text, branching on the runtime tag. Numbers may take a radix.
+i64 typ_var_toString (i64 arc, p64 arv);
+// Format a decimal number as text, or null when the argument is not a decimal.
+i64 typ_dec_toString (i64 arc, p64 arv);
+// Format an observed int as text, or null when the argument is not a decimal number.
+i64 typ_int_toString (i64 arc, p64 arv);
+// Format a float as text, including IEEE inaccuracies, or null when the argument is not a float.
+i64 typ_flt_toString (i64 arc, p64 arv);
+// Format null, true, or false as text, or null for any other value.
+i64 typ_nil_toString (i64 arc, p64 arv);
+// Format an object, array, or regex as text, or null when the argument is not an object.
+i64 typ_obj_toString (i64 arc, p64 arv);
 // Return the string argument itself.
 i64 typ_str_valueOf (i64 arc, p64 arv);
 // Return true when the string has no unpaired surrogate.
@@ -1962,8 +2049,6 @@ i64 typ_num_NaN (i64 arc, p64 arv);
 i64 typ_num_POSITIVE_INFINITY (i64 arc, p64 arv);
 // Return null; dec64 has no infinity.
 i64 typ_num_NEGATIVE_INFINITY (i64 arc, p64 arv);
-// Return true when the regex matches the string.
-i64 typ_rex_test (i64 arc, p64 arv);
 // Return true only when the argument is null, the Ally NaN.
 i64 typ_num_isNaN (i64 arc, p64 arv);
 // Return true when the argument is a dec64 number.
@@ -2115,7 +2200,7 @@ int ally_threads (void);
 void ally_parallel_for (i64 n, void (*fn)(i64 i0, i64 i1, void *ctx), void *ctx);
 
 // regex bytecode opcodes. The compile-time helper in src/compile-regex.c emits these words;
-// the interpreter in runtime.c executes them on UTF-16 units.
+// the interpreter in runtime.c executes them on UTF-8 bytes.
 #define REX_CHAR 1
 #define REX_ANY 2
 #define REX_CLASS 3

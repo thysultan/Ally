@@ -1,5 +1,5 @@
 object
 222934
-{source:a\/b,flags:}
-{source:a,flags:i}
-{source:ell,flags:}
+{source:a\/b,flags:,test:function}
+{source:a,flags:i,test:function}
+{source:ell,flags:,test:function}
