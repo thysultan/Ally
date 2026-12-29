@@ -1,15 +1,15 @@
 #include "runtime.h"
 static i64 _re[1];
 static i64 _rs[8388608];
-static c32 _c0[]={99,111,110,115,111,108,101,0};static i64 _s0[4]={0,(i64)_c0,(i64)(sizeof(_c0)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c1[]={108,111,119,0};static i64 _s1[4]={0,(i64)_c1,(i64)(sizeof(_c1)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c2[]={116,104,114,101,101,0};static i64 _s2[4]={0,(i64)_c2,(i64)(sizeof(_c2)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c3[]={109,105,100,0};static i64 _s3[4]={0,(i64)_c3,(i64)(sizeof(_c3)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c4[]={111,116,104,101,114,0};static i64 _s4[4]={0,(i64)_c4,(i64)(sizeof(_c4)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c5[]={112,114,105,110,116,0};static i64 _s5[4]={0,(i64)_c5,(i64)(sizeof(_c5)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c6[]={97,0};static i64 _s6[4]={0,(i64)_c6,(i64)(sizeof(_c6)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c7[]={98,0};static i64 _s7[4]={0,(i64)_c7,(i64)(sizeof(_c7)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c8[]={116,119,111,0};static i64 _s8[4]={0,(i64)_c8,(i64)(sizeof(_c8)/sizeof(c32)-1),(i64)&fun_of_str};
+static unsigned char _c0[]={99,111,110,115,111,108,101,0};static i64 _s0[4]={0,(i64)_c0,(i64)(sizeof(_c0)-1),(i64)&fun_of_str};
+static unsigned char _c1[]={108,111,119,0};static i64 _s1[4]={0,(i64)_c1,(i64)(sizeof(_c1)-1),(i64)&fun_of_str};
+static unsigned char _c2[]={116,104,114,101,101,0};static i64 _s2[4]={0,(i64)_c2,(i64)(sizeof(_c2)-1),(i64)&fun_of_str};
+static unsigned char _c3[]={109,105,100,0};static i64 _s3[4]={0,(i64)_c3,(i64)(sizeof(_c3)-1),(i64)&fun_of_str};
+static unsigned char _c4[]={111,116,104,101,114,0};static i64 _s4[4]={0,(i64)_c4,(i64)(sizeof(_c4)-1),(i64)&fun_of_str};
+static unsigned char _c5[]={112,114,105,110,116,0};static i64 _s5[4]={0,(i64)_c5,(i64)(sizeof(_c5)-1),(i64)&fun_of_str};
+static unsigned char _c6[]={97,0};static i64 _s6[4]={0,(i64)_c6,(i64)(sizeof(_c6)-1),(i64)&fun_of_str};
+static unsigned char _c7[]={98,0};static i64 _s7[4]={0,(i64)_c7,(i64)(sizeof(_c7)-1),(i64)&fun_of_str};
+static unsigned char _c8[]={116,119,111,0};static i64 _s8[4]={0,(i64)_c8,(i64)(sizeof(_c8)-1),(i64)&fun_of_str};
 static i64 fun0(i64,p64,p64);static i64 fun0_i(i64,p64,p64);static i64 _ls0;static i64 fun0_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{i64 rsi=0;i64 rdi=1;i64 f1[7]={0};p64 rbp=f1;p64 rsp=rbp+6;{{{p64 agv=arv;{{{rax=0<arc?agv[0]:null;pax=&f1[6];*pax=rax;}}}}_ts1:;{{{{{{{switch(0){default:pax=&f1[6];rax=*pax;i64 zfg=0;i64 cfg=0;i64 sfg=rax;{{{if(!cfg){{{{if(!cfg){rax=any_to_dec(1,0);i64 rbx=sfg;rax=any_to_cmp(rbx,rax);if(rax==true)zfg=cfg=1;}}{if(!cfg){rax=any_to_dec(2,0);i64 rbx=sfg;rax=any_to_cmp(rbx,rax);if(rax==true)zfg=cfg=1;}}}}i64 rbx=sfg;rax=any_to_cmp(rbx,rax);if(rax==true)zfg=cfg=1;}if(cfg){{{{rax=str_to_any(_s1);}}}break;}if(!cfg){rax=any_to_dec(3,0);i64 rbx=sfg;rax=any_to_cmp(rbx,rax);if(rax==true)zfg=cfg=1;}if(cfg){{i64 rbx=rax;p64 pbx=pax;{rax=str_to_any(_s2);break;}}break;}if(!cfg){{{{if(!cfg){rax=any_to_dec(4,0);i64 rbx=sfg;rax=any_to_cmp(rbx,rax);if(rax==true)zfg=cfg=1;}}{if(!cfg){rax=any_to_dec(5,0);i64 rbx=sfg;rax=any_to_cmp(rbx,rax);if(rax==true)zfg=cfg=1;}}}}i64 rbx=sfg;rax=any_to_cmp(rbx,rax);if(rax==true)zfg=cfg=1;}if(cfg){{i64 rbx=rax;p64 pbx=pax;{rax=str_to_any(_s3);break;}}break;}if(!zfg){{{{rax=str_to_any(_s4);}}}zfg=1;}}}}if(!zfg)rax=null;}}}}return rax;}}}}}}}while(0);
 #if defined(__clang__) && !defined(__TINYC__)
 return rax;
@@ -32,19 +32,7 @@ int main(int argc, char** argv){i64 rax=0;p64 pax=0;i08 eax=0;_argc=argc;_argv=a
 #include "runtime-noinline.h"
 }}}}{{pax=&ars[0];rax=*pax;i64 _br=rax;static i64 _bf6;i64 rbx;p64 pbx=0;if(_bf6)rbx=_bf6;else{rbx=_br;pbx=any_to_obj(rbx,1);rax=str_to_any(_s5);static i64 rsi;p64 slt;rax=any_to_key(rax,rbx,&slt,pbx,&rsi,rsi,0);pax=slt;_bf6=rax;rbx=rax;}{i64 _sv6=call_recv_get();call_recv_set(_br);i64 rsi=0;i64 rdi=1;p64 rbp=0;p64 rsp=arv+3;{{{{pax=&ars[2];rax=*pax;}rsp[0]=rax;}}}pbx=any_to_obj(rbx,1);rax=fun_to_get(pbx,x64)(rdi,rsp,pbx);call_recv_set(_sv6);}}}{{pax=&ars[3];*pax=rax;i64 rbx=rax;p64 pbx=pax;{rax=any_to_dec(0,0);*pbx=rax;}}}{i64 rsi=0;i64 rdi=5;i64 f2[11]={0};p64 rbp=f2;p64 rsp=rbp+6;{{{
 #include "runtime-inline.h"
-{i64 _lv0_0=f2[10];i64 _lv0_1=ars[3];_lv0_0=any_to_dec(0,0);i64 _lwok=1;if((_lv0_0&255)!=0)_lwok=0;if((_lv0_1&255)!=0)_lwok=0;if(_lwok){i64 _lc0_0=_lv0_0>>8;i64 _lc0_1=_lv0_1>>8;{_lc0_0=({i64 _wf=(0LL);if(_wf>36028797018963967LL||_wf<-36028797018963968LL){_lv0_0=_lc0_0<<8;_lv0_1=_lc0_1<<8;goto _lw0;}_wf;});
-#if defined(__clang__)
-#pragma clang loop unroll_count(8)
-#endif
-while((((_lc0_0)<((5LL))))){_lc0_1=({i64 _wa=_lc0_1,_wb=_lc0_0,_wr;if(__builtin_add_overflow(_wa,_wb,&_wr)||_wr>36028797018963967LL||_wr<-36028797018963968LL){_lv0_0=_lc0_0<<8;_lv0_1=_lc0_1<<8;goto _lw0;}_wr;});_lc0_0=({i64 _wa=_lc0_0,_wb=1LL,_wr;if(__builtin_add_overflow(_wa,_wb,&_wr)||_wr>36028797018963967LL||_wr<-36028797018963968LL){_lv0_0=_lc0_0<<8;_lv0_1=_lc0_1<<8;goto _lw0;}_wr;});}}_lv0_0=_lc0_0<<8;_lv0_1=_lc0_1<<8;goto _ld0;}_lw0:;if(1&&(i08)_lv0_0!=-128&&(i08)_lv0_1!=-128&&(_lv0_0&255)==0){i64 _li=_lv0_0>>8;i64 _ll=5;{
-#if defined(__clang__)
-#pragma clang loop unroll_count(8)
-#endif
-while((_li<_ll)){_lv0_1=({i64 _na=_lv0_1,_nb=cof_to_dec(_li);((i08)_na!=-128&&(i08)_nb!=-128)?num_add(_na,_nb,1):any_to_add(_na,_nb);});if(_li>=36028797018963967LL){_lv0_0=cof_to_dec(_li);_lv0_0=any_to_add(_lv0_0,any_to_dec(1,0));goto _ln0;}_li++;}}_lv0_0=cof_to_dec(_li);goto _ld0;}_ln0:;{
-#if defined(__clang__)
-#pragma clang loop unroll_count(8)
-#endif
-while((val_order(_lv0_0,any_to_dec(5,0))<0)){_lv0_1=any_to_add(_lv0_1,_lv0_0);_lv0_0=any_to_add(_lv0_0,any_to_dec(1,0));}}_ld0:;f2[10]=_lv0_0;ars[3]=_lv0_1;}
+{i64 _lv0_0=f2[10];i64 _lv0_1=ars[3];_lv0_0=any_to_dec(0,0);i64 _lwok=1;if((_lv0_0&255)!=0)_lwok=0;if((_lv0_1&255)!=0)_lwok=0;if(_lwok){i64 _lc0_0=_lv0_0>>8;i64 _lc0_1=_lv0_1>>8;{_lc0_0=({i64 _wf=(0LL);if(_wf>36028797018963967LL||_wf<-36028797018963968LL){_lv0_0=_lc0_0<<8;_lv0_1=_lc0_1<<8;goto _lw0;}_wf;});while((((_lc0_0)<((5LL))))){_lc0_1=({i64 _wa=_lc0_1,_wb=_lc0_0,_wr;if(__builtin_add_overflow(_wa,_wb,&_wr)||_wr>36028797018963967LL||_wr<-36028797018963968LL){_lv0_0=_lc0_0<<8;_lv0_1=_lc0_1<<8;goto _lw0;}_wr;});_lc0_0=({i64 _wa=_lc0_0,_wb=1LL,_wr;if(__builtin_add_overflow(_wa,_wb,&_wr)||_wr>36028797018963967LL||_wr<-36028797018963968LL){_lv0_0=_lc0_0<<8;_lv0_1=_lc0_1<<8;goto _lw0;}_wr;});}}_lv0_0=_lc0_0<<8;_lv0_1=_lc0_1<<8;goto _ld0;}_lw0:;if(1&&(i08)_lv0_0!=-128&&(i08)_lv0_1!=-128&&(_lv0_0&255)==0){i64 _li=_lv0_0>>8;i64 _ll=5;{while((_li<_ll)){_lv0_1=({i64 _na=_lv0_1,_nb=cof_to_dec(_li);((i08)_na!=-128&&(i08)_nb!=-128)?num_add(_na,_nb,1):any_to_add(_na,_nb);});if(_li>=36028797018963967LL){_lv0_0=cof_to_dec(_li);_lv0_0=any_to_add(_lv0_0,any_to_dec(1,0));goto _ln0;}_li++;}}_lv0_0=cof_to_dec(_li);goto _ld0;}_ln0:;{while((val_order(_lv0_0,any_to_dec(5,0))<0)){_lv0_1=any_to_add(_lv0_1,_lv0_0);_lv0_0=any_to_add(_lv0_0,any_to_dec(1,0));}}_ld0:;f2[10]=_lv0_0;ars[3]=_lv0_1;}
 #include "runtime-noinline.h"
 }}}}{i64 rsi=0;i64 rdi=5;i64 f3[11]={0};p64 rbp=f3;p64 rsp=rbp+6;{{{
 #include "runtime-inline.h"

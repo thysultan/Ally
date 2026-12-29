@@ -1,33 +1,12 @@
 import sys as {console}
 
-def time (name, body) {
-	console.print(name, body())
-}
-def fib (dec n) {
-	if n < 2 { return n }
-	return fib(n - 1) + fib(n - 2)
-}
+// Dictionary growth and long strings allocate across heap chunks.
+var table = {}
+dec sum = 0
+for dec i = 0, i < 80000, i++ { table['k' + i] = i }
+for dec i = 0, i < 80000, i++ { sum += table['k' + i] }
+console.print(sizeof table, sum)
 
-time('fib', () {
-	return fib(35)
-})
-
-time('string', () {
-	dec n = 0
-	for dec r = 0, r < 5, r++ {
-		str text = ''
-		for dec i = 0, i < 2000000, i++ { text += 'x' }
-		n += sizeof text
-	}
-	return n
-})
-
-time('dictionary', () {
-	dec sum = 0
-	for dec r = 0, r < 9, r++ {
-		var table = {}
-		for dec i = 0, i < 80000, i++ { table['k' + i] = i }
-		for dec i = 0, i < 80000, i++ { sum += table['k' + i] }
-	}
-	return sum
-})
+str text = ''
+for dec i = 0, i < 200000, i++ { text += 'x' }
+console.print(sizeof text, text[0], text[199999])

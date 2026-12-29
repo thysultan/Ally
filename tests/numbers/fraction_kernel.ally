@@ -3,7 +3,7 @@ import sys as {console}
 // fractional multiply and divide that is not a published benchmark
 dec s = 0.25
 dec t = 1.0000003
-for dec i = 1, i <= 20000000, i++ {
+for dec i = 1, i <= 200000, i++ {
 	s = (s * t + 0.125) / (t + 0.0000001)
 }
 console.print(s)

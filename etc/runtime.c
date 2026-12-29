@@ -370,13 +370,13 @@ p64 new_to_del (i64 rax, i64 rbx, p64 pax) {
 }
 
 // growable character buffer used to build strings
-typedef struct { c32 *data; i64 len; i64 cap; } sbuf;
+typedef struct { u08 *data; i64 len; i64 cap; } sbuf;
 
 // Grows b so it can hold n more characters, aborting if realloc fails.
 static __attribute__((noinline)) void sb_grow (sbuf *b, i64 n) {
 	i64 cap = b->cap ? b->cap : 32, need = b->len + n;
 	while (cap < need) cap *= 2;
-	c32 *data = realloc(b->data, (size_t)cap * sizeof(c32));
+	u08 *data = realloc(b->data, (size_t)cap);
 	if (!data) ally_fail("out of memory");
 	b->data = data;
 	b->cap = cap;
@@ -388,12 +388,12 @@ static inline __attribute__((always_inline)) void sb_reserve (sbuf *b, i64 n) {
 }
 
 // Appends n characters from src, growing b first.
-static inline __attribute__((always_inline)) void sb_copy (sbuf *b, const c32 *src, i64 n) {
+static inline __attribute__((always_inline)) void sb_copy (sbuf *b, const u08 *src, i64 n) {
 	sb_reserve(b, n);
-	c32 *d = b->data + b->len;
+	u08 *d = b->data + b->len;
 	if (n <= 8) {
 		for (i64 i = 0; i < n; i++) d[i] = src[i];
-	} else memcpy(d, src, (size_t)n * sizeof(c32));
+	} else memcpy(d, src, (size_t)n);
 	b->len += n;
 }
 
@@ -401,19 +401,67 @@ static inline __attribute__((always_inline)) void sb_copy (sbuf *b, const c32 *s
 	sbuf *lb_ = (b); \
 	i64 ln_ = (i64)sizeof(text) - 1; \
 	sb_reserve(lb_, ln_); \
-	c32 *ld_ = lb_->data + lb_->len; \
-	for (i64 li_ = 0; li_ < ln_; li_++) ld_[li_] = (c32)(unsigned char)(text)[li_]; \
+	u08 *ld_ = lb_->data + lb_->len; \
+	for (i64 li_ = 0; li_ < ln_; li_++) ld_[li_] = (u08)(unsigned char)(text)[li_]; \
 	lb_->len += ln_; \
 } while (0)
 
-// Appends one character, growing b when it is full.
-static void sb_push (sbuf *b, c32 ch) {
-	if (b->len == b->cap) {
-		b->cap = b->cap ? b->cap * 2 : 32;
-		b->data = realloc(b->data, b->cap * sizeof(c32));
-		if (!b->data) ally_fail("out of memory");
+// Encode one Unicode scalar as UTF-8. Invalid scalars become U+FFFD. Returns the byte count.
+static inline __attribute__((always_inline)) i64 utf8_put (u08 *out, c32 cp) {
+	if (cp < 0x80) { out[0] = (u08)cp; return 1; }
+	if (cp < 0x800) {
+		out[0] = (u08)(0xC0 | (cp >> 6));
+		out[1] = (u08)(0x80 | (cp & 0x3F));
+		return 2;
 	}
-	b->data[b->len++] = ch;
+	if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+	if (cp < 0x10000) {
+		out[0] = (u08)(0xE0 | (cp >> 12));
+		out[1] = (u08)(0x80 | ((cp >> 6) & 0x3F));
+		out[2] = (u08)(0x80 | (cp & 0x3F));
+		return 3;
+	}
+	if (cp > 0x10FFFF) cp = 0xFFFD;
+	out[0] = (u08)(0xF0 | (cp >> 18));
+	out[1] = (u08)(0x80 | ((cp >> 12) & 0x3F));
+	out[2] = (u08)(0x80 | ((cp >> 6) & 0x3F));
+	out[3] = (u08)(0x80 | (cp & 0x3F));
+	return 4;
+}
+
+// Decode the scalar starting at i. Invalid bytes become U+FFFD and consume one byte.
+static inline __attribute__((always_inline)) i64 utf8_get (const u08 *s, i64 n, i64 i, c32 *cp) {
+	u08 c = s[i];
+	if (c < 0x80) { *cp = c; return 1; }
+	if ((c & 0xE0) == 0xC0 && i + 1 < n && (s[i + 1] & 0xC0) == 0x80) {
+		*cp = ((c32)(c & 0x1F) << 6) | (s[i + 1] & 0x3F);
+		return 2;
+	}
+	if ((c & 0xF0) == 0xE0 && i + 2 < n && (s[i + 1] & 0xC0) == 0x80 && (s[i + 2] & 0xC0) == 0x80) {
+		*cp = ((c32)(c & 0x0F) << 12) | ((c32)(s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F);
+		return 3;
+	}
+	if ((c & 0xF8) == 0xF0 && i + 3 < n && (s[i + 1] & 0xC0) == 0x80 && (s[i + 2] & 0xC0) == 0x80 && (s[i + 3] & 0xC0) == 0x80) {
+		*cp = ((c32)(c & 0x07) << 18) | ((c32)(s[i + 1] & 0x3F) << 12) | ((c32)(s[i + 2] & 0x3F) << 6) | (s[i + 3] & 0x3F);
+		return 4;
+	}
+	*cp = 0xFFFD;
+	return 1;
+}
+
+// Appends one Unicode scalar as UTF-8, growing b when needed.
+static void sb_push (sbuf *b, c32 ch) {
+	if (__builtin_expect(ch < 0x80, 1)) {
+		if (b->len == b->cap) {
+			b->cap = b->cap ? b->cap * 2 : 32;
+			b->data = realloc(b->data, b->cap);
+			if (!b->data) ally_fail("out of memory");
+		}
+		b->data[b->len++] = (u08)ch;
+		return;
+	}
+	sb_reserve(b, 4);
+	b->len += utf8_put(b->data + b->len, ch);
 }
 
 // Appends the ASCII bytes of s as characters.
@@ -431,17 +479,19 @@ i64 fun_of_mem (i64 arc, p64 arv, p64 are) { return IS_NIL; }
 i64 fun_of_sub (i64 arc, p64 arv, p64 are) { return IS_NIL; }
 
 // string from characters: new object, copies the characters without first clearing the bytes it overwrites
-static i64 mkstr (const c32 *chars, i64 len) {
-	i64 bytes = (len + 1) * (i64)sizeof(c32);
+static i64 mkstr (const u08 *chars, i64 len) {
+	i64 bytes = (len + 1) * (i64)1;
 	p64 mem;
 	p64 obj = boxed_new(bytes, &mem, 0);
 	blk_kind_set(obj, KIND_STR);
 	s32 chars_at = (s32)mem;
-	if (len) memcpy(chars_at, chars, (size_t)len * sizeof(c32));
+	if (len <= 32) {
+		for (i64 i = 0; i < len; i++) chars_at[i] = chars[i];
+	} else memcpy(chars_at, chars, (size_t)len);
 	i64 slot = blk_size(mem);
-	if (__builtin_expect((p08)obj - 16 < heap_dirty, 0)) memset(chars_at + len, 0, (size_t)(slot - len * (i64)sizeof(c32)));
+	if (__builtin_expect((p08)obj - 16 < heap_dirty, 0)) memset(chars_at + len, 0, (size_t)(slot - len * (i64)1));
 	else chars_at[len] = 0;
-	mem[-1] = len * (i64)sizeof(c32);
+	mem[-1] = len * (i64)1;
 	len_to_set(obj, len);
 	fun_to_set(obj, &fun_of_str);
 	return str_to_any(obj);
@@ -451,12 +501,12 @@ static i64 mkstr (const c32 *chars, i64 len) {
 static i64 mkcstr (const char *s) {
 	i64 len = (i64)strlen(s);
 	p64 raw;
-	p64 obj = boxed_new((len + 1) * (i64)sizeof(c32), &raw, 1);
+	p64 obj = boxed_new((len + 1) * (i64)1, &raw, 1);
 	blk_kind_set(obj, KIND_STR);
 	s32 mem = (s32)raw;
-	for (i64 i = 0; i < len; i++) mem[i] = (c32)(unsigned char)s[i];
+	if (len) memcpy(mem, s, (size_t)len);
 	mem[len] = 0;
-	raw[-1] = len * (i64)sizeof(c32);
+	raw[-1] = len * (i64)1;
 	len_to_set(obj, len);
 	fun_to_set(obj, &fun_of_str);
 	return str_to_any(obj);
@@ -1596,7 +1646,7 @@ static inline __attribute__((always_inline)) int num_write_digits (char *out, u6
 static void sb_dec_plain (sbuf *b, i64 v) {
 	i64 s = get_to_cof(v);
 	sb_reserve(b, 48);
-	c32 *d = b->data + b->len;
+	u08 *d = b->data + b->len;
 	if (s == 0) {
 		*d++ = '0';
 		b->len++;
@@ -1682,16 +1732,23 @@ static void sb_dec (sbuf *b, i64 v, const numfmt *f) {
 // Appends number v in plain decimal.
 static void sb_num (sbuf *b, i64 v) { sb_dec(b, v, &num_plain); }
 
+// A character value holds one stored UTF-8 byte.
+static inline u08 chr_byte (i64 v) {
+	return (u08)(-any_to_val(v, i64));
+}
+
 // Appends the printed form of any value.
 static void sb_value (sbuf *b, i64 v) {
 	if (!any_is_nan(v)) { sb_num(b, v); return; }
 	switch (any_to_tag(v, i64)) {
 		case IS_STR: {
-			if (any_is_chr(v)) { sb_push(b, (c32)(-any_to_val(v, i64))); return; }
+			if (any_is_chr(v)) {
+				sb_reserve(b, 1);
+				b->data[b->len++] = chr_byte(v);
+				return;
+			}
 			p64 obj = any_to_val(v, p64);
-			i64 len = len_to_get(obj, i64);
-			s32 mem = mem_to_get(obj, s32);
-			for (i64 i = 0; i < len; i++) sb_push(b, mem[i]);
+			sb_copy(b, mem_to_get(obj, s32), len_to_get(obj, i64));
 			return;
 		}
 		case IS_NIL:
@@ -1757,15 +1814,17 @@ static i64 ts_intern (int slot, const char *s) {
 // One-character string, interned for ASCII.
 static i64 chr_to_str (c32 ch) {
 	if (ch < 128) {
-		if (!ts_ascii[ch]) ts_ascii[ch] = mkstr(&ch, 1);
+		u08 one = (u08)ch;
+		if (!ts_ascii[ch]) ts_ascii[ch] = mkstr(&one, 1);
 		return ts_ascii[ch];
 	}
-	return mkstr(&ch, 1);
+	u08 tmp[4];
+	return mkstr(tmp, utf8_put(tmp, ch));
 }
 
 // Decimal text in a stack buffer, then one string allocation.
 static i64 dec_plain_str (i64 v) {
-	c32 tmp[48];
+	u08 tmp[48];
 	sbuf b = { tmp, 0, 48 };
 	sb_dec_plain(&b, v);
 	if (b.len == 1 && tmp[0] < 128) return chr_to_str(tmp[0]);
@@ -1780,10 +1839,10 @@ static i64 flt_plain_str (i64 v) {
 	if (x == 0.0) return chr_to_str('0');
 	char buf[32];
 	int n = snprintf(buf, sizeof(buf), "%.17g", x);
-	c32 tmp[32];
+	u08 tmp[32];
 	if (n < 0) n = 0;
 	if (n > 32) n = 32;
-	for (int i = 0; i < n; i++) tmp[i] = (c32)(unsigned char)buf[i];
+	for (int i = 0; i < n; i++) tmp[i] = (u08)buf[i];
 	if (n == 1 && tmp[0] < 128) return chr_to_str(tmp[0]);
 	return mkstr(tmp, n);
 }
@@ -1793,7 +1852,11 @@ i64 any_to_str (i64 v) {
 	if (!any_is_nan(v)) return dec_plain_str(v);
 	i64 tag = any_to_tag(v, i64);
 	if (tag == IS_STR) {
-		if (any_is_chr(v)) return chr_to_str((c32)(-any_to_val(v, i64)));
+		if (any_is_chr(v)) {
+			u08 one = chr_byte(v);
+			if (one < 128) return chr_to_str(one);
+			return mkstr(&one, 1);
+		}
 		return v;
 	}
 	if (tag == IS_NIL) return ts_intern(TS_NULL, "null");
@@ -1809,9 +1872,9 @@ i64 any_to_str (i64 v) {
 }
 
 // characters of a string value; a character is copied into one
-static s32 str_chars (i64 v, c32 *one, i64 *len) {
+static s32 str_chars (i64 v, u08 *one, i64 *len) {
 	if (any_is_chr(v)) {
-		*one = (c32)(-any_to_val(v, i64));
+		one[0] = chr_byte(v);
 		*len = 1;
 		return one;
 	}
@@ -1823,31 +1886,31 @@ static s32 str_chars (i64 v, c32 *one, i64 *len) {
 // joins two strings. When a is the newest string in its heap buffer, b goes in place after it and the
 // result shares the buffer; a only ever reads its own prefix. Repeated += then costs amortized linear time.
 static i64 str_cat (i64 a, i64 b) {
-	c32 ca, cb;
+	u08 ca[4], cb[4];
 	i64 an, bn;
-	s32 am = str_chars(a, &ca, &an), bm = str_chars(b, &cb, &bn);
-	i64 total = an + bn, size = am == &ca ? 0 : heap_size(am);
+	s32 am = str_chars(a, ca, &an), bm = str_chars(b, cb, &bn);
+	i64 total = an + bn, size = am == ca ? 0 : heap_size(am);
 	s32 mem = am;
-	if (!size || ((p64)am)[-1] != an * (i64)sizeof(c32) || (total + 1) * (i64)sizeof(c32) > size) {
+	if (!size || ((p64)am)[-1] != an || total + 1 > size) {
 		i64 cap = total * 2 + 1;
 		if (cap < 16) cap = 16;
 		p64 raw;
-		p64 grown = boxed_new(cap * (i64)sizeof(c32), &raw, 0);
+		p64 grown = boxed_new(cap, &raw, 0);
 		blk_kind_set(grown, KIND_STR);
 		mem = (s32)raw;
-		if (an) memcpy(mem, am, (size_t)an * sizeof(c32));
-		if (bn == 1) mem[an] = *bm;
-		else if (bn) memmove(mem + an, bm, (size_t)bn * sizeof(c32));
+		if (an) memcpy(mem, am, (size_t)an * 1);
+		if (bn == 1) mem[an] = bm[0];
+		else if (bn) memmove(mem + an, bm, (size_t)bn);
 		mem[total] = 0;
-		raw[-1] = total * (i64)sizeof(c32);
+		raw[-1] = total;
 		len_to_set(grown, total);
 		fun_to_set(grown, &fun_of_str);
 		return str_to_any(grown);
 	}
-	if (bn == 1) mem[an] = *bm;
-	else if (bn) memmove(mem + an, bm, (size_t)bn * sizeof(c32));
+	if (bn == 1) mem[an] = bm[0];
+	else if (bn) memmove(mem + an, bm, (size_t)bn);
 	mem[total] = 0;
-	((p64)mem)[-1] = total * (i64)sizeof(c32);
+	((p64)mem)[-1] = total;
 	p64 obj = new_to_get(4, sizeof(i64));
 	blk_kind_set(obj, KIND_STR);
 	len_to_set(obj, total);
@@ -1869,8 +1932,8 @@ i64 any_to_seq (i64 a, i64 b) {
 // the object behind a string value; a character becomes a one-character string
 static p64 str_obj (i64 v) {
 	if (any_is_chr(v)) {
-		c32 ch = (c32)(-any_to_val(v, i64));
-		return any_to_val(mkstr(&ch, 1), p64);
+		u08 one = chr_byte(v);
+		return any_to_val(mkstr(&one, 1), p64);
 	}
 	return any_to_val(v, p64);
 }
@@ -2010,13 +2073,12 @@ int str_eq (i64 a, i64 b) {
 		if (n != len_to_get(y, i64)) return 0;
 		s32 p = mem_to_get(x, s32), q = mem_to_get(y, s32);
 		if (p == q) return 1;
-		for (i64 i = 0; i < n; i++) if (p[i] != q[i]) return 0;
-		return 1;
+		return n == 0 || memcmp(p, q, (size_t)n) == 0;
 	}
 	p64 x = str_obj(a), y = str_obj(b);
 	i64 n = len_to_get(x, i64);
 	if (n != len_to_get(y, i64)) return 0;
-	return n == 0 || memcmp(mem_to_get(x, s32), mem_to_get(y, s32), n * sizeof(c32)) == 0;
+	return n == 0 || memcmp(mem_to_get(x, s32), mem_to_get(y, s32), n * 1) == 0;
 }
 
 // Orders two strings by code units: -1, 0, or 1; 0 when either is not a string.
@@ -2266,10 +2328,14 @@ i64 any_to_has (i64 a, i64 b) {
 		p64 hay = str_obj(b), needle = str_obj(a);
 		i64 nh = len_to_get(hay, i64), nn = len_to_get(needle, i64);
 		s32 h = mem_to_get(hay, s32), n = mem_to_get(needle, s32);
-		for (i64 i = 0; i + nn <= nh; i++) {
-			i64 k = 0;
-			while (k < nn && h[i + k] == n[k]) k++;
-			if (k == nn) return var_to_any(1);
+		if (nn == 0) return var_to_any(1);
+		if (nn > nh) return var_to_any(0);
+		for (i64 i = 0; i + nn <= nh; ) {
+			const u08 *hit = memchr(h + i, n[0], (size_t)(nh - nn - i + 1));
+			if (!hit) break;
+			i = hit - h;
+			if (nn == 1 || memcmp(hit, n, (size_t)nn) == 0) return var_to_any(1);
+			i++;
 		}
 		return var_to_any(0);
 	}
@@ -2378,11 +2444,18 @@ static u64 key_hash (i64 key) {
 		while (c % 10 == 0 && e < 127) { c /= 10; e++; }
 		h = (u64)(i64)c * 0x9e3779b97f4a7c15ULL ^ (u64)(e + 128) * 0xc2b2ae3d27d4eb4fULL;
 	} else if (any_is_str(key)) {
-		c32 one;
+		u08 one[4];
 		i64 n;
-		s32 s = str_chars(key, &one, &n);
+		s32 s = str_chars(key, one, &n);
 		h = 1469598103934665603ULL;
-		for (i64 i = 0; i < n; i++) { h ^= s[i]; h *= 1099511628211ULL; }
+		i64 i = 0;
+		for (; i + 8 <= n; i += 8) {
+			u64 word;
+			memcpy(&word, s + i, 8);
+			h ^= word;
+			h *= 1099511628211ULL;
+		}
+		for (; i < n; i++) { h ^= s[i]; h *= 1099511628211ULL; }
 	} else {
 		h = (u64)key * 0x9e3779b97f4a7c15ULL;
 	}
@@ -3973,10 +4046,10 @@ i64 any_to_gen (i64 a, i64 b) {
 	return mem_to_any(obj);
 }
 
-// units of the code point at i: 2 for a surrogate pair, else 1
+// Bytes of the UTF-8 scalar starting at i.
 static i64 spread_width (s32 h, i64 i, i64 units) {
-	int pair = h[i] >= 0xD800 && h[i] <= 0xDBFF && i + 1 < units && h[i + 1] >= 0xDC00 && h[i + 1] <= 0xDFFF;
-	return pair ? 2 : 1;
+	c32 cp;
+	return utf8_get(h, units, i, &cp);
 }
 
 // array spread: splice elements of src into arr_obj at pos, growing its backing store
@@ -3994,7 +4067,7 @@ i64 any_to_mat (i64 src, i64 unused, p64 arr_obj, p64 old_mem, i64 pos, i64 old_
 		i64 k = 0;
 		for (i64 i = 0; i < units; i++, k++) {
 			i64 width = spread_width(h, i, units);
-			items[k] = mkstr((const c32 *)(h + i), width);
+			items[k] = mkstr(h + i, width);
 			i += width - 1;
 		}
 		src = mem_to_any(s);
@@ -4117,46 +4190,22 @@ i64 key_of_obj (p64 obj, i64 i, i64 v) {
 }
 
 // builtin sys module: console.print, console.write and console.clear write to standard output
-// UTF-8 for UTF-16 units: a surrogate pair becomes one character, a lone surrogate becomes U+FFFD.
-// buf must hold at least 4 bytes per two units; returns the number of bytes written
-static size_t units_to_utf8 (const c32 *u, i64 n, char *buf) {
-	size_t len = 0;
-	for (i64 i = 0; i < n; i++) {
-		c32 cp = u[i];
-		if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < n && u[i + 1] >= 0xDC00 && u[i + 1] <= 0xDFFF) {
-			cp = 0x10000 + ((cp - 0xD800) << 10) + (u[i + 1] - 0xDC00);
-			i++;
-		} else if (cp >= 0xD800 && cp <= 0xDFFF) {
-			cp = 0xFFFD;
-		}
-		if (cp < 0x80) {
-			buf[len++] = (char)cp;
-		} else if (cp < 0x800) {
-			buf[len++] = (char)(0xC0 | (cp >> 6));
-			buf[len++] = (char)(0x80 | (cp & 0x3F));
-		} else if (cp < 0x10000) {
-			buf[len++] = (char)(0xE0 | (cp >> 12));
-			buf[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-			buf[len++] = (char)(0x80 | (cp & 0x3F));
-		} else {
-			buf[len++] = (char)(0xF0 | (cp >> 18));
-			buf[len++] = (char)(0x80 | ((cp >> 12) & 0x3F));
-			buf[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-			buf[len++] = (char)(0x80 | (cp & 0x3F));
-		}
-	}
-	return len;
-}
-
-
 // Writes the printed form of v to stdout as UTF-8.
 static void out_value (i64 v) {
+	if (any_is_str(v)) {
+		if (any_is_chr(v)) {
+			u08 one = chr_byte(v);
+			fwrite(&one, 1, 1, stdout);
+			return;
+		}
+		p64 obj = any_to_val(v, p64);
+		i64 n = len_to_get(obj, i64);
+		if (n) fwrite(mem_to_get(obj, s32), 1, (size_t)n, stdout);
+		return;
+	}
 	sbuf b = {0};
 	sb_value(&b, v);
-	char *buf = malloc((size_t)b.len * 4 + 1);
-	size_t len = units_to_utf8(b.data, b.len, buf);
-	fwrite(buf, 1, len, stdout);
-	free(buf);
+	if (b.len) fwrite(b.data, 1, (size_t)b.len, stdout);
 	free(b.data);
 }
 
@@ -4231,35 +4280,47 @@ i64 sys_console (void) {
 int _argc = 0;
 char **_argv = NULL;
 
-// String value decoded from UTF-8 bytes; invalid sequences become U+FFFD.
-static i64 mkutf8 (const unsigned char *bytes, size_t count) {
-	sbuf b = {0};
+// True when bytes are well-formed UTF-8. Overlongs, surrogates, and values past U+10FFFF are rejected.
+static int utf8_ok (const unsigned char *bytes, size_t count) {
 	size_t i = 0;
 	while (i < count) {
 		unsigned char c = bytes[i];
-		c32 cp = 0xFFFD;
-		if (c < 0x80) {
-			cp = c;
-			i += 1;
-		} else if ((c & 0xE0) == 0xC0 && i + 1 < count) {
-			cp = ((c32)(c & 0x1F) << 6) | (c32)(bytes[i + 1] & 0x3F);
+		if (c < 0x80) { i++; continue; }
+		if ((c & 0xE0) == 0xC0) {
+			if (c < 0xC2 || i + 1 >= count || (bytes[i + 1] & 0xC0) != 0x80) return 0;
 			i += 2;
-		} else if ((c & 0xF0) == 0xE0 && i + 2 < count) {
-			cp = ((c32)(c & 0x0F) << 12) | ((c32)(bytes[i + 1] & 0x3F) << 6) | (c32)(bytes[i + 2] & 0x3F);
+			continue;
+		}
+		if ((c & 0xF0) == 0xE0) {
+			if (i + 2 >= count || (bytes[i + 1] & 0xC0) != 0x80 || (bytes[i + 2] & 0xC0) != 0x80) return 0;
+			if (c == 0xE0 && bytes[i + 1] < 0xA0) return 0;
+			if (c == 0xED && bytes[i + 1] >= 0xA0) return 0;
 			i += 3;
-		} else if ((c & 0xF8) == 0xF0 && i + 3 < count) {
-			cp = ((c32)(c & 0x07) << 18) | ((c32)(bytes[i + 1] & 0x3F) << 12) | ((c32)(bytes[i + 2] & 0x3F) << 6) | (c32)(bytes[i + 3] & 0x3F);
+			continue;
+		}
+		if ((c & 0xF8) == 0xF0) {
+			if (c > 0xF4 || i + 3 >= count || (bytes[i + 1] & 0xC0) != 0x80 || (bytes[i + 2] & 0xC0) != 0x80 || (bytes[i + 3] & 0xC0) != 0x80) return 0;
+			if (c == 0xF0 && bytes[i + 1] < 0x90) return 0;
+			if (c == 0xF4 && bytes[i + 1] >= 0x90) return 0;
 			i += 4;
-		} else {
-			i += 1;
+			continue;
 		}
-		if (cp >= 0x10000) {
-			cp -= 0x10000;
-			sb_push(&b, (c32)(0xD800 + (cp >> 10)));
-			sb_push(&b, (c32)(0xDC00 + (cp & 0x3FF)));
-		} else {
-			sb_push(&b, cp);
-		}
+		return 0;
+	}
+	return 1;
+}
+
+// String value copied from UTF-8 bytes. Valid UTF-8 is stored as-is; invalid sequences become U+FFFD.
+static i64 mkutf8 (const unsigned char *bytes, size_t count) {
+	if (utf8_ok(bytes, count)) return mkstr(bytes, (i64)count);
+	sbuf b = {0};
+	size_t i = 0;
+	while (i < count) {
+		c32 cp;
+		i64 w = utf8_get(bytes, (i64)count, (i64)i, &cp);
+		if (w == 1 && bytes[i] >= 0x80) sb_push(&b, 0xFFFD);
+		else sb_copy(&b, bytes + i, w);
+		i += (size_t)w;
 	}
 	i64 r = mkstr(b.data, b.len);
 	free(b.data);
@@ -4273,10 +4334,10 @@ static char *str_to_utf8 (i64 v, size_t *out_len) {
 	i64 n = len_to_get(obj, i64);
 	s32 mem = mem_to_get(obj, s32);
 	while (n > 0 && mem[n - 1] == 0) n--;
-	char *buf = malloc((size_t)n * 4 + 1);
-	size_t len = units_to_utf8(mem, n, buf);
-	buf[len] = 0;
-	if (out_len) *out_len = len;
+	char *buf = malloc((size_t)n + 1);
+	if (n) memcpy(buf, mem, (size_t)n);
+	buf[n] = 0;
+	if (out_len) *out_len = (size_t)n;
 	return buf;
 }
 
@@ -4762,7 +4823,7 @@ i64 mod_math (void) {
 // Appends one character to a JSON buffer.
 static inline __attribute__((always_inline)) void json_put (sbuf *b, c32 ch) {
 	sb_reserve(b, 1);
-	b->data[b->len++] = ch;
+	b->data[b->len++] = (u08)ch;
 }
 
 // True when ch must be escaped in a JSON string.
@@ -4771,98 +4832,44 @@ static inline __attribute__((always_inline)) int json_needs_escape (c32 ch) {
 }
 
 // Writes s as a quoted JSON string, escaping controls, quotes, and backslashes.
-static void json_chars (sbuf *b, const c32 *s, i64 n) {
-	sb_reserve(b, n + 2);
-	c32 *d = b->data + b->len;
-	*d++ = '"';
+static void json_chars (sbuf *b, const u08 *s, i64 n) {
 	i64 i = 0;
+	sb_reserve(b, n + 2);
+	b->data[b->len++] = '"';
 	while (i < n) {
-#if !defined(__TINYC__) && defined(__AVX2__)
-		while (n - i >= 8) {
-			__m256i x = _mm256_loadu_si256((const __m256i *)(s + i));
-			__m256i m = _mm256_cmpgt_epi32(_mm256_set1_epi32(32), x);
-			m = _mm256_or_si256(m, _mm256_cmpeq_epi32(x, _mm256_set1_epi32('"')));
-			m = _mm256_or_si256(m, _mm256_cmpeq_epi32(x, _mm256_set1_epi32('\\')));
-			if (__builtin_expect(_mm256_movemask_epi8(m) != 0, 0)) break;
-			_mm256_storeu_si256((__m256i *)d, x);
-			d += 8;
-			i += 8;
-		}
-#elif defined(ALLY_NEON)
-		while (n - i >= 4) {
-			uint32x4_t x = vld1q_u32((const uint32_t *)(s + i));
-			uint32x4_t m = vcltq_u32(x, vdupq_n_u32(32));
-			m = vorrq_u32(m, vceqq_u32(x, vdupq_n_u32('"')));
-			m = vorrq_u32(m, vceqq_u32(x, vdupq_n_u32('\\')));
-			if (__builtin_expect(ally_neon_any32(m) != 0, 0)) break;
-			vst1q_u32((uint32_t *)d, x);
-			d += 4;
-			i += 4;
-		}
-#elif !defined(__TINYC__) && defined(__SSE2__)
-		while (n - i >= 4) {
-			__m128i x = _mm_loadu_si128((const __m128i *)(s + i));
-			__m128i m = _mm_cmpgt_epi32(_mm_set1_epi32(32), x);
-			m = _mm_or_si128(m, _mm_cmpeq_epi32(x, _mm_set1_epi32('"')));
-			m = _mm_or_si128(m, _mm_cmpeq_epi32(x, _mm_set1_epi32('\\')));
-			if (__builtin_expect(_mm_movemask_epi8(m) != 0, 0)) break;
-			_mm_storeu_si128((__m128i *)d, x);
-			d += 4;
-			i += 4;
-		}
-#elif !defined(__TINYC__) && (defined(__clang__) || defined(__GNUC__))
-		while (n - i >= 4) {
-			c32 x[4];
-			int escape = 0;
-			memcpy(x, s + i, sizeof x);
-			for (int k = 0; k < 4; k++) escape |= json_needs_escape(x[k]);
-			if (__builtin_expect(escape, 0)) break;
-			memcpy(d, x, sizeof x);
-			d += 4;
-			i += 4;
-		}
-#endif
+		i64 start = i;
+		while (i < n && s[i] >= 32 && s[i] != '"' && s[i] != '\\') i++;
+		if (i > start) sb_copy(b, s + start, i - start);
 		if (i == n) break;
-		// finish the vector that held an escape, or the tail, one character at a time
-		do {
-			c32 ch = s[i++];
-			if (__builtin_expect(!json_needs_escape(ch), 1)) {
-				*d++ = ch;
-				continue;
-			}
-			char esc[6] = {'\\', 0, 0, 0, 0, 0};
-			int len = 2;
-			switch (ch) {
-				case '"': esc[1] = '"'; break;
-				case '\\': esc[1] = '\\'; break;
-				case '\n': esc[1] = 'n'; break;
-				case '\r': esc[1] = 'r'; break;
-				case '\t': esc[1] = 't'; break;
-				default:
-					esc[1] = 'u';
-					esc[2] = '0';
-					esc[3] = '0';
-					esc[4] = "0123456789abcdef"[ch >> 4];
-					esc[5] = "0123456789abcdef"[ch & 15];
-					len = 6;
-			}
-			b->len = d - b->data;
-			sb_reserve(b, len + (n - i) + 1);
-			d = b->data + b->len;
-			for (int k = 0; k < len; k++) *d++ = (c32)(unsigned char)esc[k];
-			break;
-		} while (i < n);
+		u08 ch = s[i++];
+		u08 esc[6] = {'\\', 0, 0, 0, 0, 0};
+		i64 len = 2;
+		switch (ch) {
+			case '"': esc[1] = '"'; break;
+			case '\\': esc[1] = '\\'; break;
+			case '\n': esc[1] = 'n'; break;
+			case '\r': esc[1] = 'r'; break;
+			case '\t': esc[1] = 't'; break;
+			default:
+				esc[1] = 'u';
+				esc[2] = '0';
+				esc[3] = '0';
+				esc[4] = (u08)"0123456789abcdef"[ch >> 4];
+				esc[5] = (u08)"0123456789abcdef"[ch & 15];
+				len = 6;
+		}
+		sb_copy(b, esc, len);
 	}
-	*d++ = '"';
-	b->len = d - b->data;
+	sb_reserve(b, 1);
+	b->data[b->len++] = '"';
 }
 
 // Writes v as a JSON string; a non-string is first rendered as text.
 static void sb_json_str (sbuf *b, i64 v) {
-	c32 one;
+	u08 one[4];
 	i64 n;
 	if (__builtin_expect(any_is_str(v), 1)) {
-		s32 s = str_chars(v, &one, &n);
+		s32 s = str_chars(v, one, &n);
 		json_chars(b, s, n);
 		return;
 	}
@@ -4881,7 +4888,7 @@ typedef struct {
 	u64 version;
 	i64 seen;
 	json_key_part *parts;
-	c32 *data;
+	u08 *data;
 } json_key_cache;
 typedef struct {
 	json_key_cache slots[JSON_CACHE_SIZE];
@@ -4908,21 +4915,21 @@ static json_key_cache *json_keys_get (p64 obj, p64 keys, i64 len) {
 	for (i64 i = 0; i < len; i++) {
 		i64 k = key_raw(keys[i]);
 		if (!any_is_str(k)) return NULL;
-		c32 one;
+		u08 one[4];
 		i64 n;
-		str_chars(k, &one, &n);
+		str_chars(k, one, &n);
 		raw_total += n;
 		if (raw_total > 512) return NULL;
 	}
 	i64 capacity = raw_total * 6 + len * 4;
-	json_key_part *parts = malloc((size_t)len * sizeof(json_key_part) + (size_t)capacity * sizeof(c32));
+	json_key_part *parts = malloc((size_t)len * sizeof(json_key_part) + (size_t)capacity);
 	if (!parts) ally_fail("out of memory");
-	c32 *data = (c32 *)(parts + len);
+	u08 *data = (u08 *)(parts + len);
 	sbuf enc = {data, 0, capacity};
 	for (i64 i = 0; i < len; i++) {
-		c32 one;
+		u08 one[4];
 		i64 n;
-		c32 *s = str_chars(key_raw(keys[i]), &one, &n);
+		s32 s = str_chars(key_raw(keys[i]), one, &n);
 		parts[i].enc = (u32)enc.len;
 		enc.data[enc.len++] = ',';
 		json_chars(&enc, s, n);
@@ -4930,10 +4937,10 @@ static json_key_cache *json_keys_get (p64 obj, p64 keys, i64 len) {
 		parts[i].enc_len = (u32)enc.len - parts[i].enc;
 	}
 	// release the unused worst-case escape space
-	json_key_part *fit = realloc(parts, (size_t)len * sizeof(json_key_part) + (size_t)enc.len * sizeof(c32));
+	json_key_part *fit = realloc(parts, (size_t)len * sizeof(json_key_part) + (size_t)enc.len);
 	if (fit) {
 		parts = fit;
-		data = (c32 *)(parts + len);
+		data = (u08 *)(parts + len);
 	}
 	free(c->parts);
 	c->shape = shape;
@@ -5040,7 +5047,7 @@ static i64 net_stringify (i64 arc, p64 arv, p64 art) {
 	return s;
 }
 
-// JSON.parse-strict reader for net.parse. Strings stay UTF-16 units, matching mkutf8.
+// JSON.parse-strict reader for net.parse. The subject is UTF-8 bytes.
 typedef struct { s32 s; i64 n, i; } jparse;
 
 // Throws "invalid JSON".
@@ -5103,25 +5110,25 @@ static void json_push (p64 obj, i64 val) {
 // Parses one JSON value; throws on invalid input or nesting past 512.
 static i64 json_value (jparse *p, int depth);
 
-// Parses a JSON string, including escapes.
+// Parses a JSON string, including escapes. Unescaped UTF-8 is copied as bytes.
 static i64 json_string (jparse *p) {
 	if (json_peek(p) != '"') json_fail();
 	p->i++;
 	sbuf b = {0};
 	while (p->i < p->n) {
-		c32 c = p->s[p->i++];
+		i64 start = p->i;
+		while (p->i < p->n && p->s[p->i] != '"' && p->s[p->i] != '\\' && p->s[p->i] >= 0x20) p->i++;
+		if (p->i > start) sb_copy(&b, p->s + start, p->i - start);
+		if (p->i >= p->n) json_fail();
+		u08 c = p->s[p->i++];
 		if (c == '"') {
 			i64 s = mkstr(b.data, b.len);
 			free(b.data);
 			return s;
 		}
 		if (c < 0x20) json_fail();
-		if (c != '\\') {
-			sb_push(&b, c);
-			continue;
-		}
 		if (p->i >= p->n) json_fail();
-		c32 e = p->s[p->i++];
+		u08 e = p->s[p->i++];
 		if (e == '"' || e == '\\' || e == '/') sb_push(&b, e);
 		else if (e == 'b') sb_push(&b, 0x08);
 		else if (e == 'f') sb_push(&b, 0x0C);
@@ -5136,6 +5143,18 @@ static i64 json_string (jparse *p) {
 				if (h < 0) json_fail();
 				v = (v << 4) | h;
 			}
+			if (v >= 0xD800 && v <= 0xDBFF && p->i + 6 <= p->n && p->s[p->i] == '\\' && p->s[p->i + 1] == 'u') {
+				int lo = 0, ok = 1;
+				for (int k = 0; k < 4; k++) {
+					int h = json_hex(p->s[p->i + 2 + k]);
+					if (h < 0) { ok = 0; break; }
+					lo = (lo << 4) | h;
+				}
+				if (ok && lo >= 0xDC00 && lo <= 0xDFFF) {
+					p->i += 6;
+					v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
+				} else v = 0xFFFD;
+			} else if (v >= 0xD800 && v <= 0xDFFF) v = 0xFFFD;
 			sb_push(&b, (c32)v);
 		} else json_fail();
 	}
@@ -5271,9 +5290,9 @@ static i64 json_value (jparse *p, int depth) {
 static i64 net_parse (i64 arc, p64 arv, p64 art) {
 	(void)art;
 	if (arc < 1 || !any_is_str(arv[0])) json_fail();
-	c32 one;
+	u08 one[4];
 	jparse p;
-	p.s = str_chars(arv[0], &one, &p.n);
+	p.s = str_chars(arv[0], one, &p.n);
 	p.i = 0;
 	i64 value = json_value(&p, 0);
 	json_skip(&p);
@@ -7070,7 +7089,7 @@ i64 mod_performance (void) {
 	return module;
 }
 
-// regex interpreter: bytecode from the compile-time helper, UTF-16 subjects, JavaScript backtracking
+// regex interpreter: bytecode from the compile-time helper, UTF-8 subjects, JavaScript backtracking
 #if defined(ALLY_NEON)
 #define REX_NEON 1
 #define REX_VECTOR 1
@@ -7123,7 +7142,7 @@ typedef struct {
 typedef struct {
 	const i64 *code;
 	i64 ncode;
-	const c32 *s;
+	const u08 *s;
 	i64 n;
 	i64 flags;
 	i64 ncap;
@@ -7184,6 +7203,38 @@ static int rex_line (c32 ch) {
 // Word unit for \b: ASCII letter, digit, or underscore.
 static int rex_word (c32 ch) {
 	return (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_';
+}
+
+// Scalar at byte i, and its UTF-8 width. ASCII stays one byte.
+static inline __attribute__((always_inline)) c32 rex_ch (const u08 *s, i64 n, i64 i, i64 *w) {
+	u08 b = s[i];
+	if (__builtin_expect(b < 0x80, 1)) { *w = 1; return b; }
+	c32 cp;
+	*w = utf8_get(s, n, i, &cp);
+	return cp;
+}
+
+// Scalar that ends at byte i. Continuation bytes walk back to the lead byte.
+static inline __attribute__((always_inline)) c32 rex_ch_before (const u08 *s, i64 i) {
+	i64 j = i - 1;
+	while (j > 0 && (s[j] & 0xC0) == 0x80) j--;
+	i64 w;
+	return rex_ch(s, i, j, &w);
+}
+
+// Next scalar boundary at or after i.
+static inline __attribute__((always_inline)) i64 rex_align (const u08 *s, i64 n, i64 i) {
+	while (i < n && (s[i] & 0xC0) == 0x80) i++;
+	return i;
+}
+
+// UTF-8 bytes of one scalar. A surrogate cannot appear in a stored string.
+static inline __attribute__((always_inline)) i64 rex_utf8_len (c32 cp) {
+	if (cp >= 0xD800 && cp <= 0xDFFF) return -1;
+	if (cp < 0x80) return 1;
+	if (cp < 0x800) return 2;
+	if (cp < 0x10000) return 3;
+	return 4;
 }
 
 // Mark the match as over the step or stack limit.
@@ -7979,7 +8030,7 @@ static inline int rex_filter_char (const RexInfo *r, c32 ch, i64 flags) {
 	}
 }
 
-// Whether at sits on a word boundary.
+// Whether at sits on a word boundary. Word characters are ASCII, so a non-ASCII byte is not a word unit.
 static inline int rex_at_boundary (const RexMatch *m, i64 at) {
 	int left = at > 0 && rex_word(m->s[at-1]);
 	int right = at < m->n && rex_word(m->s[at]);
@@ -7987,7 +8038,7 @@ static inline int rex_at_boundary (const RexMatch *m, i64 at) {
 }
 
 #ifdef REX_NEON
-// Bit mask of which of four NEON lanes are true.
+// Bit mask of which of four NEON lanes are true. Literal search still uses 32-bit masks when needed.
 static inline uint32_t rex_mask (uint32x4_t x) {
 	static const uint32_t bits[4] = {1, 2, 4, 8};
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -8000,23 +8051,32 @@ static inline uint32_t rex_mask (uint32x4_t x) {
 #endif
 }
 
-#define REX_VECTOR_LOOP(NAME, TEST) \
+// 16-bit mask of which compare lanes are set. Each hit lane is 0xFF.
+static inline __attribute__((always_inline)) uint32_t rex_byte_mask (uint8x16_t hit) {
+	static const int8_t shifts[16] = {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7};
+	uint8x16_t bits = vshlq_u8(vshrq_n_u8(hit, 7), vld1q_s8(shifts));
+	uint8x8_t lo = vpadd_u8(vget_low_u8(bits), vget_low_u8(bits));
+	uint8x8_t hi = vpadd_u8(vget_high_u8(bits), vget_high_u8(bits));
+	lo = vpadd_u8(lo, lo);
+	hi = vpadd_u8(hi, hi);
+	lo = vpadd_u8(lo, lo);
+	hi = vpadd_u8(hi, hi);
+	return (uint32_t)vget_lane_u8(lo, 0) | ((uint32_t)vget_lane_u8(hi, 0) << 8);
+}
+
+#define REX_BYTE_LOOP(NAME, TEST) \
 static i64 NAME (RexMatch *m, i64 start, i64 last) { \
 	const RexInfo *r = m->info; \
-	const c32 *s = m->s + r->offset; \
-	uint32x4_t t0 = vdupq_n_u32((uint32_t)(r->filter == RF_FOLD ? (r->a | 32) : r->a)); \
-	uint32x4_t t1 = vdupq_n_u32((uint32_t)(r->filter == RF_FOLD ? 32 : (r->b - r->a))); \
+	const u08 *s = m->s + r->offset; \
+	uint8x16_t t0 = vdupq_n_u8((uint8_t)(r->filter == RF_FOLD ? (r->a | 32) : r->a)); \
+	uint8x16_t t1 = vdupq_n_u8((uint8_t)(r->filter == RF_FOLD ? 32 : (r->b - r->a))); \
+	uint8x16_t lo = vdupq_n_u8((uint8_t)r->a); \
+	(void)t1; (void)lo; \
 	for (; start + 16 <= last + 1; start += 16) { \
-		uint32x4_t v0 = vld1q_u32((const uint32_t *)(s + start)); \
-		uint32x4_t v1 = vld1q_u32((const uint32_t *)(s + start + 4)); \
-		uint32x4_t v2 = vld1q_u32((const uint32_t *)(s + start + 8)); \
-		uint32x4_t v3 = vld1q_u32((const uint32_t *)(s + start + 12)); \
-		uint32x4_t x = (TEST(v0)); \
-		uint32x4_t y = (TEST(v1)); \
-		uint32x4_t z = (TEST(v2)); \
-		uint32x4_t w = (TEST(v3)); \
-		if (!ally_neon_any32(vorrq_u32(vorrq_u32(x, y), vorrq_u32(z, w)))) continue; \
-		uint32_t mask = rex_mask(x) | (rex_mask(y) << 4) | (rex_mask(z) << 8) | (rex_mask(w) << 12); \
+		uint8x16_t v = vld1q_u8(s + start); \
+		uint8x16_t hit = (TEST(v)); \
+		if (!vmaxvq_u8(hit)) continue; \
+		uint32_t mask = rex_byte_mask(hit); \
 		if (!r->boundary) return start + __builtin_ctz(mask); \
 		while (mask) { \
 			i64 at = start + __builtin_ctz(mask); \
@@ -8027,131 +8087,52 @@ static i64 NAME (RexMatch *m, i64 start, i64 last) { \
 	return start; \
 }
 
-#define REX_TEST_ONE(v) vceqq_u32(v, t0)
-#define REX_TEST_FOLD(v) vceqq_u32(vorrq_u32(v, t1), t0)
-#define REX_TEST_RANGE(v) vcleq_u32(vsubq_u32(v, t0), t1)
-#define REX_TEST_SET(v) rex_set_vec(r, v)
+#define REX_BYTE_ONE(v) vceqq_u8(v, t0)
+#define REX_BYTE_FOLD(v) vceqq_u8(vorrq_u8(v, t1), t0)
+#define REX_BYTE_RANGE(v) vandq_u8(vcgeq_u8(v, lo), vcleq_u8(vsubq_u8(v, lo), t1))
+#define REX_BYTE_SET(v) rex_set_bytes(r, v)
 
-// NEON mask of lanes of v that equal a character in r's set.
-static inline __attribute__((always_inline)) uint32x4_t rex_set_vec (const RexInfo *r, uint32x4_t v) {
-	uint32x4_t z = vdupq_n_u32(0);
+static inline __attribute__((always_inline)) uint8x16_t rex_set_bytes (const RexInfo *r, uint8x16_t v) {
+	uint8x16_t z = vdupq_n_u8(0);
 	for (int i = 0; i < r->nset; i++)
-		z = vorrq_u32(z, vceqq_u32(v, vdupq_n_u32((uint32_t)r->set[i])));
+		z = vorrq_u8(z, vceqq_u8(v, vdupq_n_u8((uint8_t)r->set[i])));
 	return z;
 }
 
-// Defines rex_scan_filter_one: vector scan for one expected character.
-REX_VECTOR_LOOP(rex_scan_filter_one, REX_TEST_ONE)
-// Defines rex_scan_filter_fold: vector scan for a character or its case fold.
-REX_VECTOR_LOOP(rex_scan_filter_fold, REX_TEST_FOLD)
-// Defines rex_scan_filter_range: vector scan for a character range.
-REX_VECTOR_LOOP(rex_scan_filter_range, REX_TEST_RANGE)
-// Defines rex_scan_filter_set: vector scan for a character set.
-REX_VECTOR_LOOP(rex_scan_filter_set, REX_TEST_SET)
-#elif defined(REX_SSE2) || defined(REX_GENERIC)
-#if defined(REX_SSE2)
-typedef __m128i rex_vec;
-
-// Loads four UTF-16 units with SSE2.
-static inline __attribute__((always_inline)) rex_vec rex_vload (const c32 *s) {
-	return _mm_loadu_si128((const __m128i *)s);
-}
-// SSE2 vector of four copies of x.
-static inline __attribute__((always_inline)) rex_vec rex_vdup (uint32_t x) { return _mm_set1_epi32((int)x); }
-// SSE2 lanes equal.
-static inline __attribute__((always_inline)) rex_vec rex_veq (rex_vec a, rex_vec b) { return _mm_cmpeq_epi32(a, b); }
-// SSE2 bitwise OR.
-static inline __attribute__((always_inline)) rex_vec rex_vor (rex_vec a, rex_vec b) { return _mm_or_si128(a, b); }
-// SSE2 bitwise AND.
-static inline __attribute__((always_inline)) rex_vec rex_vand (rex_vec a, rex_vec b) { return _mm_and_si128(a, b); }
-// SSE2 mask of lanes where v is in [lo, lo+span].
-static inline __attribute__((always_inline)) rex_vec rex_vrange (rex_vec v, rex_vec lo, rex_vec span) {
-	__m128i sign = _mm_set1_epi32((int)0x80000000u);
-	__m128i d = _mm_xor_si128(_mm_sub_epi32(v, lo), sign);
-	return _mm_xor_si128(_mm_cmpgt_epi32(d, _mm_xor_si128(span, sign)), _mm_set1_epi32(-1));
-}
-// Bit mask of which of four SSE2 lanes are true.
-static inline __attribute__((always_inline)) uint32_t rex_vmask (rex_vec x) {
-	return (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(x));
-}
-#else
-typedef uint32_t rex_vec __attribute__((vector_size(16)));
-
-// Loads four UTF-16 units by memcpy.
-static inline __attribute__((always_inline)) rex_vec rex_vload (const c32 *s) {
-	rex_vec v;
-	memcpy(&v, s, sizeof v);
-	return v;
-}
-// Generic vector of four copies of x.
-static inline __attribute__((always_inline)) rex_vec rex_vdup (uint32_t x) {
-	return (rex_vec){x, x, x, x};
-}
-// Generic lanes equal.
-static inline __attribute__((always_inline)) rex_vec rex_veq (rex_vec a, rex_vec b) { return (rex_vec)(a == b); }
-// Generic bitwise OR.
-static inline __attribute__((always_inline)) rex_vec rex_vor (rex_vec a, rex_vec b) { return a | b; }
-// Generic bitwise AND.
-static inline __attribute__((always_inline)) rex_vec rex_vand (rex_vec a, rex_vec b) { return a & b; }
-// Generic mask of lanes where v is in [lo, lo+span].
-static inline __attribute__((always_inline)) rex_vec rex_vrange (rex_vec v, rex_vec lo, rex_vec span) {
-	return (rex_vec)((v - lo) <= span);
-}
-// Bit mask of which of four generic lanes are true.
-static inline __attribute__((always_inline)) uint32_t rex_vmask (rex_vec x) {
-	return (x[0] & 1) | (x[1] & 2) | (x[2] & 4) | (x[3] & 8);
-}
-#endif
-
-// Mask of lanes of v that equal a character in r's set.
-static inline __attribute__((always_inline)) rex_vec rex_set_vec (const RexInfo *r, rex_vec v) {
-	rex_vec z = rex_vdup(0);
-	for (int i = 0; i < r->nset; i++)
-		z = rex_vor(z, rex_veq(v, rex_vdup((uint32_t)r->set[i])));
-	return z;
-}
-
-#define REX_TEST_ONE(v) rex_veq(v, t0)
-#define REX_TEST_FOLD(v) rex_veq(rex_vor(v, t1), t0)
-#define REX_TEST_RANGE(v) rex_vrange(v, t0, t1)
-#define REX_TEST_SET(v) rex_set_vec(r, v)
-
-#define REX_VECTOR_LOOP(NAME, TEST) \
+REX_BYTE_LOOP(rex_scan_filter_one, REX_BYTE_ONE)
+REX_BYTE_LOOP(rex_scan_filter_fold, REX_BYTE_FOLD)
+REX_BYTE_LOOP(rex_scan_filter_range, REX_BYTE_RANGE)
+REX_BYTE_LOOP(rex_scan_filter_set, REX_BYTE_SET)
+#elif defined(REX_VECTOR)
+// Portable byte scan used when NEON is unavailable. Sixteen bytes a step, then the scalar tail.
+#define REX_BYTE_LOOP(NAME, TEST) \
 static i64 NAME (RexMatch *m, i64 start, i64 last) { \
 	const RexInfo *r = m->info; \
-	const c32 *s = m->s + r->offset; \
-	rex_vec t0 = rex_vdup((uint32_t)(r->filter == RF_FOLD ? (r->a | 32) : r->a)); \
-	rex_vec t1 = rex_vdup((uint32_t)(r->filter == RF_FOLD ? 32 : (r->b - r->a))); \
+	const u08 *s = m->s + r->offset; \
 	for (; start + 16 <= last + 1; start += 16) { \
-		rex_vec v0 = rex_vload(s + start); \
-		rex_vec v1 = rex_vload(s + start + 4); \
-		rex_vec v2 = rex_vload(s + start + 8); \
-		rex_vec v3 = rex_vload(s + start + 12); \
-		rex_vec x = (TEST(v0)); \
-		rex_vec y = (TEST(v1)); \
-		rex_vec z = (TEST(v2)); \
-		rex_vec w = (TEST(v3)); \
-		uint32_t mask = rex_vmask(x) | (rex_vmask(y) << 4) | (rex_vmask(z) << 8) | (rex_vmask(w) << 12); \
-		if (!mask) continue; \
-		if (!r->boundary) return start + __builtin_ctz(mask); \
-		while (mask) { \
-			i64 at = start + __builtin_ctz(mask); \
-			if (rex_at_boundary(m, at)) return at; \
-			mask &= mask - 1; \
+		for (int k = 0; k < 16; k++) { \
+			u08 ch = s[start + k]; \
+			int ok = 0; \
+			TEST \
+			if (!ok) continue; \
+			i64 at = start + k; \
+			if (!r->boundary || rex_at_boundary(m, at)) return at; \
 		} \
 	} \
 	return start; \
 }
-
-// Defines rex_scan_filter_one: vector scan for one expected character.
-REX_VECTOR_LOOP(rex_scan_filter_one, REX_TEST_ONE)
-// Defines rex_scan_filter_fold: vector scan for a character or its case fold.
-REX_VECTOR_LOOP(rex_scan_filter_fold, REX_TEST_FOLD)
-// Defines rex_scan_filter_range: vector scan for a character range.
-REX_VECTOR_LOOP(rex_scan_filter_range, REX_TEST_RANGE)
-// Defines rex_scan_filter_set: vector scan for a character set.
-REX_VECTOR_LOOP(rex_scan_filter_set, REX_TEST_SET)
+#define REX_BYTE_ONE(v) ok = ch == (u08)r->a;
+#define REX_BYTE_FOLD(v) ok = (ch | 32) == (u08)(r->a | 32);
+#define REX_BYTE_RANGE(v) ok = ch >= (u08)r->a && ch <= (u08)r->b;
+#define REX_BYTE_SET(v) do { for (int si = 0; si < r->nset; si++) if (ch == (u08)r->set[si]) { ok = 1; break; } } while (0)
+REX_BYTE_LOOP(rex_scan_filter_one, REX_BYTE_ONE)
+REX_BYTE_LOOP(rex_scan_filter_fold, REX_BYTE_FOLD)
+REX_BYTE_LOOP(rex_scan_filter_range, REX_BYTE_RANGE)
+REX_BYTE_LOOP(rex_scan_filter_set, REX_BYTE_SET)
 #endif
+
+// Index of ch in [from, end), or -1 when it is absent. ASCII characters are one byte.
+static i64 rex_scan_one (const u08 *s, i64 from, i64 end, c32 ch);
 
 // Next index at or after start that can begin a match.
 static i64 rex_candidate (RexMatch *m, i64 start) {
@@ -8162,9 +8143,20 @@ static i64 rex_candidate (RexMatch *m, i64 start) {
 		last = 0;
 	}
 	if (start > last) return -1;
+	start = rex_align(m->s, m->n, start);
+	if (start > last) return -1;
 	if (r->filter == RF_ANY && !r->boundary) return start;
+	// A single ASCII byte is found with memchr, which beats a short scalar walk.
+	if (r->filter == RF_ONE && r->a < 128 && r->offset == 0 && !r->boundary && !(m->flags & REX_FLAG_I)) {
+		i64 at = rex_scan_one(m->s, start, last + 1, (c32)r->a);
+		return at;
+	}
 #ifdef REX_VECTOR
-	if (start + 16 <= last + 1) {
+	int ascii_filter = r->a < 128 && (r->filter != RF_RANGE || r->b < 128);
+	if (r->filter == RF_SET) {
+		for (int i = 0; i < r->nset; i++) if (r->set[i] >= 128) ascii_filter = 0;
+	}
+	if (ascii_filter && start + 16 <= last + 1) {
 		if (r->filter == RF_FOLD) start = rex_scan_filter_fold(m, start, last);
 		else if (!(m->flags & REX_FLAG_I)) {
 			if (r->filter == RF_ONE) start = rex_scan_filter_one(m, start, last);
@@ -8174,12 +8166,15 @@ static i64 rex_candidate (RexMatch *m, i64 start) {
 		// Vector loops return a matching position or the start of the remaining tail.
 	}
 #endif
-	const c32 *s = m->s + r->offset;
 	while (start <= last) {
-		int ok = r->filter == RF_ANY || rex_filter_char(r, s[start], m->flags);
-		if (ok && r->boundary) ok = rex_at_boundary(m, start);
+		i64 at = start + r->offset;
+		i64 w = 1, fw = 1;
+		if (start < m->n) rex_ch(m->s, m->n, start, &w);
+		c32 ch = at < m->n ? rex_ch(m->s, m->n, at, &fw) : 0;
+		int ok = r->filter == RF_ANY || rex_filter_char(r, ch, m->flags);
+		if (ok && r->boundary) ok = rex_at_boundary(m, at);
 		if (ok) return start;
-		start++;
+		start += w;
 	}
 	return -1;
 }
@@ -8236,37 +8231,70 @@ dispatch:
 #endif
 
 op_char:
-	if (pos < m->n && (m->s[pos] == (c32)m->code[pc + 1] ||
-	    ((m->flags & REX_FLAG_I) && rex_fold(m->s[pos]) == (c32)m->code[pc + 1]))) {
-		pos++;
-		pc += 2;
-		REX_NEXT();
+	if (pos < m->n) {
+		c32 want = (c32)m->code[pc + 1];
+		u08 b = m->s[pos];
+		if (__builtin_expect(b < 0x80 && want < 0x80, 1)) {
+			if (b == want || ((m->flags & REX_FLAG_I) && rex_fold(b) == want)) {
+				pos++;
+				pc += 2;
+				REX_NEXT();
+			}
+		} else {
+			i64 w;
+			c32 ch = rex_ch(m->s, m->n, pos, &w);
+			if (ch == want || ((m->flags & REX_FLAG_I) && rex_fold(ch) == want)) {
+				pos += w;
+				pc += 2;
+				REX_NEXT();
+			}
+		}
 	}
 	goto op_fail;
 op_any:
-	if (pos < m->n && ((m->flags & REX_FLAG_S) || !rex_line(m->s[pos]))) {
-		pos++;
-		pc += 1;
-		REX_NEXT();
+	if (pos < m->n) {
+		i64 w;
+		c32 ch = rex_ch(m->s, m->n, pos, &w);
+		if ((m->flags & REX_FLAG_S) || !rex_line(ch)) {
+			pos += w;
+			pc += 1;
+			REX_NEXT();
+		}
 	}
 	goto op_fail;
 op_class:
-	if (pos < m->n && rex_class_has(m->code, pc, m->s[pos], m->flags)) {
-		pos++;
-		pc += m->code[pc + 1];
-		REX_NEXT();
+	if (pos < m->n) {
+		u08 b = m->s[pos];
+		if (__builtin_expect(b < 0x80, 1)) {
+			if (rex_class_has(m->code, pc, b, m->flags)) {
+				pos++;
+				pc += m->code[pc + 1];
+				REX_NEXT();
+			}
+		} else {
+			i64 w;
+			c32 ch = rex_ch(m->s, m->n, pos, &w);
+			if (rex_class_has(m->code, pc, ch, m->flags)) {
+				pos += w;
+				pc += m->code[pc + 1];
+				REX_NEXT();
+			}
+		}
 	}
 	goto op_fail;
 op_bol:
-	if (pos == 0 || ((m->flags & REX_FLAG_M) && pos > 0 && rex_line(m->s[pos - 1]))) {
+	if (pos == 0 || ((m->flags & REX_FLAG_M) && pos > 0 && rex_line(rex_ch_before(m->s, pos)))) {
 		pc += 1;
 		REX_NEXT();
 	}
 	goto op_fail;
 op_eol:
-	if (pos == m->n || ((m->flags & REX_FLAG_M) && pos < m->n && rex_line(m->s[pos]))) {
-		pc += 1;
-		REX_NEXT();
+	{
+		i64 eol_w = 0;
+		if (pos == m->n || ((m->flags & REX_FLAG_M) && pos < m->n && rex_line(rex_ch(m->s, m->n, pos, &eol_w)))) {
+			pc += 1;
+			REX_NEXT();
+		}
 	}
 	goto op_fail;
 op_wordb:
@@ -8293,18 +8321,32 @@ op_repeat:
 		i64 done = m->code[pc + 2];
 		i64 begin = pos;
 		const i64 *c = m->code;
-		if (c[atom] == REX_CHAR && !(m->flags & REX_FLAG_I)) {
+		if (c[atom] == REX_CHAR && !(m->flags & REX_FLAG_I) && (c32)c[atom+1] < 0x80) {
 			c32 ch = (c32)c[atom+1];
 			while (pos < m->n && m->s[pos] == ch) pos++;
-		} else if (c[atom] == REX_CLASS && !c[atom+2] && c[atom+3] == 1) {
+		} else if (c[atom] == REX_CLASS && !c[atom+2] && c[atom+3] == 1 && c[atom+5] < 0x80) {
 			uint32_t lo = (uint32_t)c[atom+4];
 			uint32_t width = (uint32_t)(c[atom+5] - c[atom+4]);
 			while (pos < m->n && (uint32_t)(m->s[pos] - lo) <= width) pos++;
 		} else {
-			while (pos < m->n && rex_atom_match(m, atom, m->s[pos])) pos++;
+			while (pos < m->n) {
+				u08 b = m->s[pos];
+				if (__builtin_expect(b < 0x80, 1)) {
+					if (!rex_atom_match(m, atom, b)) break;
+					pos++;
+				} else {
+					i64 w;
+					c32 ch = rex_ch(m->s, m->n, pos, &w);
+					if (!rex_atom_match(m, atom, ch)) break;
+					pos += w;
+				}
+			}
 		}
-		if (pos > begin && c[pc] == REX_REPEAT)
-			rex_push_frame(m, done, pos-1, begin, 1);
+		if (pos > begin && c[pc] == REX_REPEAT) {
+			i64 prev = pos - 1;
+			while (prev > begin && (m->s[prev] & 0xC0) == 0x80) prev--;
+			rex_push_frame(m, done, prev, begin, 1);
+		}
 		pc = done;
 		REX_NEXT();
 	}
@@ -8326,8 +8368,18 @@ op_backref:
 		if (a < 0 || b < 0) { pc += 2; REX_NEXT(); }
 		i64 len = b - a;
 		if (pos + len > m->n) goto op_fail;
-		for (i64 i = 0; i < len; i++) {
-			if (rex_canon(m->s[pos + i], m->flags) != rex_canon(m->s[a + i], m->flags)) goto op_fail;
+		if (!(m->flags & REX_FLAG_I)) {
+			if (len && memcmp(m->s + pos, m->s + a, (size_t)len) != 0) goto op_fail;
+		} else {
+			i64 i = 0, j = 0;
+			while (i < len) {
+				i64 wi, wj;
+				c32 ci = rex_ch(m->s, m->n, pos + i, &wi);
+				c32 cj = rex_ch(m->s, a + len, a + j, &wj);
+				if (rex_fold(ci) != rex_fold(cj) || wi != wj) goto op_fail;
+				i += wi;
+				j += wj;
+			}
 		}
 		pos += len;
 		pc += 2;
@@ -8379,13 +8431,26 @@ op_behind:
 				q += len;
 			}
 			if (simple) {
-				int hit = end >= minlen;
-				if (hit) {
-					i64 at = end - minlen;
-					for (q = pc + 5; q < after - 1; q += rex_atom_len(m->code, q)) {
-						if (!rex_atom_match(m, q, m->s[at++])) { hit = 0; break; }
-					}
+				int hit = 1;
+				i64 at = end;
+				i64 need = 0;
+				for (q = pc + 5; q < after - 1; q += rex_atom_len(m->code, q)) need++;
+				for (i64 k = 0; k < need; k++) {
+					if (at <= 0) { hit = 0; break; }
+					i64 j = at - 1;
+					while (j > 0 && (m->s[j] & 0xC0) == 0x80) j--;
+					at = j;
 				}
+				if (hit) {
+					for (q = pc + 5; q < after - 1; q += rex_atom_len(m->code, q)) {
+						i64 w;
+						c32 ch = rex_ch(m->s, m->n, at, &w);
+						if (!rex_atom_match(m, q, ch)) { hit = 0; break; }
+						at += w;
+					}
+					if (at != end) hit = 0;
+				}
+				(void)minlen;
 				if (neg) hit = !hit;
 				if (!hit) goto op_fail;
 				pc = after;
@@ -8451,7 +8516,7 @@ op_fail:
 }
 
 // Bind a regex object and subject, using stack buffers until they grow.
-static void rex_open (RexMatch *m, p64 rex, const c32 *s, i64 n) {
+static void rex_open (RexMatch *m, p64 rex, const u08 *s, i64 n) {
 	m->code = (const i64 *)rex[4];
 	m->ncode = rex[5];
 	m->s = s;
@@ -8500,53 +8565,102 @@ static void rex_finish (RexMatch *m) {
 static int rex_deterministic (RexMatch *m, i64 start) {
 	const RexInfo *r = m->info;
 	const RexDop *d = (const RexDop *)((const i64 *)r + r->dops);
-	const c32 *s = m->s;
+	const u08 *s = m->s;
 	i64 n = m->n, pos = start;
 	for (i64 i = 0; i < (m->ncap + 1) * 2; i++) m->caps[i] = -1;
 	m->caps[0] = start;
 	for (i64 k = 0; k < r->ndops; k++) {
 		switch (d[k].kind) {
-		case 1:
+		case 1: {
 			if (pos >= n) return 0;
-			if (s[pos] != (c32)d[k].a &&
-			    (!(m->flags & REX_FLAG_I) || rex_fold(s[pos]) != (c32)d[k].a)) return 0;
-			pos++;
+			c32 want = (c32)d[k].a;
+			if (s[pos] < 0x80 && want < 0x80) {
+				if (s[pos] != want && (!(m->flags & REX_FLAG_I) || rex_fold(s[pos]) != want)) return 0;
+				pos++;
+			} else {
+				i64 w;
+				c32 ch = rex_ch(s, n, pos, &w);
+				if (ch != want && (!(m->flags & REX_FLAG_I) || rex_fold(ch) != want)) return 0;
+				pos += w;
+			}
 			break;
-		case 2:
-			if (pos >= n || (uint32_t)(s[pos] - d[k].a) > (uint32_t)(d[k].b - d[k].a)) return 0;
-			pos++;
+		}
+		case 2: {
+			if (pos >= n) return 0;
+			i64 w = 1;
+			c32 ch = s[pos] < 0x80 && d[k].b < 0x80 ? s[pos] : rex_ch(s, n, pos, &w);
+			if ((uint32_t)(ch - d[k].a) > (uint32_t)(d[k].b - d[k].a)) return 0;
+			pos += w;
 			break;
-		case 3:
-			if (pos >= n || !rex_atom_match(m, d[k].pc, s[pos])) return 0;
-			pos++;
+		}
+		case 3: {
+			if (pos >= n) return 0;
+			if (__builtin_expect(s[pos] < 0x80, 1)) {
+				if (!rex_atom_match(m, d[k].pc, s[pos])) return 0;
+				pos++;
+			} else {
+				i64 w;
+				c32 ch = rex_ch(s, n, pos, &w);
+				if (!rex_atom_match(m, d[k].pc, ch)) return 0;
+				pos += w;
+			}
 			break;
+		}
 		case 4: {
 			c32 ch = (c32)d[k].a;
-			if (!(m->flags & REX_FLAG_I)) {
+			if (ch < 0x80 && !(m->flags & REX_FLAG_I)) {
 				while (pos < n && s[pos] == ch) pos++;
+			} else if (ch < 0x80) {
+				while (pos < n && s[pos] < 0x80 && rex_fold(s[pos]) == ch) pos++;
 			} else {
-				while (pos < n && rex_fold(s[pos]) == ch) pos++;
+				while (pos < n) {
+					i64 w;
+					c32 got = rex_ch(s, n, pos, &w);
+					if (!(m->flags & REX_FLAG_I) ? got != ch : rex_fold(got) != ch) break;
+					pos += w;
+				}
 			}
 			break;
 		}
 		case 5: {
 			uint32_t lo = (uint32_t)d[k].a;
 			uint32_t width = (uint32_t)(d[k].b - d[k].a);
-			while (pos < n && (uint32_t)(s[pos] - lo) <= width) pos++;
+			if (d[k].b < 0x80) {
+				while (pos < n && (uint32_t)(s[pos] - lo) <= width) pos++;
+			} else {
+				while (pos < n) {
+					i64 w;
+					c32 got = rex_ch(s, n, pos, &w);
+					if ((uint32_t)(got - lo) > width) break;
+					pos += w;
+				}
+			}
 			break;
 		}
 		case 6:
-			while (pos < n && rex_atom_match(m, d[k].pc, s[pos])) pos++;
+			while (pos < n) {
+				if (__builtin_expect(s[pos] < 0x80, 1)) {
+					if (!rex_atom_match(m, d[k].pc, s[pos])) break;
+					pos++;
+				} else {
+					i64 w;
+					c32 ch = rex_ch(s, n, pos, &w);
+					if (!rex_atom_match(m, d[k].pc, ch)) break;
+					pos += w;
+				}
+			}
 			break;
 		case 7:
 			m->caps[d[k].a] = pos;
 			break;
 		case 8:
-			if (!(pos == 0 || ((m->flags & REX_FLAG_M) && rex_line(s[pos-1])))) return 0;
+			if (!(pos == 0 || ((m->flags & REX_FLAG_M) && pos > 0 && rex_line(rex_ch_before(s, pos))))) return 0;
 			break;
-		case 9:
-			if (!(pos == n || ((m->flags & REX_FLAG_M) && rex_line(s[pos])))) return 0;
+		case 9: {
+			i64 w = 0;
+			if (!(pos == n || ((m->flags & REX_FLAG_M) && pos < n && rex_line(rex_ch(s, n, pos, &w))))) return 0;
 			break;
+		}
 		case 10: case 11:
 			if (rex_at_boundary(m, pos) != (d[k].kind == 10)) return 0;
 			break;
@@ -8557,7 +8671,7 @@ static int rex_deterministic (RexMatch *m, i64 start) {
 			i64 len = b - a;
 			if (pos + len > n) return 0;
 			if (!(m->flags & REX_FLAG_I)) {
-				for (i64 i = 0; i < len; i++) if (s[pos+i] != s[a+i]) return 0;
+				if (len && memcmp(s + pos, s + a, (size_t)len) != 0) return 0;
 			} else {
 				for (i64 i = 0; i < len; i++) if (rex_fold(s[pos+i]) != rex_fold(s[a+i])) return 0;
 			}
@@ -8574,9 +8688,10 @@ static int rex_deterministic (RexMatch *m, i64 start) {
 static int rex_alternation (RexMatch *m, i64 start) {
 	const RexInfo *r = m->info;
 	const i64 *c = m->code;
-	const c32 *s = m->s;
+	const u08 *s = m->s;
 	if (start >= m->n) return 0;
-	c32 first = s[start];
+	i64 first_w;
+	c32 first = rex_ch(s, m->n, start, &first_w);
 	i64 k = -1;
 	if (first < 128) {
 		k = (i64)(((u64)((const i64 *)r)[r->alt_dispatch + (first >> 3)] >> ((first & 7) * 8)) & 255);
@@ -8590,11 +8705,14 @@ static int rex_alternation (RexMatch *m, i64 start) {
 	}
 	for (; k >= 0; k = r->alt_next[k]) {
 		i64 p = r->alt[k] + 2;
-		i64 pos = start + 1;
-		int ok = 1;
-		while (c[p] == REX_CHAR) {
-			if (pos >= m->n || !rex_atom_match(m, p, s[pos])) { ok = 0; break; }
-			pos++;
+		i64 pos = start + first_w;
+		int ok = rex_atom_match(m, r->alt[k], first);
+		while (ok && c[p] == REX_CHAR) {
+			if (pos >= m->n) { ok = 0; break; }
+			i64 w;
+			c32 ch = rex_ch(s, m->n, pos, &w);
+			if (!rex_atom_match(m, p, ch)) { ok = 0; break; }
+			pos += w;
 			p += 2;
 		}
 		if (ok) {
@@ -8619,32 +8737,19 @@ static int rex_try_at (RexMatch *m, i64 start) {
 	return rex_run(m, 0, start);
 }
 
-// Index of ch in [from, end), or -1 when it is absent.
-static i64 rex_scan_one (const c32 *s, i64 from, i64 end, c32 ch) {
-	i64 i = from;
-#ifdef REX_NEON
-	uint32x4_t v = vdupq_n_u32(ch);
-	for (; i + 16 <= end; i += 16) {
-		uint32x4_t a0 = vceqq_u32(vld1q_u32((const uint32_t *)(s + i)), v);
-		uint32x4_t a1 = vceqq_u32(vld1q_u32((const uint32_t *)(s + i + 4)), v);
-		uint32x4_t a2 = vceqq_u32(vld1q_u32((const uint32_t *)(s + i + 8)), v);
-		uint32x4_t a3 = vceqq_u32(vld1q_u32((const uint32_t *)(s + i + 12)), v);
-		if (ally_neon_any32(vorrq_u32(vorrq_u32(a0, a1), vorrq_u32(a2, a3)))) {
-			uint32_t mask = rex_mask(a0) | (rex_mask(a1) << 4) | (rex_mask(a2) << 8) | (rex_mask(a3) << 12);
-			return i + __builtin_ctz(mask);
-		}
+// Index of ch in [from, end), or -1 when it is absent. ASCII characters are one byte.
+static i64 rex_scan_one (const u08 *s, i64 from, i64 end, c32 ch) {
+	if (from < 0) from = 0;
+	if (from >= end) return -1;
+	if (ch < 0x80) {
+		const u08 *hit = memchr(s + from, (int)ch, (size_t)(end - from));
+		return hit ? hit - s : -1;
 	}
-#elif defined(REX_VECTOR)
-	rex_vec v = rex_vdup(ch);
-	for (; i + 16 <= end; i += 16) {
-		uint32_t mask = rex_vmask(rex_veq(rex_vload(s + i), v))
-			| (rex_vmask(rex_veq(rex_vload(s + i + 4), v)) << 4)
-			| (rex_vmask(rex_veq(rex_vload(s + i + 8), v)) << 8)
-			| (rex_vmask(rex_veq(rex_vload(s + i + 12), v)) << 12);
-		if (mask) return i + __builtin_ctz(mask);
+	u08 enc[4];
+	i64 w = utf8_put(enc, ch);
+	for (i64 i = from; i + w <= end; i++) {
+		if (s[i] == enc[0] && memcmp(s + i, enc, (size_t)w) == 0) return i;
 	}
-#endif
-	for (; i < end; i++) if (s[i] == ch) return i;
 	return -1;
 }
 
@@ -8663,7 +8768,7 @@ static inline __attribute__((always_inline)) int rex_raw_atom (const i64 *c, i64
 }
 
 // End index of a deterministic match at start, or -1. Capture writes are skipped.
-static inline __attribute__((always_inline)) i64 rex_det_end (const i64 *code, const RexInfo *r, i64 flags, i64 ncap, const c32 *s, i64 n, i64 start) {
+static inline __attribute__((always_inline)) i64 rex_det_end (const i64 *code, const RexInfo *r, i64 flags, i64 ncap, const u08 *s, i64 n, i64 start) {
 	if (ncap) return -1;
 	const RexDop *d = (const RexDop *)((const i64 *)r + r->dops);
 	i64 pos = start;
@@ -8672,59 +8777,121 @@ static inline __attribute__((always_inline)) i64 rex_det_end (const i64 *code, c
 		if (k + 1 < r->ndops && d[k].kind == 2 && d[k+1].kind == 5 && d[k].a == d[k+1].a && d[k].b == d[k+1].b) {
 			uint32_t lo = (uint32_t)d[k].a;
 			uint32_t width = (uint32_t)(d[k].b - d[k].a);
-			if (pos >= n || (uint32_t)(s[pos] - lo) > width) return -1;
-			pos++;
-			const c32 *p = s + pos, *end = s + n;
-			while (p < end && (uint32_t)(*p - lo) <= width) p++;
-			pos = p - s;
+			if (pos >= n) return -1;
+			if (d[k].b < 0x80) {
+				if ((uint32_t)(s[pos] - lo) > width) return -1;
+				pos++;
+				const u08 *p = s + pos, *end = s + n;
+				while (p < end && (uint32_t)(*p - lo) <= width) p++;
+				pos = p - s;
+			} else {
+				i64 w;
+				c32 ch = rex_ch(s, n, pos, &w);
+				if ((uint32_t)(ch - lo) > width) return -1;
+				pos += w;
+				while (pos < n) {
+					ch = rex_ch(s, n, pos, &w);
+					if ((uint32_t)(ch - lo) > width) break;
+					pos += w;
+				}
+			}
 			k++;
 			continue;
 		}
 		switch (d[k].kind) {
-		case 1:
+		case 1: {
 			if (pos >= n) return -1;
-			if (s[pos] != (c32)d[k].a &&
-			    (!(flags & REX_FLAG_I) || rex_fold(s[pos]) != (c32)d[k].a)) return -1;
-			pos++;
+			c32 want = (c32)d[k].a;
+			if (s[pos] < 0x80 && want < 0x80) {
+				if (s[pos] != want && (!(flags & REX_FLAG_I) || rex_fold(s[pos]) != want)) return -1;
+				pos++;
+			} else {
+				i64 w;
+				c32 ch = rex_ch(s, n, pos, &w);
+				if (ch != want && (!(flags & REX_FLAG_I) || rex_fold(ch) != want)) return -1;
+				pos += w;
+			}
 			break;
-		case 2:
-			if (pos >= n || (uint32_t)(s[pos] - d[k].a) > (uint32_t)(d[k].b - d[k].a)) return -1;
-			pos++;
+		}
+		case 2: {
+			if (pos >= n) return -1;
+			i64 w = 1;
+			c32 ch = s[pos] < 0x80 && d[k].b < 0x80 ? (c32)s[pos] : rex_ch(s, n, pos, &w);
+			if ((uint32_t)(ch - d[k].a) > (uint32_t)(d[k].b - d[k].a)) return -1;
+			pos += w;
 			break;
-		case 3:
-			if (pos >= n || !rex_raw_atom(code, flags, d[k].pc, s[pos])) return -1;
-			pos++;
+		}
+		case 3: {
+			if (pos >= n) return -1;
+			if (__builtin_expect(s[pos] < 0x80, 1)) {
+				if (!rex_raw_atom(code, flags, d[k].pc, s[pos])) return -1;
+				pos++;
+			} else {
+				i64 w;
+				c32 ch = rex_ch(s, n, pos, &w);
+				if (!rex_raw_atom(code, flags, d[k].pc, ch)) return -1;
+				pos += w;
+			}
 			break;
+		}
 		case 4: {
 			c32 ch = (c32)d[k].a;
-			const c32 *p = s + pos, *end = s + n;
-			if (!(flags & REX_FLAG_I)) {
+			if (ch < 0x80 && !(flags & REX_FLAG_I)) {
+				const u08 *p = s + pos, *end = s + n;
 				while (p < end && *p == ch) p++;
+				pos = p - s;
+			} else if (ch < 0x80) {
+				while (pos < n && s[pos] < 0x80 && rex_fold(s[pos]) == ch) pos++;
 			} else {
-				while (p < end && rex_fold(*p) == ch) p++;
+				while (pos < n) {
+					i64 w;
+					c32 got = rex_ch(s, n, pos, &w);
+					if (!(flags & REX_FLAG_I) ? got != ch : rex_fold(got) != ch) break;
+					pos += w;
+				}
 			}
-			pos = p - s;
 			break;
 		}
 		case 5: {
 			uint32_t lo = (uint32_t)d[k].a;
 			uint32_t width = (uint32_t)(d[k].b - d[k].a);
-			const c32 *p = s + pos, *end = s + n;
-			while (p < end && (uint32_t)(*p - lo) <= width) p++;
-			pos = p - s;
+			if (d[k].b < 0x80) {
+				const u08 *p = s + pos, *end = s + n;
+				while (p < end && (uint32_t)(*p - lo) <= width) p++;
+				pos = p - s;
+			} else {
+				while (pos < n) {
+					i64 w;
+					c32 got = rex_ch(s, n, pos, &w);
+					if ((uint32_t)(got - lo) > width) break;
+					pos += w;
+				}
+			}
 			break;
 		}
 		case 6:
-			while (pos < n && rex_raw_atom(code, flags, d[k].pc, s[pos])) pos++;
+			while (pos < n) {
+				if (__builtin_expect(s[pos] < 0x80, 1)) {
+					if (!rex_raw_atom(code, flags, d[k].pc, s[pos])) break;
+					pos++;
+				} else {
+					i64 w;
+					c32 ch = rex_ch(s, n, pos, &w);
+					if (!rex_raw_atom(code, flags, d[k].pc, ch)) break;
+					pos += w;
+				}
+			}
 			break;
 		case 7:
 			break;
 		case 8:
-			if (!(pos == 0 || ((flags & REX_FLAG_M) && pos > 0 && rex_line(s[pos-1])))) return -1;
+			if (!(pos == 0 || ((flags & REX_FLAG_M) && pos > 0 && rex_line(rex_ch_before(s, pos))))) return -1;
 			break;
-		case 9:
-			if (!(pos == n || ((flags & REX_FLAG_M) && pos < n && rex_line(s[pos])))) return -1;
+		case 9: {
+			i64 w = 0;
+			if (!(pos == n || ((flags & REX_FLAG_M) && pos < n && rex_line(rex_ch(s, n, pos, &w))))) return -1;
 			break;
+		}
 		case 10: case 11: {
 			int left = pos > 0 && rex_word(s[pos-1]);
 			int right = pos < n && rex_word(s[pos]);
@@ -8739,7 +8906,7 @@ static inline __attribute__((always_inline)) i64 rex_det_end (const i64 *code, c
 }
 
 // Bind a regex and subject for a search that does not backtrack.
-static inline __attribute__((always_inline)) void rex_open_lite (RexMatch *m, p64 rex, const c32 *s, i64 n) {
+static inline __attribute__((always_inline)) void rex_open_lite (RexMatch *m, p64 rex, const u08 *s, i64 n) {
 	m->code = (const i64 *)rex[4];
 	m->ncode = rex[5];
 	m->s = s;
@@ -8794,127 +8961,88 @@ static inline __attribute__((always_inline)) c32 rex_lit_want (const c32 *pat, c
 	return pat ? pat[j] : (c32)code[2*j + 1];
 }
 
-// First index of a literal at or after from, or -1. pat is used when non-NULL, otherwise code.
-static inline __attribute__((always_inline)) i64 rex_lit_at (const c32 *s, i64 n, i64 from, const c32 *pat, const i64 *code, i64 len, i64 p1, i64 p2, int fold) {
+// Bytes of a literal of len scalars.
+static inline __attribute__((always_inline)) i64 rex_lit_bytes (const c32 *pat, const i64 *code, i64 len) {
+	i64 n = 0;
+	for (i64 j = 0; j < len; j++) {
+		i64 w = rex_utf8_len(rex_lit_want(pat, code, j));
+		if (w < 0) return -1;
+		n += w;
+	}
+	return n;
+}
+
+// First byte index of a literal at or after from, or -1. pat is used when non-NULL, otherwise code.
+static inline __attribute__((always_inline)) i64 rex_lit_at (const u08 *s, i64 n, i64 from, const c32 *pat, const i64 *code, i64 len, i64 p1, i64 p2, int fold) {
 	if (len <= 0) return from <= n ? from : -1;
 	if (from < 0) from = 0;
+	i64 bytes = rex_lit_bytes(pat, code, len);
+	if (bytes < 0) return -1;
+	int ascii = bytes == len;
+	if (!ascii) {
+		u08 local[64];
+		u08 *enc = local;
+		if (bytes > 64) {
+			enc = malloc((size_t)bytes);
+			if (!enc) return -1;
+		}
+		i64 at = 0;
+		for (i64 j = 0; j < len; j++) at += utf8_put(enc + at, rex_lit_want(pat, code, j));
+		i64 found = -1;
+		if (!fold) {
+			for (i64 i = from; i + bytes <= n; ) {
+				const u08 *hit = memchr(s + i, enc[0], (size_t)(n - bytes - i + 1));
+				if (!hit) break;
+				i = hit - s;
+				if (memcmp(hit, enc, (size_t)bytes) == 0) { found = i; break; }
+				i++;
+			}
+		} else {
+			for (i64 i = from; i + bytes <= n; i++) {
+				i64 si = i, pj = 0;
+				int ok = 1;
+				while (pj < len) {
+					if (si >= n) { ok = 0; break; }
+					i64 w;
+					c32 ch = rex_ch(s, n, si, &w);
+					if (!rex_lit_eq(ch, rex_lit_want(pat, code, pj), 1)) { ok = 0; break; }
+					si += w;
+					pj++;
+				}
+				if (ok) { found = i; break; }
+			}
+		}
+		if (enc != local) free(enc);
+		return found;
+	}
 	i64 last = n - len;
 	if (from > last) return -1;
 	c32 c1 = rex_lit_want(pat, code, p1), c2 = rex_lit_want(pat, code, p2);
-	uint32_t mask1 = (fold && c1 >= 'A' && c1 <= 'Z') ? 32 : 0;
-	uint32_t mask2 = (fold && c2 >= 'A' && c2 <= 'Z') ? 32 : 0;
-	if (fold && (c1 >= 128 || c2 >= 128)) {
-		for (i64 i = from; i <= last; i++) {
-			if (rex_fold(s[i+p1]) != rex_fold(c1)) continue;
-			int ok = 1;
-			for (i64 j = 0; j < len; j++) if (!rex_lit_eq(s[i+j], rex_lit_want(pat, code, j), 1)) { ok = 0; break; }
-			if (ok) return i;
-		}
-		return -1;
-	}
-	if (last - from < 32) {
-		for (i64 i = from; i <= last; i++) {
-			int ok = 1;
-			for (i64 j = 0; j < len; j++) if (!rex_lit_eq(s[i+j], rex_lit_want(pat, code, j), fold)) { ok = 0; break; }
-			if (ok) return i;
-		}
-		return -1;
-	}
+	u08 mask1 = (fold && c1 >= 'A' && c1 <= 'Z') ? 32 : 0;
+	u08 mask2 = (fold && c2 >= 'A' && c2 <= 'Z') ? 32 : 0;
 	i64 i = from;
 #ifdef REX_NEON
-	// ASCII subjects compare as bytes, so one load covers four times as many units.
 	if (c1 < 128 && c2 < 128) {
 		uint8x16_t b1 = vdupq_n_u8((uint8_t)(c1 | mask1)), b2 = vdupq_n_u8((uint8_t)(c2 | mask2));
-		uint8x16_t f1 = vdupq_n_u8((uint8_t)mask1), f2 = vdupq_n_u8((uint8_t)mask2);
+		uint8x16_t f1 = vdupq_n_u8(mask1), f2 = vdupq_n_u8(mask2);
 		for (; i + 16 <= last + 1; i += 16) {
-			uint32x4_t x0 = vld1q_u32((const uint32_t *)(s + i + p1));
-			uint32x4_t x1 = vld1q_u32((const uint32_t *)(s + i + p1 + 4));
-			uint32x4_t x2 = vld1q_u32((const uint32_t *)(s + i + p1 + 8));
-			uint32x4_t x3 = vld1q_u32((const uint32_t *)(s + i + p1 + 12));
-			uint32x4_t y0 = vld1q_u32((const uint32_t *)(s + i + p2));
-			uint32x4_t y1 = vld1q_u32((const uint32_t *)(s + i + p2 + 4));
-			uint32x4_t y2 = vld1q_u32((const uint32_t *)(s + i + p2 + 8));
-			uint32x4_t y3 = vld1q_u32((const uint32_t *)(s + i + p2 + 12));
-			uint32x4_t wide = vorrq_u32(vorrq_u32(vorrq_u32(x0, x1), vorrq_u32(x2, x3)), vorrq_u32(vorrq_u32(y0, y1), vorrq_u32(y2, y3)));
-			if (vmaxvq_u32(wide) > 127) { i = from; goto wide_scan; }
-			uint8x16_t p1b = vcombine_u8(vmovn_u16(vcombine_u16(vmovn_u32(x0), vmovn_u32(x1))), vmovn_u16(vcombine_u16(vmovn_u32(x2), vmovn_u32(x3))));
-			uint8x16_t p2b = vcombine_u8(vmovn_u16(vcombine_u16(vmovn_u32(y0), vmovn_u32(y1))), vmovn_u16(vcombine_u16(vmovn_u32(y2), vmovn_u32(y3))));
+			uint8x16_t p1b = vld1q_u8(s + i + p1);
+			uint8x16_t p2b = vld1q_u8(s + i + p2);
 			uint8x16_t hit = vandq_u8(vceqq_u8(vorrq_u8(p1b, f1), b1), vceqq_u8(vorrq_u8(p2b, f2), b2));
 			if (!vmaxvq_u8(hit)) continue;
-			uint8_t lanes[16];
-			vst1q_u8(lanes, hit);
-			for (int k = 0; k < 16; k++) {
-				if (!lanes[k]) continue;
-				i64 at = i + k;
+			uint32_t mask = rex_byte_mask(hit);
+			while (mask) {
+				i64 at = i + __builtin_ctz(mask);
 				int ok = 1;
 				for (i64 j = 0; j < len; j++) if (!rex_lit_eq(s[at+j], rex_lit_want(pat, code, j), fold)) { ok = 0; break; }
 				if (ok) return at;
+				mask &= mask - 1;
 			}
-		}
-		goto scalar_tail;
-	}
-wide_scan: ;
-	uint32x4_t v1 = vdupq_n_u32(c1 | mask1), v2 = vdupq_n_u32(c2 | mask2);
-	uint32x4_t z1 = vdupq_n_u32(mask1), z2 = vdupq_n_u32(mask2);
-	for (; i + 32 <= last + 1; i += 32) {
-		uint32x4_t a0 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2)), z2), v2));
-		uint32x4_t a1 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1 + 4)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2 + 4)), z2), v2));
-		uint32x4_t a2 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1 + 8)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2 + 8)), z2), v2));
-		uint32x4_t a3 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1 + 12)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2 + 12)), z2), v2));
-		uint32x4_t a4 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1 + 16)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2 + 16)), z2), v2));
-		uint32x4_t a5 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1 + 20)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2 + 20)), z2), v2));
-		uint32x4_t a6 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1 + 24)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2 + 24)), z2), v2));
-		uint32x4_t a7 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1 + 28)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2 + 28)), z2), v2));
-		uint32x4_t any = vorrq_u32(vorrq_u32(vorrq_u32(a0, a1), vorrq_u32(a2, a3)), vorrq_u32(vorrq_u32(a4, a5), vorrq_u32(a6, a7)));
-		if (__builtin_expect(!rex_neon_hit(any), 1)) continue;
-		uint32_t mask = rex_mask(a0) | (rex_mask(a1) << 4) | (rex_mask(a2) << 8) | (rex_mask(a3) << 12)
-			| (rex_mask(a4) << 16) | (rex_mask(a5) << 20) | (rex_mask(a6) << 24) | (rex_mask(a7) << 28);
-		while (mask) {
-			i64 at = i + __builtin_ctz(mask);
-			int ok = 1;
-			for (i64 j = 0; j < len; j++) if (!rex_lit_eq(s[at+j], rex_lit_want(pat, code, j), fold)) { ok = 0; break; }
-			if (ok) return at;
-			mask &= mask - 1;
-		}
-	}
-	for (; i + 16 <= last + 1; i += 16) {
-		uint32x4_t a0 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2)), z2), v2));
-		uint32x4_t a1 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1 + 4)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2 + 4)), z2), v2));
-		uint32x4_t a2 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1 + 8)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2 + 8)), z2), v2));
-		uint32x4_t a3 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1 + 12)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2 + 12)), z2), v2));
-		if (__builtin_expect(!rex_neon_hit(vorrq_u32(vorrq_u32(a0, a1), vorrq_u32(a2, a3))), 1)) continue;
-		uint32_t mask = rex_mask(a0) | (rex_mask(a1) << 4) | (rex_mask(a2) << 8) | (rex_mask(a3) << 12);
-		while (mask) {
-			i64 at = i + __builtin_ctz(mask);
-			int ok = 1;
-			for (i64 j = 0; j < len; j++) if (!rex_lit_eq(s[at+j], rex_lit_want(pat, code, j), fold)) { ok = 0; break; }
-			if (ok) return at;
-			mask &= mask - 1;
-		}
-	}
-#elif defined(REX_VECTOR)
-	rex_vec v1 = rex_vdup(c1 | mask1), v2 = rex_vdup(c2 | mask2);
-	rex_vec z1 = rex_vdup(mask1), z2 = rex_vdup(mask2);
-	for (; i + 16 <= last + 1; i += 16) {
-		uint32_t mask = 0;
-		for (int k = 0; k < 4; k++) {
-			rex_vec x = rex_vload(s + i + 4*k + p1);
-			rex_vec y = rex_vload(s + i + 4*k + p2);
-			rex_vec a = rex_vand(rex_veq(rex_vor(x, z1), v1), rex_veq(rex_vor(y, z2), v2));
-			mask |= rex_vmask(a) << (4*k);
-		}
-		while (mask) {
-			i64 at = i + __builtin_ctz(mask);
-			int ok = 1;
-			for (i64 j = 0; j < len; j++) if (!rex_lit_eq(s[at+j], rex_lit_want(pat, code, j), fold)) { ok = 0; break; }
-			if (ok) return at;
-			mask &= mask - 1;
 		}
 	}
 #endif
-scalar_tail:
 	for (; i <= last; i++) {
-		if ((s[i+p1] | mask1) != (c1 | mask1) || (s[i+p2] | mask2) != (c2 | mask2)) continue;
+		if (((u08)s[i+p1] | mask1) != (u08)(c1 | mask1) || ((u08)s[i+p2] | mask2) != (u08)(c2 | mask2)) continue;
 		int ok = 1;
 		for (i64 j = 0; j < len; j++) if (!rex_lit_eq(s[i+j], rex_lit_want(pat, code, j), fold)) { ok = 0; break; }
 		if (ok) return i;
@@ -8923,7 +9051,7 @@ scalar_tail:
 }
 
 // First index of pat in s at or after from, or -1. fold compares ASCII letters by case.
-static inline __attribute__((always_inline)) i64 rex_find_units (const c32 *s, i64 n, i64 from, const c32 *pat, i64 len, int fold) {
+static inline __attribute__((always_inline)) i64 rex_find_units (const u08 *s, i64 n, i64 from, const c32 *pat, i64 len, int fold) {
 	i64 p1 = 0, p2 = len > 0 ? len - 1 : 0;
 	if (len > 0) rex_pair_pick(pat, len, &p1, &p2);
 	return rex_lit_at(s, n, from, pat, NULL, len, p1, p2, fold);
@@ -9022,7 +9150,8 @@ static inline __attribute__((always_inline)) int rex_alt_find (RexMatch *m, i64 
 		if (pat != local) free(pat);
 		if (at >= 0 && (best < 0 || at < best)) {
 			best = at;
-			best_len = len;
+			best_len = rex_lit_bytes(pat, NULL, len);
+			if (best_len < 0) best_len = 0;
 			if (best == from) break;
 		}
 	}
@@ -9050,7 +9179,9 @@ static int rex_literal_find (RexMatch *m, i64 from) {
 	i64 at = rex_lit_at(m->s, m->n, from, NULL, m->code, len, r->p1, r->p2, (int)(m->flags & REX_FLAG_I));
 	if (at < 0) return 0;
 	m->caps[0] = at;
-	m->caps[1] = at + len;
+	i64 width = rex_lit_bytes(NULL, m->code, len);
+	if (width < 0) return 0;
+	m->caps[1] = at + width;
 	return 1;
 }
 
@@ -9084,8 +9215,14 @@ static int rex_find_from (RexMatch *m, i64 from) {
 	if (r->nalt) return rex_alt_find(m, from);
 	if (!m->ncap && m->ncode > 0 && m->code[0] == REX_BEHIND) {
 		i64 look_len = 0, suf_at = 0, suf_len = 0;
-		if (rex_look_shape(m->code, m->ncode, &look_len, &suf_at, &suf_len))
-			return rex_look_find(m, from);
+		if (rex_look_shape(m->code, m->ncode, &look_len, &suf_at, &suf_len)) {
+			int ascii = 1;
+			for (i64 j = 0; j < look_len + suf_len && ascii; j++) {
+				c32 ch = j < look_len ? (c32)m->code[6 + 2*j] : (c32)m->code[suf_at + 2*(j - look_len) + 1];
+				if (ch >= 128) ascii = 0;
+			}
+			if (ascii) return rex_look_find(m, from);
+		}
 	}
 	for (i64 start = from; start <= m->n; start++) {
 		if (m->limited) return 0;
@@ -9098,7 +9235,7 @@ static int rex_find_from (RexMatch *m, i64 from) {
 }
 
 // Full search for patterns that need a match object. Kept out of line so an anchored test stays small.
-static __attribute__((noinline)) int rex_search_full (p64 rex, const c32 *s, i64 n) {
+static __attribute__((noinline)) int rex_search_full (p64 rex, const u08 *s, i64 n) {
 	const RexInfo *r = (const RexInfo *)rex[9];
 	RexMatch m;
 	i64 look_len = 0, suf_at = 0, suf_len = 0;
@@ -9116,7 +9253,7 @@ static __attribute__((noinline)) int rex_search_full (p64 rex, const c32 *s, i64
 }
 
 // Search a subject and leave captures on the match.
-static inline __attribute__((always_inline)) int rex_search (p64 rex, const c32 *s, i64 n) {
+static inline __attribute__((always_inline)) int rex_search (p64 rex, const u08 *s, i64 n) {
 	const RexInfo *r = (const RexInfo *)rex[9];
 	if (r->anchored && r->deterministic && rex[6] == 0)
 		return rex_det_end((const i64 *)rex[4], r, rex[7], 0, s, n, 0) >= 0;
@@ -9196,16 +9333,26 @@ i64 typ_str_charCodeAt (i64 arc, p64 arv) {
 
 // str.fromCharCode(c, ...): a string of the given character codes
 i64 typ_str_fromCharCode (i64 arc, p64 arv) {
-	c32 *chars = malloc((size_t)(arc > 0 ? arc : 1) * sizeof(c32));
+	sbuf b = {0};
 	for (i64 i = 0; i < arc; i++) {
 		if (any_is_nan(arv[i])) {
-			free(chars);
+			free(b.data);
 			return IS_NIL;
 		}
-		chars[i] = (c32)dec_int(arv[i]);
+		i64 cp = dec_int(arv[i]) & 0xFFFF;
+		if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < arc && !any_is_nan(arv[i + 1])) {
+			i64 lo = dec_int(arv[i + 1]) & 0xFFFF;
+			if (lo >= 0xDC00 && lo <= 0xDFFF) {
+				sb_push(&b, (c32)(0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)));
+				i++;
+				continue;
+			}
+		}
+		if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+		sb_push(&b, (c32)cp);
 	}
-	i64 r = mkstr(chars, arc);
-	free(chars);
+	i64 r = mkstr(b.data, b.len);
+	free(b.data);
 	return r;
 }
 
@@ -9229,8 +9376,14 @@ i64 typ_str_indexOf (i64 arc, p64 arv) {
 	s32 h = mem_to_get(hay, s32), k = mem_to_get(needle, s32);
 	if (from < 0) from = 0;
 	if (from > n) from = n;
-	for (i64 i = from; i + m <= n; i++) {
-		if (m == 0 || memcmp(h + i, k, (size_t)m * sizeof(c32)) == 0) return any_to_dec(i, 0);
+	if (m == 0) return any_to_dec(from, 0);
+	if (m > n) return any_to_dec(-1, 0);
+	for (i64 i = from; i + m <= n; ) {
+		const u08 *hit = memchr(h + i, k[0], (size_t)(n - m - i + 1));
+		if (!hit) break;
+		i = hit - h;
+		if (m == 1 || memcmp(hit, k, (size_t)m) == 0) return any_to_dec(i, 0);
+		i++;
 	}
 	return any_to_dec(-1, 0);
 }
@@ -9250,9 +9403,7 @@ i64 typ_str_join (i64 arc, p64 arv) {
 	p64 items = mem_to_get(arr, p64);
 	sbuf b = {0};
 	for (i64 i = 0; i < n; i++) {
-		if (i > 0 && seplen > 0) {
-			for (i64 k = 0; k < seplen; k++) sb_push(&b, sep[k]);
-		}
+		if (i > 0 && seplen > 0) sb_copy(&b, sep, seplen);
 		sb_value(&b, items[i]);
 	}
 	i64 r = mkstr(b.data, b.len);
@@ -9308,8 +9459,14 @@ static i64 typ_bound (i64 i, i64 n) {
 // position of needle k (m units) in h (n units), searching from `from`; -1 when absent
 static i64 typ_find (s32 h, i64 n, s32 k, i64 m, i64 from) {
 	from = typ_bound(from, n);
-	for (i64 i = from; i + m <= n; i++) {
-		if (m == 0 || memcmp(h + i, k, (size_t)m * sizeof(c32)) == 0) return i;
+	if (m == 0) return from;
+	if (m > n) return -1;
+	for (i64 i = from; i + m <= n; ) {
+		const u08 *hit = memchr(h + i, k[0], (size_t)(n - m - i + 1));
+		if (!hit) break;
+		i = hit - h;
+		if (m == 1 || memcmp(hit, k, (size_t)m) == 0) return i;
+		i++;
 	}
 	return -1;
 }
@@ -9364,11 +9521,9 @@ i64 typ_str_codePointAt (i64 arc, p64 arv) {
 	if (arc < 1 || !any_is_str(arv[0]) || !typ_index(arc, arv, 1, 0, &i)) return IS_NIL;
 	s32 mem = typ_units(arv[0], &n);
 	if (i < 0 || i >= n) return IS_NIL;
-	c32 hi = mem[i];
-	if (hi >= 0xD800 && hi <= 0xDBFF && i + 1 < n && mem[i + 1] >= 0xDC00 && mem[i + 1] <= 0xDFFF) {
-		return any_to_dec(0x10000 + ((i64)(hi - 0xD800) << 10) + (mem[i + 1] - 0xDC00), 0);
-	}
-	return any_to_dec(hi, 0);
+	c32 cp;
+	utf8_get(mem, n, i, &cp);
+	return any_to_dec(cp, 0);
 }
 
 // str.fromCodePoint(cp, ...): a string of the given code points; null when one is not 0 to 0x10FFFF
@@ -9384,13 +9539,7 @@ i64 typ_str_fromCodePoint (i64 arc, p64 arv) {
 			free(b.data);
 			return IS_NIL;
 		}
-		if (cp >= 0x10000) {
-			cp -= 0x10000;
-			sb_push(&b, (c32)(0xD800 + (cp >> 10)));
-			sb_push(&b, (c32)(0xDC00 + (cp & 0x3FF)));
-		} else {
-			sb_push(&b, (c32)cp);
-		}
+		sb_push(&b, (c32)cp);
 	}
 	return typ_done(&b);
 }
@@ -9411,7 +9560,7 @@ i64 typ_str_lastIndexOf (i64 arc, p64 arv) {
 	s32 h = typ_units(arv[0], &n);
 	s32 k = typ_units(arv[1], &m);
 	for (i64 i = typ_bound(from, n - m); i >= 0; i--) {
-		if (m == 0 || memcmp(h + i, k, (size_t)m * sizeof(c32)) == 0) return any_to_dec(i, 0);
+		if (m == 0 || memcmp(h + i, k, (size_t)m) == 0) return any_to_dec(i, 0);
 	}
 	return any_to_dec(-1, 0);
 }
@@ -9423,7 +9572,7 @@ i64 typ_str_startsWith (i64 arc, p64 arv) {
 	s32 h = typ_units(arv[0], &n);
 	s32 k = typ_units(arv[1], &m);
 	pos = typ_bound(pos, n);
-	return var_to_any(pos + m <= n && (m == 0 || memcmp(h + pos, k, (size_t)m * sizeof(c32)) == 0));
+	return var_to_any(pos + m <= n && (m == 0 || memcmp(h + pos, k, (size_t)m) == 0));
 }
 
 // str.endsWith(s, suffix, end = length): true when s has suffix ending at end
@@ -9434,15 +9583,18 @@ i64 typ_str_endsWith (i64 arc, p64 arv) {
 	s32 k = typ_units(arv[1], &m);
 	end = typ_bound(end, n);
 	i64 start = end - m;
-	return var_to_any(start >= 0 && (m == 0 || memcmp(h + start, k, (size_t)m * sizeof(c32)) == 0));
+	return var_to_any(start >= 0 && (m == 0 || memcmp(h + start, k, (size_t)m) == 0));
 }
 
 // pieces of h split by the separator k, at most limit of them; with out == NULL only counts them
 static i64 typ_split (s32 h, i64 n, s32 k, i64 m, i64 limit, p64 out) {
 	i64 count = 0;
 	if (m == 0) {
-		for (i64 i = 0; i < n && count < limit; i++, count++) {
-			if (out) out[count] = mkstr(h + i, 1);
+		for (i64 i = 0; i < n && count < limit; count++) {
+			c32 cp;
+			i64 w = utf8_get(h, n, i, &cp);
+			if (out) out[count] = mkstr(h + i, w);
+			i += w;
 		}
 		return count;
 	}
@@ -9458,7 +9610,7 @@ static i64 typ_split (s32 h, i64 n, s32 k, i64 m, i64 limit, p64 out) {
 	return count;
 }
 
-static i64 typ_str_search_full (p64 rex, const c32 *h, i64 n);
+static i64 typ_str_search_full (p64 rex, const u08 *h, i64 n);
 
 // str.search(s, pattern): start index of the first match, or -1; g does not change the start
 i64 typ_str_search (i64 arc, p64 arv) {
@@ -9473,6 +9625,15 @@ i64 typ_str_search (i64 arc, p64 arv) {
 		return any_to_dec(at, 0);
 	}
 	i64 look_len = 0, suf_at = 0, suf_len = 0;
+	if (!rex[6] && rex_look_shape((const i64 *)rex[4], rex[5], &look_len, &suf_at, &suf_len)) {
+		int ascii = 1;
+		const i64 *look_code = (const i64 *)rex[4];
+		for (i64 j = 0; j < look_len + suf_len && ascii; j++) {
+			c32 ch = j < look_len ? (c32)look_code[6 + 2*j] : (c32)look_code[suf_at + 2*(j - look_len) + 1];
+			if (ch >= 128) ascii = 0;
+		}
+		if (!ascii) return typ_str_search_full(rex, h, n);
+	}
 	if (!rex[6] && rex_look_shape((const i64 *)rex[4], rex[5], &look_len, &suf_at, &suf_len)) {
 		const i64 *code = (const i64 *)rex[4];
 		i64 flags = rex[7];
@@ -9504,7 +9665,7 @@ i64 typ_str_search (i64 arc, p64 arv) {
 }
 
 // Search that needs a match object. Kept out of line so a literal search stays small.
-static __attribute__((noinline)) i64 typ_str_search_full (p64 rex, const c32 *h, i64 n) {
+static __attribute__((noinline)) i64 typ_str_search_full (p64 rex, const u08 *h, i64 n) {
 	const RexInfo *r = (const RexInfo *)rex[9];
 	RexMatch m;
 	if (r->literal || r->nalt)
@@ -9545,7 +9706,7 @@ static i64 rex_capture (RexMatch *m, i64 index) {
 	return mkstr(m->s + a, b - a);
 }
 
-// ECMA-262 @@split for a regex separator: sticky match from each UTF-16 index, insert captures
+// ECMA-262 @@split for a regex separator: sticky match from each byte index, insert captures
 static i64 rex_split (i64 subject, i64 needle, i64 limit) {
 	i64 n;
 	s32 h = typ_units(subject, &n);
@@ -9692,7 +9853,7 @@ static inline void rex_subst_literal (RexSubst *parts, i64 *count, i64 from, i64
 }
 
 // ECMA-262 GetSubstitution for $$, $&, $`, $', and $n; $< is copied because named captures are deferred
-static i64 rex_parse_subst (RexSubst *parts, const c32 *w, i64 wn, i64 ncap) {
+static i64 rex_parse_subst (RexSubst *parts, const u08 *w, i64 wn, i64 ncap) {
 	i64 i = 0, count = 0;
 	while (i < wn) {
 		if (w[i] != '$' || i + 1 >= wn) {
@@ -9745,21 +9906,21 @@ static __attribute__((noinline)) void rex_out_grow (sbuf *b, p64 obj, i64 n) {
 	i64 need = b->len + n;
 	i64 cap = b->cap ? b->cap * 2 : 32;
 	while (cap < need) cap *= 2;
-	c32 *data = (c32 *)new_to_get(cap + 1, sizeof(c32));
+	u08 *data = (u08 *)new_to_get(cap + 1, 1);
 	blk_kind_set((p64)data, KIND_CHARS);
-	if (b->len) memcpy(data, b->data, (size_t)b->len * sizeof(c32));
+	if (b->len) memcpy(data, b->data, (size_t)b->len);
 	mem_to_set(obj, data);
 	b->data = data;
-	b->cap = blk_size(data) / (i64)sizeof(c32) - 1;
+	b->cap = blk_size(data) - 1;
 }
 
-// Append units to a replacement buffer.
-static inline __attribute__((always_inline)) void rex_out_copy (sbuf *b, p64 obj, const c32 *src, i64 n) {
+// Append bytes to a replacement buffer.
+static inline __attribute__((always_inline)) void rex_out_copy (sbuf *b, p64 obj, const u08 *src, i64 n) {
 	if (__builtin_expect(b->cap - b->len < n, 0)) rex_out_grow(b, obj, n);
-	c32 *d = b->data + b->len;
+	u08 *d = b->data + b->len;
 	if (n <= 8) {
 		for (i64 i = 0; i < n; i++) d[i] = src[i];
-	} else memcpy(d, src, (size_t)n * sizeof(c32));
+	} else memcpy(d, src, (size_t)n);
 	b->len += n;
 }
 
@@ -9817,7 +9978,7 @@ static i64 rex_replace (i64 subject, i64 needle, i64 replacement, int all) {
 	rex_out_copy(&b, obj, h + last, n - last);
 	rex_finish(&m);
 	b.data[b.len] = 0;
-	((p64)b.data)[-1] = b.len * (i64)sizeof(c32);
+	((p64)b.data)[-1] = b.len * (i64)1;
 	len_to_set(obj, b.len);
 	return str_to_any(obj);
 }
@@ -9881,7 +10042,10 @@ i64 typ_str_replaceAll (i64 arc, p64 arv) {
 		typ_put(&b, h + last, at - last);
 		typ_put(&b, w, wn);
 		last = at + m;
-		start = m == 0 ? at + 1 : at + m;
+		if (m == 0) {
+			c32 cp;
+			start = at + utf8_get(h, n, at, &cp);
+		} else start = at + m;
 		if (start > n) break;
 	}
 	typ_put(&b, h + last, n - last);
@@ -9958,14 +10122,29 @@ static i64 typ_map (i64 arc, p64 arv, int upper) {
 	i64 n;
 	if (arc < 1 || !any_is_str(arv[0])) return IS_NIL;
 	s32 h = typ_units(arv[0], &n);
+	int ascii = 1;
+	for (i64 i = 0; i < n; i++) if (h[i] >= 0x80) { ascii = 0; break; }
+	if (ascii) {
+		sbuf b = {0};
+		sb_copy(&b, h, n);
+		for (i64 i = 0; i < n; i++) {
+			u08 c = b.data[i];
+			if (upper && c >= 'a' && c <= 'z') b.data[i] = (u08)(c - 32);
+			else if (!upper && c >= 'A' && c <= 'Z') b.data[i] = (u08)(c + 32);
+		}
+		return typ_done(&b);
+	}
 	sbuf b = {0};
-	for (i64 i = 0; i < n; i++) {
-		if (upper && h[i] == 0xDF) {
+	for (i64 i = 0; i < n; ) {
+		c32 cp;
+		i64 w = utf8_get(h, n, i, &cp);
+		if (upper && cp == 0xDF) {
 			sb_push(&b, 'S');
 			sb_push(&b, 'S');
 		} else {
-			sb_push(&b, upper ? typ_upper(h[i]) : typ_lower(h[i]));
+			sb_push(&b, upper ? typ_upper(cp) : typ_lower(cp));
 		}
+		i += w;
 	}
 	return typ_done(&b);
 }
@@ -9985,7 +10164,7 @@ static i64 typ_pad (i64 arc, p64 arv, int start) {
 	if (arc < 1 || !any_is_str(arv[0])) return IS_NIL;
 	s32 h = typ_units(arv[0], &n);
 	if (!typ_index(arc, arv, 1, 0, &target)) return IS_NIL;
-	static c32 space[1] = {' '};
+	static u08 space[1] = {' '};
 	s32 fill = space;
 	if (arc >= 3 && !any_is_nil(arv[2])) {
 		if (!any_is_str(arv[2])) return IS_NIL;
@@ -9996,7 +10175,11 @@ static i64 typ_pad (i64 arc, p64 arv, int start) {
 	if (need > TYP_MAX_UNITS) return IS_NIL;
 	sbuf b = {0};
 	if (!start) typ_put(&b, h, n);
-	for (i64 i = 0; i < need; i++) sb_push(&b, fill[i % fm]);
+	for (i64 left = need; left > 0; ) {
+		i64 take = left < fm ? left : fm;
+		sb_copy(&b, fill, take);
+		left -= take;
+	}
 	if (start) typ_put(&b, h, n);
 	return typ_done(&b);
 }
@@ -10073,46 +10256,20 @@ i64 typ_str_toString (i64 arc, p64 arv) {
 // str.valueOf(s): s itself.
 i64 typ_str_valueOf (i64 arc, p64 arv) { return typ_str_toString(arc, arv); }
 
-// str.isWellFormed(s): true when no surrogate is unpaired
+// str.isWellFormed(s): true when s is well-formed UTF-8. Stored strings are kept well-formed.
 i64 typ_str_isWellFormed (i64 arc, p64 arv) {
 	i64 n;
 	if (arc < 1 || !any_is_str(arv[0])) return IS_NIL;
 	s32 h = typ_units(arv[0], &n);
-	for (i64 i = 0; i < n; i++) {
-		if (h[i] >= 0xD800 && h[i] <= 0xDBFF) {
-			if (i + 1 < n && h[i + 1] >= 0xDC00 && h[i + 1] <= 0xDFFF) {
-				i++;
-				continue;
-			}
-			return var_to_any(0);
-		}
-		if (h[i] >= 0xDC00 && h[i] <= 0xDFFF) return var_to_any(0);
-	}
-	return var_to_any(1);
+	return var_to_any(utf8_ok(h, (size_t)n));
 }
 
-// str.toWellFormed(s): replaces every unpaired surrogate with U+FFFD
+// str.toWellFormed(s): stored strings are already well-formed UTF-8.
 i64 typ_str_toWellFormed (i64 arc, p64 arv) {
 	i64 n;
 	if (arc < 1 || !any_is_str(arv[0])) return IS_NIL;
 	s32 h = typ_units(arv[0], &n);
-	sbuf b = {0};
-	for (i64 i = 0; i < n; i++) {
-		if (h[i] >= 0xD800 && h[i] <= 0xDBFF) {
-			if (i + 1 < n && h[i + 1] >= 0xDC00 && h[i + 1] <= 0xDFFF) {
-				sb_push(&b, h[i]);
-				sb_push(&b, h[i + 1]);
-				i++;
-			} else {
-				sb_push(&b, 0xFFFD);
-			}
-		} else if (h[i] >= 0xDC00 && h[i] <= 0xDFFF) {
-			sb_push(&b, 0xFFFD);
-		} else {
-			sb_push(&b, h[i]);
-		}
-	}
-	return typ_done(&b);
+	return mkstr(h, n);
 }
 
 // ---- number helpers: dec is the one number type. All operations follow DEC64 directly
@@ -10496,11 +10653,7 @@ void cf_capture_print (i64 argc, p64 argv) {
 		if (i) cf_capture_add(" ", 1);
 		sbuf b = {0};
 		sb_value(&b, argv[i]);
-		char *buf = malloc((size_t)b.len * 4 + 1);
-		if (!buf) { fprintf(stderr, "ally: out of memory\n"); exit(1); }
-		size_t len = units_to_utf8(b.data, b.len, buf);
-		cf_capture_add(buf, len);
-		free(buf);
+		cf_capture_add((char *)b.data, (size_t)b.len);
 		free(b.data);
 	}
 	cf_capture_add("\n", 1);

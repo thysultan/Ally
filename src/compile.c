@@ -901,11 +901,41 @@ static int hex_digit (uint16_t unit) {
 	return -1;
 }
 
-/* Writes the literal as a C array initializer of its code units, ending in 0. Its text keeps the
+/* Append one Unicode scalar as UTF-8 bytes in a C array initializer. */
+static void put_utf8_scalar (Buf *buf, uint32_t value) {
+	if (value >= 0xD800 && value <= 0xDFFF) value = 0xFFFD;
+	if (value > 0x10FFFF) value = 0xFFFD;
+	if (value < 0x80) {
+		put_i64(buf, (int64_t)value);
+		put(buf, ",");
+	} else if (value < 0x800) {
+		put_i64(buf, (int64_t)(0xC0 | (value >> 6)));
+		put(buf, ",");
+		put_i64(buf, (int64_t)(0x80 | (value & 0x3F)));
+		put(buf, ",");
+	} else if (value < 0x10000) {
+		put_i64(buf, (int64_t)(0xE0 | (value >> 12)));
+		put(buf, ",");
+		put_i64(buf, (int64_t)(0x80 | ((value >> 6) & 0x3F)));
+		put(buf, ",");
+		put_i64(buf, (int64_t)(0x80 | (value & 0x3F)));
+		put(buf, ",");
+	} else {
+		put_i64(buf, (int64_t)(0xF0 | (value >> 18)));
+		put(buf, ",");
+		put_i64(buf, (int64_t)(0x80 | ((value >> 12) & 0x3F)));
+		put(buf, ",");
+		put_i64(buf, (int64_t)(0x80 | ((value >> 6) & 0x3F)));
+		put(buf, ",");
+		put_i64(buf, (int64_t)(0x80 | (value & 0x3F)));
+		put(buf, ",");
+	}
+}
+
+/* Writes the literal as a C array of UTF-8 bytes, ending in 0. Its text keeps the
    escapes as written, which are decoded as a C U"..." literal decodes them: \x takes every hex digit
    that follows, \u and \U one code point, up to three octal digits, and an unknown escape is the
-   character itself. Each UTF-16 unit, a surrogate too, is its own element. An array rather than a
-   U"..." literal, since tcc has no U"..." literals. */
+   character itself. A surrogate pair becomes one scalar. A lone surrogate becomes U+FFFD. */
 static void put_literal_units (Buf *buf, Text *text) {
 	put(buf, "{");
 	size_t length = text ? text->length : 0;
@@ -931,6 +961,19 @@ static void put_literal_units (Buf *buf, Text *text) {
 					size_t digits = escape == 'u' ? 4 : 8;
 					value = 0;
 					for (size_t d = 0; d < digits && i < length && hex_digit(text->units[i]) >= 0; d++) value = value * 16 + (uint32_t)hex_digit(text->units[i++]);
+					if (escape == 'u' && value >= 0xD800 && value <= 0xDBFF && i + 6 <= length && text->units[i] == '\\' && text->units[i + 1] == 'u') {
+						uint32_t lo = 0;
+						int ok = 1;
+						for (size_t d = 0; d < 4; d++) {
+							int h = hex_digit(text->units[i + 2 + d]);
+							if (h < 0) { ok = 0; break; }
+							lo = lo * 16 + (uint32_t)h;
+						}
+						if (ok && lo >= 0xDC00 && lo <= 0xDFFF) {
+							value = 0x10000 + ((value - 0xD800) << 10) + (lo - 0xDC00);
+							i += 6;
+						}
+					}
 					break;
 				}
 				default:
@@ -939,20 +982,24 @@ static void put_literal_units (Buf *buf, Text *text) {
 						for (int d = 1; d < 3 && i < length && text->units[i] >= '0' && text->units[i] <= '7'; d++) value = value * 8 + (text->units[i++] - '0');
 					}
 			}
+		} else if (value >= 0xD800 && value <= 0xDBFF && i < length && text->units[i] >= 0xDC00 && text->units[i] <= 0xDFFF) {
+			value = 0x10000 + ((value - 0xD800) << 10) + (text->units[i++] - 0xDC00);
 		}
-		put_i64(buf, (int64_t)value);
-		put(buf, ",");
+		put_utf8_scalar(buf, value);
 	}
 	put(buf, "0}");
 }
 
-/* Writes code units as they stand, ending in 0. Regex source keeps `\/` and other escapes. */
+/* Writes UTF-8 bytes as they stand, ending in 0. Regex source keeps `\/` and other escapes. */
 static void put_raw_units (Buf *buf, Text *text) {
 	put(buf, "{");
 	size_t length = text ? text->length : 0;
 	for (size_t i = 0; i < length; i++) {
-		put_i64(buf, (int64_t)text->units[i]);
-		put(buf, ",");
+		uint32_t value = text->units[i];
+		if (value >= 0xD800 && value <= 0xDBFF && i + 1 < length && text->units[i + 1] >= 0xDC00 && text->units[i + 1] <= 0xDFFF) {
+			value = 0x10000 + ((value - 0xD800) << 10) + (text->units[++i] - 0xDC00);
+		}
+		put_utf8_scalar(buf, value);
 	}
 	put(buf, "0}");
 }
@@ -4575,11 +4622,6 @@ static int lf_loop_ok (Node *n) {
 		&& lf_statement_ok(entries->items[entries->length - 1], n) && lf_body_ok(parts->items[1]);
 }
 
-/* Ask Clang to unroll a counted fast loop. tcc ignores the guarded pragma. */
-static void put_lf_unroll (Buf *buf) {
-	put(buf, "\n#if defined(__clang__)\n#pragma clang loop unroll_count(8)\n#endif\n");
-}
-
 /* Write a generated fast-loop name: prefix, the loop id, an underscore, and an index. */
 static void put_lf_name (Buf *buf, const char *prefix, int k) {
 	put(buf, prefix);
@@ -5705,7 +5747,6 @@ static Text *lf_whole_loop (Node *n) {
 	Buf buf = buf_new();
 	put(&buf, "{");
 	if (n->value == token_while) {
-		put_lf_unroll(&buf);
 		put(&buf, "while(");
 		put_text(&buf, lf_whole_condition(parts->items[0], n));
 		put(&buf, "){");
@@ -5715,7 +5756,6 @@ static Text *lf_whole_loop (Node *n) {
 	}
 	NodeList *entries = parts->items[0]->child.nodes;
 	for (size_t i = 0; i + 2 < entries->length; i++) put_text(&buf, lf_whole_statement(entries->items[i], n));
-	put_lf_unroll(&buf);
 	put(&buf, "while(");
 	put_text(&buf, lf_whole_condition(entries->items[entries->length - 2], n));
 	put(&buf, "){");
@@ -6055,7 +6095,6 @@ static Text *lf_num_loop (Node *n) {
 	Buf buf = buf_new();
 	put(&buf, "{");
 	if (n->value == token_while) {
-		put_lf_unroll(&buf);
 		put(&buf, "while(");
 		put_text(&buf, lf_num_condition(parts->items[0], n));
 		put(&buf, "){");
@@ -6065,7 +6104,6 @@ static Text *lf_num_loop (Node *n) {
 	}
 	NodeList *entries = parts->items[0]->child.nodes;
 	for (size_t i = 0; i + 2 < entries->length; i++) put_text(&buf, lf_num_statement(entries->items[i], n));
-	put_lf_unroll(&buf);
 	put(&buf, "while(");
 	if (n == lf_ix_for) {
 		put(&buf, "(_li");
@@ -6099,7 +6137,6 @@ static Text *lf_loop_body (Node *n) {
 	Buf buf = buf_new();
 	put(&buf, "{");
 	if (n->value == token_while) {
-		put_lf_unroll(&buf);
 		put(&buf, "while(");
 		put_text(&buf, lf_condition(parts->items[0], n));
 		put(&buf, "){");
@@ -6108,7 +6145,6 @@ static Text *lf_loop_body (Node *n) {
 		return finish(&buf);
 	}
 	NodeList *entries = parts->items[0]->child.nodes;
-	put_lf_unroll(&buf);
 	put(&buf, "while(");
 	put_text(&buf, lf_condition(entries->items[entries->length - 2], n));
 	put(&buf, "){");
@@ -6850,7 +6886,6 @@ static Text *lf_icoef_loop (Node *n) {
 	Buf buf = buf_new();
 	put(&buf, "{");
 	if (n->value == token_while) {
-		put_lf_unroll(&buf);
 		put(&buf, "while(");
 		put_text(&buf, lf_icoef_condition(parts->items[0], n));
 		put(&buf, "){");
@@ -6860,7 +6895,6 @@ static Text *lf_icoef_loop (Node *n) {
 	}
 	NodeList *entries = parts->items[0]->child.nodes;
 	for (size_t i = 0; i + 2 < entries->length; i++) put_text(&buf, lf_icoef_statement(entries->items[i], n));
-	put_lf_unroll(&buf);
 	put(&buf, "while(");
 	put_text(&buf, lf_icoef_condition(entries->items[entries->length - 2], n));
 	put(&buf, "){");
@@ -11236,7 +11270,7 @@ static void put_shape_decls (Buf *buf, const char *linkage) {
 static void put_strings (Buf *buf, const char *linkage) {
 	for (size_t i = 0; state_strings && i < state_strings->length; i++) {
 		put(buf, linkage);
-		put(buf, "c32 _c");
+		put(buf, "unsigned char _c");
 		put_i64(buf, (int64_t)i);
 		put(buf, "[]=");
 		put_literal_units(buf, state_strings->items[i]);
@@ -11248,7 +11282,7 @@ static void put_strings (Buf *buf, const char *linkage) {
 		put_i64(buf, (int64_t)i);
 		put(buf, ",(i64)(sizeof(_c");
 		put_i64(buf, (int64_t)i);
-		put(buf, ")/sizeof(c32)-1),(i64)&fun_of_str};\n");
+		put(buf, ")-1),(i64)&fun_of_str};\n");
 	}
 }
 
@@ -11256,13 +11290,13 @@ static void put_strings (Buf *buf, const char *linkage) {
 static void put_regexes (Buf *buf, const char *linkage) {
 	for (size_t i = 0; state_regex_source && i < state_regex_source->length; i++) {
 		put(buf, linkage);
-		put(buf, "c32 _rc");
+		put(buf, "unsigned char _rc");
 		put_i64(buf, (int64_t)i);
 		put(buf, "[]=");
 		put_raw_units(buf, state_regex_source->items[i]);
 		put(buf, ";");
 		put(buf, linkage);
-		put(buf, "c32 _rk");
+		put(buf, "unsigned char _rk");
 		put_i64(buf, (int64_t)i);
 		put(buf, "[]=");
 		put_raw_units(buf, state_regex_flags->items[i]);
@@ -11292,11 +11326,11 @@ static void put_regexes (Buf *buf, const char *linkage) {
 		put_i64(buf, (int64_t)i);
 		put(buf, ",(i64)(sizeof(_rc");
 		put_i64(buf, (int64_t)i);
-		put(buf, ")/sizeof(c32)-1),(i64)_rk");
+		put(buf, ")-1),(i64)_rk");
 		put_i64(buf, (int64_t)i);
 		put(buf, ",(i64)(sizeof(_rk");
 		put_i64(buf, (int64_t)i);
-		put(buf, ")/sizeof(c32)-1),(i64)_rb");
+		put(buf, ")-1),(i64)_rb");
 		put_i64(buf, (int64_t)i);
 		put(buf, ",");
 		put_i64(buf, (int64_t)state_regex_code_len[i]);

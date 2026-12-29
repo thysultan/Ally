@@ -126,7 +126,7 @@ Binary floats are not decimal-exact: a sum of tenths can be `0.30000000000000004
 
 ## String
 
-Strings are delimited with either double quotes ", or single ' quotes. String can span multiple lines.
+Strings are delimited with either double quotes ", or single ' quotes. String can span multiple lines. A string is stored as UTF-8. `sizeof`, indexing, `charCodeAt`, `slice`, and `indexOf` count bytes. `s[i]` and `charCodeAt` return that byte. Spread and `codePointAt` decode Unicode scalars. A lone surrogate becomes U+FFFD.
 
 ```
 str a = '
@@ -166,7 +166,7 @@ console.print((#/a/i).flags)           // i
 console.print((#/ell/).missing)        // null
 ```
 
-The pattern language follows ECMA-262 with Unicode mode off. Matching uses UTF-16 code units. The first-slice flags are `g`, `i`, `m`, and `s`. `i` folds case without Unicode mode. `m` changes `^` and `$`. `s` lets `.` match line terminators. `g` makes `str.replace` replace every match. `test`, `str.search`, and `str.split` ignore `g`.
+The pattern language follows ECMA-262 with Unicode mode off. Strings are UTF-8, and matching walks those bytes as Unicode scalars. The first-slice flags are `g`, `i`, `m`, and `s`. `i` folds case without Unicode mode. `m` changes `^` and `$`. `s` lets `.` match line terminators. `g` makes `str.replace` replace every match. `test`, `str.search`, and `str.split` ignore `g`.
 
 ```
 import sys as {console}

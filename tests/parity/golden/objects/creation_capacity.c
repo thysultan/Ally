@@ -1,40 +1,40 @@
 #include "runtime.h"
 static i64 _re[1];
 static i64 _rs[8388608];
-static c32 _c0[]={99,111,110,115,111,108,101,0};static i64 _s0[4]={0,(i64)_c0,(i64)(sizeof(_c0)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c1[]={120,0};static i64 _s1[4]={0,(i64)_c1,(i64)(sizeof(_c1)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c2[]={121,0};static i64 _s2[4]={0,(i64)_c2,(i64)(sizeof(_c2)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c3[]={97,0};static i64 _s3[4]={0,(i64)_c3,(i64)(sizeof(_c3)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c4[]={98,0};static i64 _s4[4]={0,(i64)_c4,(i64)(sizeof(_c4)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c5[]={99,0};static i64 _s5[4]={0,(i64)_c5,(i64)(sizeof(_c5)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c6[]={100,0};static i64 _s6[4]={0,(i64)_c6,(i64)(sizeof(_c6)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c7[]={111,0};static i64 _s7[4]={0,(i64)_c7,(i64)(sizeof(_c7)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c8[]={118,0};static i64 _s8[4]={0,(i64)_c8,(i64)(sizeof(_c8)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c9[]={107,0};static i64 _s9[4]={0,(i64)_c9,(i64)(sizeof(_c9)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c10[]={122,0};static i64 _s10[4]={0,(i64)_c10,(i64)(sizeof(_c10)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c11[]={102,0};static i64 _s11[4]={0,(i64)_c11,(i64)(sizeof(_c11)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c12[]={112,114,105,110,116,0};static i64 _s12[4]={0,(i64)_c12,(i64)(sizeof(_c12)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c13[]={101,120,116,114,97,0};static i64 _s13[4]={0,(i64)_c13,(i64)(sizeof(_c13)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c14[]={110,101,115,116,101,100,0};static i64 _s14[4]={0,(i64)_c14,(i64)(sizeof(_c14)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c15[]={113,0};static i64 _s15[4]={0,(i64)_c15,(i64)(sizeof(_c15)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c16[]={111,110,108,121,0};static i64 _s16[4]={0,(i64)_c16,(i64)(sizeof(_c16)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c17[]={101,0};static i64 _s17[4]={0,(i64)_c17,(i64)(sizeof(_c17)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c18[]={103,0};static i64 _s18[4]={0,(i64)_c18,(i64)(sizeof(_c18)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c19[]={104,0};static i64 _s19[4]={0,(i64)_c19,(i64)(sizeof(_c19)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c20[]={105,0};static i64 _s20[4]={0,(i64)_c20,(i64)(sizeof(_c20)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c21[]={106,0};static i64 _s21[4]={0,(i64)_c21,(i64)(sizeof(_c21)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c22[]={97,92,47,98,92,92,99,92,100,43,0};static i64 _s22[4]={0,(i64)_c22,(i64)(sizeof(_c22)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c23[]={103,105,0};static i64 _s23[4]={0,(i64)_c23,(i64)(sizeof(_c23)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c24[]={115,111,117,114,99,101,0};static i64 _s24[4]={0,(i64)_c24,(i64)(sizeof(_c24)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c25[]={102,108,97,103,115,0};static i64 _s25[4]={0,(i64)_c25,(i64)(sizeof(_c25)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c26[]={0};static i64 _s26[4]={0,(i64)_c26,(i64)(sizeof(_c26)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _c27[]={107,101,121,0};static i64 _s27[4]={0,(i64)_c27,(i64)(sizeof(_c27)/sizeof(c32)-1),(i64)&fun_of_str};
-static c32 _rc0[]={97,92,47,98,92,92,99,92,100,43,0};static c32 _rk0[]={103,105,0};static i64 _rb0[]={1,65,1,47,1,66,1,92,1,67,3,8,0,1,48,57,287948901175001088,0,17,0,20,23,35,3,8,0,1,48,57,287948901175001088,0,18,0,20,35,11,0};
+static unsigned char _c0[]={99,111,110,115,111,108,101,0};static i64 _s0[4]={0,(i64)_c0,(i64)(sizeof(_c0)-1),(i64)&fun_of_str};
+static unsigned char _c1[]={120,0};static i64 _s1[4]={0,(i64)_c1,(i64)(sizeof(_c1)-1),(i64)&fun_of_str};
+static unsigned char _c2[]={121,0};static i64 _s2[4]={0,(i64)_c2,(i64)(sizeof(_c2)-1),(i64)&fun_of_str};
+static unsigned char _c3[]={97,0};static i64 _s3[4]={0,(i64)_c3,(i64)(sizeof(_c3)-1),(i64)&fun_of_str};
+static unsigned char _c4[]={98,0};static i64 _s4[4]={0,(i64)_c4,(i64)(sizeof(_c4)-1),(i64)&fun_of_str};
+static unsigned char _c5[]={99,0};static i64 _s5[4]={0,(i64)_c5,(i64)(sizeof(_c5)-1),(i64)&fun_of_str};
+static unsigned char _c6[]={100,0};static i64 _s6[4]={0,(i64)_c6,(i64)(sizeof(_c6)-1),(i64)&fun_of_str};
+static unsigned char _c7[]={111,0};static i64 _s7[4]={0,(i64)_c7,(i64)(sizeof(_c7)-1),(i64)&fun_of_str};
+static unsigned char _c8[]={118,0};static i64 _s8[4]={0,(i64)_c8,(i64)(sizeof(_c8)-1),(i64)&fun_of_str};
+static unsigned char _c9[]={107,0};static i64 _s9[4]={0,(i64)_c9,(i64)(sizeof(_c9)-1),(i64)&fun_of_str};
+static unsigned char _c10[]={122,0};static i64 _s10[4]={0,(i64)_c10,(i64)(sizeof(_c10)-1),(i64)&fun_of_str};
+static unsigned char _c11[]={102,0};static i64 _s11[4]={0,(i64)_c11,(i64)(sizeof(_c11)-1),(i64)&fun_of_str};
+static unsigned char _c12[]={112,114,105,110,116,0};static i64 _s12[4]={0,(i64)_c12,(i64)(sizeof(_c12)-1),(i64)&fun_of_str};
+static unsigned char _c13[]={101,120,116,114,97,0};static i64 _s13[4]={0,(i64)_c13,(i64)(sizeof(_c13)-1),(i64)&fun_of_str};
+static unsigned char _c14[]={110,101,115,116,101,100,0};static i64 _s14[4]={0,(i64)_c14,(i64)(sizeof(_c14)-1),(i64)&fun_of_str};
+static unsigned char _c15[]={113,0};static i64 _s15[4]={0,(i64)_c15,(i64)(sizeof(_c15)-1),(i64)&fun_of_str};
+static unsigned char _c16[]={111,110,108,121,0};static i64 _s16[4]={0,(i64)_c16,(i64)(sizeof(_c16)-1),(i64)&fun_of_str};
+static unsigned char _c17[]={101,0};static i64 _s17[4]={0,(i64)_c17,(i64)(sizeof(_c17)-1),(i64)&fun_of_str};
+static unsigned char _c18[]={103,0};static i64 _s18[4]={0,(i64)_c18,(i64)(sizeof(_c18)-1),(i64)&fun_of_str};
+static unsigned char _c19[]={104,0};static i64 _s19[4]={0,(i64)_c19,(i64)(sizeof(_c19)-1),(i64)&fun_of_str};
+static unsigned char _c20[]={105,0};static i64 _s20[4]={0,(i64)_c20,(i64)(sizeof(_c20)-1),(i64)&fun_of_str};
+static unsigned char _c21[]={106,0};static i64 _s21[4]={0,(i64)_c21,(i64)(sizeof(_c21)-1),(i64)&fun_of_str};
+static unsigned char _c22[]={97,92,47,98,92,92,99,92,100,43,0};static i64 _s22[4]={0,(i64)_c22,(i64)(sizeof(_c22)-1),(i64)&fun_of_str};
+static unsigned char _c23[]={103,105,0};static i64 _s23[4]={0,(i64)_c23,(i64)(sizeof(_c23)-1),(i64)&fun_of_str};
+static unsigned char _c24[]={115,111,117,114,99,101,0};static i64 _s24[4]={0,(i64)_c24,(i64)(sizeof(_c24)-1),(i64)&fun_of_str};
+static unsigned char _c25[]={102,108,97,103,115,0};static i64 _s25[4]={0,(i64)_c25,(i64)(sizeof(_c25)-1),(i64)&fun_of_str};
+static unsigned char _c26[]={0};static i64 _s26[4]={0,(i64)_c26,(i64)(sizeof(_c26)-1),(i64)&fun_of_str};
+static unsigned char _c27[]={107,101,121,0};static i64 _s27[4]={0,(i64)_c27,(i64)(sizeof(_c27)-1),(i64)&fun_of_str};
+static unsigned char _rc0[]={97,92,47,98,92,92,99,92,100,43,0};static unsigned char _rk0[]={103,105,0};static i64 _rb0[]={1,65,1,47,1,66,1,92,1,67,3,8,0,1,48,57,287948901175001088,0,17,0,20,23,35,3,8,0,1,48,57,287948901175001088,0,18,0,20,35,11,0};
 static i64 _rm0[]={0,0,0,0,1,1,6,47,0,1,47,0,0,0,0,0,0,0,140737488355328,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,7,0,0,0,0,0,65,93,0,-1,1,0,65,0,1,2,47,0,1,4,66,0,1,6,92,0,1,8,67,0,3,10,0,0,6,23,0,0,0};
-static i64 _r0[10]={(i64)_rc0,(i64)(sizeof(_rc0)/sizeof(c32)-1),(i64)_rk0,(i64)(sizeof(_rk0)/sizeof(c32)-1),(i64)_rb0,36,0,3,1,(i64)_rm0};
-static c32 _rc1[]={0};static c32 _rk1[]={0};static i64 _rb1[]={11,0};
+static i64 _r0[10]={(i64)_rc0,(i64)(sizeof(_rc0)-1),(i64)_rk0,(i64)(sizeof(_rk0)-1),(i64)_rb0,36,0,3,1,(i64)_rm0};
+static unsigned char _rc1[]={0};static unsigned char _rk1[]={0};static i64 _rb1[]={11,0};
 static i64 _rm1[]={0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,65,65,0,-1,0};
-static i64 _r1[10]={(i64)_rc1,(i64)(sizeof(_rc1)/sizeof(c32)-1),(i64)_rk1,(i64)(sizeof(_rk1)/sizeof(c32)-1),(i64)_rb1,1,0,0,0,(i64)_rm1};
+static i64 _r1[10]={(i64)_rc1,(i64)(sizeof(_rc1)-1),(i64)_rk1,(i64)(sizeof(_rk1)-1),(i64)_rb1,1,0,0,0,(i64)_rm1};
 static i64 fun0(i64,p64,p64);static i64 fun0_i(i64,p64,p64);static i64 fun1(i64,p64,p64);static i64 fun1_i(i64,p64,p64);static i64 fun2(i64,p64,p64);static i64 fun2_i(i64,p64,p64);static i64 fun3(i64,p64,p64);static i64 fun3_i(i64,p64,p64);static i64 fun4(i64,p64,p64);static i64 fun4_i(i64,p64,p64);static i64 fun5(i64,p64,p64);static i64 fun5_i(i64,p64,p64);static i64 fun6(i64,p64,p64);static i64 fun6_i(i64,p64,p64);static i64 fun7(i64,p64,p64);static i64 fun7_i(i64,p64,p64);static i64 fun8(i64,p64,p64);static i64 fun8_i(i64,p64,p64);static i64 _ls0;static i64 _ls3;static i64 _ls4;static i64 _ls14;static i64 fun0_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{i64 rsi=0;i64 rdi=0;i64 f1[10]={0};p64 rbp=f1;p64 rsp=rbp+6;{{{p64 agv=arv;{{}}}{{{}}}}rbp[4]=32;mem_to_set(rbp,rbp+6);len_to_set(rbp,0);env_to_set(rbp,art);rbp=frame_to_heap(rbp);rax=sub_to_any(rbp);}fun_to_set(rbp,&fun0);}while(0);
 #if defined(__clang__) && !defined(__TINYC__)
 return rax;
@@ -63,15 +63,7 @@ ally_musttail return fun1_i(arc,arv,art);
 return fun1_i(arc,arv,art);
 #endif
 }return ally_enter(fun1_i,arc,arv,art);}
-static i64 fun2_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{i64 rsi=0;i64 rdi=4;i64 f3[14]={0};p64 rbp=f3;p64 rsp=rbp+6;{{{p64 agv=arv;{{{rax=0<arc?agv[0]:null;pax=&f3[6];*pax=rax;rax=str_to_any(_s3);pax[4]=rax;}{rax=1<arc?agv[1]:null;pax=&f3[7];*pax=rax;rax=str_to_any(_s4);pax[4]=rax;}{rax=2<arc?agv[2]:null;pax=&f3[8];*pax=rax;rax=str_to_any(_s5);pax[4]=rax;}}}}{{{{{pax=&f3[9];*pax=rax;rax=str_to_any(_s6);pax[4]=rax;i64 rbx=rax;p64 pbx=pax;{{{pax=&f3[6];rax=*pax;i64 rbx=rax;p64 pbx=pax;{pax=&f3[7];rax=*pax;rax=any_to_add(rbx,rax);}}i64 rbx=rax;p64 pbx=pax;{pax=&f3[8];rax=*pax;rax=any_to_add(rbx,rax);}}*pbx=rax;}}}{i64 rsi=0;i64 rdi=5;i64 f4[11]={0};p64 rbp=f4;p64 rsp=rbp+6;{{{{i64 _lv0_0=f4[10];i64 _lv0_1=f3[9];_lv0_0=(0LL);i64 _lwok=1;if((_lv0_1&255)!=0)_lwok=0;if(_lwok){i64 _lc0_1=_lv0_1>>8;{_lv0_0=(0LL);
-#if defined(__clang__)
-#pragma clang loop unroll_count(8)
-#endif
-while((((_lv0_0)<((3LL))))){_lc0_1=({i64 _wa=_lc0_1,_wb=_lv0_0,_wr;if(__builtin_add_overflow(_wa,_wb,&_wr)||_wr>36028797018963967LL||_wr<-36028797018963968LL){_lv0_1=_lc0_1<<8;goto _lw0;}_wr;});_lv0_0=(i64)((u64)(_lv0_0)+(u64)(1LL));}}_lv0_1=_lc0_1<<8;goto _ld0;}_lw0:;{
-#if defined(__clang__)
-#pragma clang loop unroll_count(8)
-#endif
-while(((_lv0_0)<((3LL)))){_lv0_1=any_to_add(_lv0_1,int_to_any(_lv0_0));_lv0_0=(i64)((u64)(_lv0_0)+(u64)(1LL));}}_ld0:;f4[10]=_lv0_0;f3[9]=_lv0_1;}}}}}}}}}rbp[4]=64;mem_to_set(rbp,rbp+6);len_to_set(rbp,4);env_to_set(rbp,art);rbp=frame_to_heap(rbp);rax=sub_to_any(rbp);}fun_to_set(rbp,&fun2);}while(0);
+static i64 fun2_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{i64 rsi=0;i64 rdi=4;i64 f3[14]={0};p64 rbp=f3;p64 rsp=rbp+6;{{{p64 agv=arv;{{{rax=0<arc?agv[0]:null;pax=&f3[6];*pax=rax;rax=str_to_any(_s3);pax[4]=rax;}{rax=1<arc?agv[1]:null;pax=&f3[7];*pax=rax;rax=str_to_any(_s4);pax[4]=rax;}{rax=2<arc?agv[2]:null;pax=&f3[8];*pax=rax;rax=str_to_any(_s5);pax[4]=rax;}}}}{{{{{pax=&f3[9];*pax=rax;rax=str_to_any(_s6);pax[4]=rax;i64 rbx=rax;p64 pbx=pax;{{{pax=&f3[6];rax=*pax;i64 rbx=rax;p64 pbx=pax;{pax=&f3[7];rax=*pax;rax=any_to_add(rbx,rax);}}i64 rbx=rax;p64 pbx=pax;{pax=&f3[8];rax=*pax;rax=any_to_add(rbx,rax);}}*pbx=rax;}}}{i64 rsi=0;i64 rdi=5;i64 f4[11]={0};p64 rbp=f4;p64 rsp=rbp+6;{{{{i64 _lv0_0=f4[10];i64 _lv0_1=f3[9];_lv0_0=(0LL);i64 _lwok=1;if((_lv0_1&255)!=0)_lwok=0;if(_lwok){i64 _lc0_1=_lv0_1>>8;{_lv0_0=(0LL);while((((_lv0_0)<((3LL))))){_lc0_1=({i64 _wa=_lc0_1,_wb=_lv0_0,_wr;if(__builtin_add_overflow(_wa,_wb,&_wr)||_wr>36028797018963967LL||_wr<-36028797018963968LL){_lv0_1=_lc0_1<<8;goto _lw0;}_wr;});_lv0_0=(i64)((u64)(_lv0_0)+(u64)(1LL));}}_lv0_1=_lc0_1<<8;goto _ld0;}_lw0:;{while(((_lv0_0)<((3LL)))){_lv0_1=any_to_add(_lv0_1,int_to_any(_lv0_0));_lv0_0=(i64)((u64)(_lv0_0)+(u64)(1LL));}}_ld0:;f4[10]=_lv0_0;f3[9]=_lv0_1;}}}}}}}}}rbp[4]=64;mem_to_set(rbp,rbp+6);len_to_set(rbp,4);env_to_set(rbp,art);rbp=frame_to_heap(rbp);rax=sub_to_any(rbp);}fun_to_set(rbp,&fun2);}while(0);
 #if defined(__clang__) && !defined(__TINYC__)
 return rax;
 #else

@@ -16,12 +16,15 @@
 #include <unistd.h>   // access
 
 // typings
-// a fast path the generated code should contain inline rather than call
+// a small fast path the generated code should contain inline rather than call
 #define hot static inline __attribute__((always_inline))
-// char32_t for string constants. macOS does not ship <uchar.h>, so the type is declared here.
+// a fast path whose body is too large to force inline at every call site
+#define warm static inline
+// Unicode scalar for case maps, regex atoms, and character values.
+// String storage is UTF-8 bytes; s32 is a pointer to those bytes.
 typedef uint_least32_t char32_t;
 typedef char32_t c32;
-typedef char32_t* s32;
+typedef unsigned char* s32;
 typedef char* p08;
 typedef signed char i08;
 typedef unsigned char u08;
@@ -572,7 +575,7 @@ i64 ally_math_sqrt (i64 v);
 // square root rounded once into DEC64: scale the coefficient to 36 or 37 digits with an even exponent,
 // take the integer root, append a sticky digit when the root is inexact, then round that once.
 // Generated cc builds contain this body. tcc has no __int128, so those builds call the runtime copy.
-hot i64 ally_sqrt_pack (unsigned __int128 m, i64 e) {
+warm i64 ally_sqrt_pack (unsigned __int128 m, i64 e) {
 	unsigned __int128 top = 10000000000000000000ULL;
 	u64 q, rem;
 	int k;
@@ -604,7 +607,7 @@ hot i64 ally_sqrt_pack (unsigned __int128 m, i64 e) {
 }
 
 // Square-root a nonnegative dec64 with an integer root and a sticky digit, then pack once; a negative coefficient returns null.
-hot i64 ally_sqrt_dec (i64 v) {
+warm i64 ally_sqrt_dec (i64 v) {
 	i64 c = get_to_cof(v), e = any_to_exo(v);
 	if (c < 0) return IS_NIL;
 	if (c == 0) return 0;
@@ -656,7 +659,7 @@ i64 num_cmp_mixed (i64 a, i64 b);
 
 #ifndef __TINYC__
 // exponents more than 17 apart: align exactly through a gap of 20, otherwise keep 20 extra digits and a sticky digit
-hot i64 num_add_far (i64 a, i64 b, i64 sign) {
+warm i64 num_add_far (i64 a, i64 b, i64 sign) {
 	i64 ea = (i08)a, eb = (i08)b;
 	i64 x = a >> 8, y = b >> 8;
 	if (sign < 0) y = -y;
@@ -792,7 +795,7 @@ hot i64 any_to_lte (i64 a, i64 b) { return var_to_any(val_order(a, b) <= 0); }
 // Return true when a does not order before b.
 hot i64 any_to_gte (i64 a, i64 b) { return var_to_any(val_order(a, b) >= 0); }
 
-// Return true when a and b are strings with the same code units.
+// Return true when a and b are strings with the same UTF-8 bytes.
 int str_eq (i64 a, i64 b);
 // Box v in a one-slot object tagged as a number or a string according to kind.
 p64 any_to_box (i64 v, i64 kind);
@@ -845,7 +848,7 @@ hot i64 any_to_ump (i64 a, i64 b) { return var_to_any(!val_eq(a, b)); }
 // integers (exponent 0) multiply, divide exactly and take remainders on the coefficients directly. With
 // b's exponent byte zero, a's coefficient times b is the product shifted into place, and it overflows
 // i64 exactly when the product leaves 56 bits. Other products that still fit i64 pack in place.
-hot i64 any_to_mul (i64 a, i64 b) {
+warm i64 any_to_mul (i64 a, i64 b) {
 	i64 r;
 	if (((a | b) & 0xFF) == 0 && !__builtin_mul_overflow(a >> 8, b, &r)) return r;
 	if (!any_is_nan(a) && !any_is_nan(b)) {
@@ -873,7 +876,7 @@ static inline i64 dec_udigits64 (u64 m) {
 }
 
 // scale into 64 bits and divide there; a 128-bit dividend covers the rest that still fits
-hot i64 num_div_fast (i64 a, i64 b) {
+warm i64 num_div_fast (i64 a, i64 b) {
 	if (any_is_nan(a) || any_is_nan(b)) return any_to_div_wide(a, b);
 	i64 xa = a >> 8, xb = b >> 8;
 	if (xb == 0) return IS_NIL;
@@ -931,8 +934,10 @@ hot i64 any_to_mod (i64 a, i64 b) {
 #ifndef __TINYC__
 #if defined(ALLY_RUNTIME)
 #define fused_fn i64
+#define fused_wide i64
 #else
 #define fused_fn hot i64
+#define fused_wide warm i64
 #endif
 
 // Return true when a coefficient fits the 56-bit signed dec64 range.
@@ -1095,7 +1100,7 @@ static inline __attribute__((always_inline)) unsigned __int128 dec_quo_p10 (unsi
 }
 
 // Pack an unrounded fused sum the way GitHub multiply_size then new does.
-static inline __attribute__((always_inline)) i64 dec_pack_fused (__int128 sum, i64 e);
+static inline i64 dec_pack_fused (__int128 sum, i64 e);
 
 // Quotient and remainder of a 128-bit magnitude divided by 10^k, for k in 1..24.
 static inline __attribute__((always_inline)) unsigned __int128 dec_divmod_p10 (unsigned __int128 m, i64 k, unsigned __int128 *rem) {
@@ -1115,7 +1120,7 @@ static inline __attribute__((always_inline)) unsigned __int128 dec_divmod_p10 (u
 
 // Round an unrounded fused sum once, half away from zero, matching the GitHub multiply-add value.
 // One division decides the kept digits. A second division runs only when that round no longer fits.
-static inline __attribute__((always_inline)) i64 dec_pack_fused_fast (__int128 c, i64 e) {
+static inline i64 dec_pack_fused_fast (__int128 c, i64 e) {
 	if (!c) return 0;
 	if (e >= -127 && e <= 127 && c >= DEC_COF_MIN && c <= DEC_COF_MAX)
 		return cof_to_dec((i64)c) | exp_to_dec(e);
@@ -1143,7 +1148,7 @@ static inline __attribute__((always_inline)) i64 dec_pack_fused_fast (__int128 c
 }
 
 // Pack an unrounded fused sum the way GitHub multiply_size then new does.
-static inline __attribute__((always_inline)) i64 dec_pack_fused (__int128 sum, i64 e) {
+static inline i64 dec_pack_fused (__int128 sum, i64 e) {
 	if (!sum) return 0;
 	int neg = sum < 0;
 	unsigned __int128 mag = neg ? (unsigned __int128)(-sum) : (unsigned __int128)sum;
@@ -1164,7 +1169,7 @@ static inline i64 dec_neg_num (i64 v) {
 }
 
 // Compute a*b/d on dec64 coefficients so the quotient rounds once.
-fused_fn dec_mul_div (i64 a, i64 b, i64 d) {
+fused_wide dec_mul_div (i64 a, i64 b, i64 d) {
 	i64 ca = a >> 8, ea = (i08)a, cb = b >> 8, eb = (i08)b, cd = d >> 8, ed = (i08)d;
 	if (ea == -128 || eb == -128) {
 		i64 oc = ea == -128 ? cb : ca;
@@ -1193,7 +1198,7 @@ fused_fn dec_mul_div (i64 a, i64 b, i64 d) {
 
 // Wide multiply-add: the exact sum does not fit in 128 bits. Scale, drop digits with a sticky
 // remainder, then shrink through dec_new_github, matching github.com/douglascrockford/DEC64.
-static __attribute__((always_inline)) inline i64 dec_mul_add_wide (i64 a, i64 b, i64 c) {
+static inline i64 dec_mul_add_wide (i64 a, i64 b, i64 c) {
 	i64 ca = a >> 8, ea = (i08)a, cb = b >> 8, eb = (i08)b, cc = c >> 8, ec = (i08)c;
 	int neg_p = (ca < 0) != (cb < 0);
 	u64 xa = ca < 0 ? 0 - (u64)ca : (u64)ca;
@@ -1271,7 +1276,7 @@ static __attribute__((always_inline)) inline i64 dec_mul_add_wide (i64 a, i64 b,
 }
 
 // Compute a*b+c on dec64 coefficients so the sum rounds once; a zero product returns c.
-fused_fn dec_mul_add (i64 a, i64 b, i64 c) {
+fused_wide dec_mul_add (i64 a, i64 b, i64 c) {
 	if (((a | b | c) & 0xFF) == 0) {
 		i64 ca = a >> 8, cb = b >> 8, cc = c >> 8;
 		__int128 prod = (__int128)ca * cb;
@@ -1314,26 +1319,27 @@ fused_fn dec_mul_add (i64 a, i64 b, i64 c) {
 }
 
 // Fused multiply-divide when all three arguments are numbers or null, otherwise divide the product.
-fused_fn any_mul_div (i64 a, i64 b, i64 c) {
+fused_wide any_mul_div (i64 a, i64 b, i64 c) {
 	if (any_dec_nil(a) && any_dec_nil(b) && any_dec_nil(c)) return dec_mul_div(a, b, c);
 	return any_to_div(any_to_mul(a, b), c);
 }
 // Fused multiply-add when all three arguments are numbers or null, otherwise add the product.
-fused_fn any_mul_add (i64 a, i64 b, i64 c) {
+fused_wide any_mul_add (i64 a, i64 b, i64 c) {
 	if (any_dec_nil(a) && any_dec_nil(b) && any_dec_nil(c)) return dec_mul_add(a, b, c);
 	return any_to_add(any_to_mul(a, b), c);
 }
 // Fused multiply-subtract when all three arguments are numbers or null, otherwise subtract c from the product.
-fused_fn any_mul_sub (i64 a, i64 b, i64 c) {
+fused_wide any_mul_sub (i64 a, i64 b, i64 c) {
 	if (any_dec_nil(a) && any_dec_nil(b) && any_dec_nil(c)) return dec_mul_add(a, b, dec_neg_num(c));
 	return any_to_sub(any_to_mul(a, b), c);
 }
 // Compute a - b*c, fused when all three arguments are numbers or null.
-fused_fn any_sub_mul (i64 a, i64 b, i64 c) {
+fused_wide any_sub_mul (i64 a, i64 b, i64 c) {
 	if (any_dec_nil(a) && any_dec_nil(b) && any_dec_nil(c)) return dec_mul_add(b, dec_neg_num(c), a);
 	return any_to_sub(a, any_to_mul(b, c));
 }
 #undef fused_fn
+#undef fused_wide
 #else
 // Fused multiply-divide when all three arguments are numbers or null, otherwise divide the product.
 i64 any_mul_div (i64 a, i64 b, i64 c);
@@ -1943,9 +1949,9 @@ i64 mod_net (void);
 i64 mod_date (void);
 // Return the performance module with now, creating it on the first call.
 i64 mod_performance (void);
-// Return the code unit at index i of a string, or null when i is out of range.
+// Return the byte at index i of a string, or null when i is out of range.
 i64 typ_str_charCodeAt (i64 arc, p64 arv);
-// Build a string from the given code units, or null when an argument is not a number.
+// Build a string from the given character codes, or null when an argument is not a number.
 i64 typ_str_fromCharCode (i64 arc, p64 arv);
 // Return a slice of a string; negative positions count from the end, and the result is empty when the range is empty.
 i64 typ_str_slice (i64 arc, p64 arv);
@@ -2003,7 +2009,7 @@ i64 typ_str_padEnd (i64 arc, p64 arv);
 i64 typ_str_repeat (i64 arc, p64 arv);
 // Return the first string followed by every later string argument, or null when an argument is not a string.
 i64 typ_str_concat (i64 arc, p64 arv);
-// Compare two strings by code unit and return -1, 0, or 1.
+// Compare two strings by UTF-8 bytes and return -1, 0, or 1.
 i64 typ_str_localeCompare (i64 arc, p64 arv);
 // Return the string unchanged when form is NFC, NFD, NFKC, NFKD, or omitted; otherwise null.
 i64 typ_str_normalize (i64 arc, p64 arv);
@@ -2194,7 +2200,7 @@ int ally_threads (void);
 void ally_parallel_for (i64 n, void (*fn)(i64 i0, i64 i1, void *ctx), void *ctx);
 
 // regex bytecode opcodes. The compile-time helper in src/compile-regex.c emits these words;
-// the interpreter in runtime.c executes them on UTF-16 units.
+// the interpreter in runtime.c executes them on UTF-8 bytes.
 #define REX_CHAR 1
 #define REX_ANY 2
 #define REX_CLASS 3

@@ -490,6 +490,19 @@ static int parse_atom (RexC *c) {
 			rex_bit_kind(bits, kind);
 			return rex_emit_class(c, bits, 0);
 		}
+		if (unit >= 0xD800 && unit <= 0xDBFF && c->i + 6 <= c->n && c->p[c->i] == '\\' && c->p[c->i + 1] == 'u') {
+			int lo = 0, ok = 1;
+			for (int d = 0; d < 4; d++) {
+				uint16_t digit = c->p[c->i + 2 + d];
+				int h = digit >= '0' && digit <= '9' ? digit - '0' : digit >= 'a' && digit <= 'f' ? digit - 'a' + 10 : digit >= 'A' && digit <= 'F' ? digit - 'A' + 10 : -1;
+				if (h < 0) { ok = 0; break; }
+				lo = (lo << 4) | h;
+			}
+			if (ok && lo >= 0xDC00 && lo <= 0xDFFF) {
+				c->i += 6;
+				unit = 0x10000 + ((unit - 0xD800) << 10) + (lo - 0xDC00);
+			}
+		}
 		return rex_emit2(c, REX_CHAR, unit);
 	}
 	if (ch == '(') {
@@ -541,6 +554,10 @@ static int parse_atom (RexC *c) {
 	}
 	if (rex_syntax(ch)) return rex_fail(c, "invalid regular expression");
 	c->i++;
+	if (ch >= 0xD800 && ch <= 0xDBFF && rex_more(c) && rex_peek(c) >= 0xDC00 && rex_peek(c) <= 0xDFFF) {
+		uint16_t lo = rex_take(c);
+		return rex_emit2(c, REX_CHAR, 0x10000 + ((ch - 0xD800) << 10) + (lo - 0xDC00));
+	}
 	return rex_emit2(c, REX_CHAR, ch);
 }
 

@@ -18,77 +18,77 @@ Problem sizes for CLBG are the ones in `tests/clbg`: binarytrees N=14, fannkuch 
 
 | benchmark | Ally ms | Node ms | Ally / Node | Ally MB | Node MB |
 |---|---:|---:|---:|---:|---:|
-| binarytrees | 41 | 36 | 1.14x | 82 | 80 |
-| fannkuch | 177 | 198 | 0.89x | 2 | 57 |
-| fannkuch_int | 193 | 198 | 0.98x | 2 | 57 |
-| fasta | 137 | 95 | 1.44x | 73 | 188 |
-| fasta_flt | 82 | 95 | 0.86x | 79 | 188 |
-| mandelbrot | 353 | 66 | 5.31x | 2 | 59 |
-| mandelbrot_flt | 55 | 66 | 0.83x | 1 | 59 |
-| nbody | 4343 | 71 | 61.03x | 2 | 60 |
-| nbody_flt | 65 | 71 | 0.91x | 2 | 60 |
-| spectralnorm | 123 | 52 | 2.35x | 2 | 59 |
-| spectralnorm_flt | 62 | 52 | 1.19x | 2 | 59 |
+| binarytrees | 49 | 39 | 1.27x | 73 | 80 |
+| fannkuch | 190 | 206 | 0.92x | 2 | 58 |
+| fannkuch_int | 214 | 206 | 1.04x | 2 | 58 |
+| fasta | 140 | 95 | 1.47x | 73 | 188 |
+| fasta_flt | 72 | 95 | 0.75x | 73 | 188 |
+| mandelbrot | 369 | 69 | 5.36x | 2 | 59 |
+| mandelbrot_flt | 56 | 69 | 0.82x | 1 | 59 |
+| nbody | 4848 | 72 | 66.99x | 2 | 60 |
+| nbody_flt | 65 | 72 | 0.89x | 2 | 60 |
+| spectralnorm | 140 | 55 | 2.53x | 2 | 60 |
+| spectralnorm_flt | 65 | 55 | 1.18x | 2 | 60 |
 
 ## await
 
 | case | Ally ms | Node ms | Ally / Node |
 |---|---:|---:|---:|
-| call | 9.376 | 11.301 | 0.83x |
-| await | 9.419 | 613.771 | 0.02x |
-| object | 99.782 | 111.884 | 0.89x |
-| await_object | 94.172 | 1127.384 | 0.08x |
-| await_fn | 0.005 | 0.508 | 0.01x |
-| total | 218 | 1901 | 0.11x |
+| call | 9.607 | 12.184 | 0.79x |
+| await | 9.705 | 660.049 | 0.01x |
+| object | 109.336 | 119.554 | 0.91x |
+| await_object | 103.292 | 1189.462 | 0.09x |
+| await_fn | 0.005 | 0.511 | 0.01x |
+| total | 237 | 2028 | 0.12x |
 
 ## bench
 
 | case | Ally ms | Node ms | Ally / Node |
 |---|---:|---:|---:|
-| loop | 28.220 | 154.969 | 0.18x |
-| decimal | 0.001 | 24.419 | 0.00x |
-| decimal03 | 28.831 | 10.059 | 2.87x |
-| fib | 0.005 | 89.282 | 0.00x |
-| fibint | 48.979 | 89.926 | 0.54x |
-| closure | 64.790 | 88.791 | 0.73x |
-| array | 93.315 | 92.197 | 1.01x |
-| object | 22.334 | 36.527 | 0.61x |
-| string | 62.816 | 282.095 | 0.22x |
-| math | 1.430 | 2.275 | 0.63x |
-| dictionary | 88.289 | 308.031 | 0.29x |
-| total | 444 | 1231 | 0.36x |
+| loop | 28.983 | 154.764 | 0.19x |
+| decimal | 0.005 | 25.369 | 0.00x |
+| decimal03 | 30.505 | 10.453 | 2.92x |
+| fib | 0.008 | 90.360 | 0.00x |
+| fibint | 54.197 | 91.514 | 0.59x |
+| closure | 67.584 | 85.055 | 0.79x |
+| array | 44.727 | 100.792 | 0.44x |
+| object | 24.198 | 42.957 | 0.56x |
+| string | 64.635 | 301.075 | 0.21x |
+| math | 1.436 | 2.240 | 0.64x |
+| dictionary | 110.235 | 371.585 | 0.30x |
+| total | 431 | 1335 | 0.32x |
 
 ## regex
 
 | case | Ally ms | Node ms | Ally / Node |
 |---|---:|---:|---:|
-| literal | 4.952 | 5.838 | 0.85x |
-| anchored | 3.860 | 4.540 | 0.85x |
-| search | 1.595 | 3.012 | 0.53x |
-| miss | 1.612 | 2.932 | 0.55x |
-| ignorecase | 0.800 | 0.918 | 0.87x |
-| alternation | 0.685 | 1.575 | 0.43x |
-| digits | 0.905 | 4.907 | 0.18x |
-| backref | 0.125 | 5.609 | 0.02x |
-| replace | 6.464 | 10.344 | 0.62x |
-| split | 5.353 | 5.913 | 0.91x |
-| backtrack | 0.034 | 4.647 | 0.01x |
-| lookbehind | 0.057 | 0.069 | 0.83x |
-| total | 185 | 346 | 0.53x |
+| literal | 6.289 | 5.964 | 1.05x |
+| anchored | 5.002 | 4.668 | 1.07x |
+| search | 0.655 | 3.031 | 0.22x |
+| miss | 0.637 | 2.997 | 0.21x |
+| ignorecase | 0.331 | 0.936 | 0.35x |
+| alternation | 0.294 | 1.602 | 0.18x |
+| digits | 0.491 | 5.011 | 0.10x |
+| backref | 0.065 | 5.746 | 0.01x |
+| replace | 5.982 | 10.299 | 0.58x |
+| split | 5.604 | 5.899 | 0.95x |
+| backtrack | 0.048 | 4.711 | 0.01x |
+| lookbehind | 0.071 | 0.071 | 1.00x |
+| total | 167 | 355 | 0.47x |
 
 ## Property access
 
 | benchmark | Ally ms | Node ms | Ally / Node | Ally MB | Node MB |
 |---|---:|---:|---:|---:|---:|
-| call_read_flt | 103 | 156 | 0.66x | 80 | 59 |
-| dynamic_key_read_flt | 50 | 109 | 0.45x | 2 | 57 |
-| four_decimal_compound_write | 55 | 69 | 0.80x | 2 | 57 |
-| four_decimal_write | 52 | 70 | 0.75x | 2 | 57 |
-| megamorphic_read_flt | 50 | 102 | 0.49x | 2 | 57 |
-| monomorphic_read_flt | 26 | 67 | 0.38x | 1 | 57 |
-| monomorphic_write_flt | 27 | 65 | 0.41x | 2 | 57 |
-| nested_chain_read_flt | 43 | 68 | 0.62x | 2 | 57 |
-| object_create_read_flt | 45 | 74 | 0.61x | 80 | 59 |
-| polymorphic_read_flt | 30 | 87 | 0.34x | 2 | 57 |
-| polymorphic_write_flt | 39 | 103 | 0.38x | 2 | 57 |
-| polymorphic_write_two_flt | 56 | 83 | 0.67x | 2 | 57 |
+| call_read_flt | 97 | 155 | 0.63x | 73 | 58 |
+| dynamic_key_read_flt | 53 | 119 | 0.44x | 2 | 57 |
+| four_decimal_compound_write | 58 | 78 | 0.74x | 2 | 57 |
+| four_decimal_write | 56 | 74 | 0.76x | 2 | 57 |
+| megamorphic_read_flt | 49 | 105 | 0.47x | 2 | 57 |
+| monomorphic_read_flt | 26 | 68 | 0.39x | 2 | 57 |
+| monomorphic_write_flt | 29 | 69 | 0.42x | 2 | 57 |
+| nested_chain_read_flt | 42 | 66 | 0.64x | 2 | 57 |
+| object_create_read_flt | 50 | 84 | 0.59x | 73 | 59 |
+| polymorphic_read_flt | 33 | 94 | 0.36x | 2 | 57 |
+| polymorphic_write_flt | 43 | 113 | 0.38x | 2 | 57 |
+| polymorphic_write_two_flt | 57 | 88 | 0.65x | 2 | 57 |
