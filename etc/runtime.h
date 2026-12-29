@@ -176,10 +176,33 @@ int any_is_gen (i64 v);
 // bump through (runtime.c). A block taken below heap_dirty, where freed blocks were, is zeroed as it is
 // made. Each block is preceded by a 16-byte header: [0] its usable size in bytes and [1] how many of
 // those bytes a string buffer has handed out, so appends can extend it in place. Each block also sets
-// its bit in the chunk's bitmap of block starts (heap_bits, from heap_base). Objects, arrays, and
-// strings keep their slots in the same block: six words hold the object and an inline memory header,
-// and mem points at the slots, so mem[-2] is still the slot capacity.
+// its bit in the chunk's bitmap of block starts (heap_bits, from heap_base). The size word keeps
+// GC flags in the low 4 bits and a kind tag in bits 56..62; blk_size masks both off. Objects, arrays,
+// and strings keep their slots in the same block: six words hold the object and an inline memory header,
+// and mem points at the slots, so blk_size(mem) is still the slot capacity.
 #define ALLY_CHUNK_BYTES (64LL << 20)
+// Kind tags live in the block header so collection can scan a block by layout. 0 is untagged.
+#define GC_KIND_SHIFT 56
+#define GC_KIND_MASK (127LL << GC_KIND_SHIFT)
+#define GC_SIZE_MASK (~(15LL | GC_KIND_MASK))
+enum {
+	KIND_RAW = 0,
+	KIND_STR,
+	KIND_ARR,
+	KIND_SUB,
+	KIND_FUN,
+	KIND_CHARS,
+	KIND_VALS,
+	KIND_RAWF,
+	KIND_RAWI,
+	KIND_RARR,
+	KIND_IDX,
+	KIND_SHAPE,
+	KIND_FLTBOX
+};
+hot i64 blk_size (const void *p) { return ((p64)p)[-2] & GC_SIZE_MASK; }
+hot i64 blk_kind (const void *p) { return (((p64)p)[-2] >> GC_KIND_SHIFT) & 127; }
+hot void blk_kind_set (p64 p, i64 kind) { p[-2] = (p[-2] & ~GC_KIND_MASK) | (kind << GC_KIND_SHIFT); }
 extern p08 heap_top, heap_end, heap_base, heap_dirty;
 extern u64 *heap_bits;
 // Collect if needed, then return a heap pointer for need bytes, taking a new chunk when the current span is full.
@@ -241,6 +264,7 @@ static inline p64 sub_lit_new (i64 n, p64 *mem) {
 	p64 obj = boxed_new(bytes, mem, 0);
 	fun_to_set(obj, 0);
 	len_to_set(obj, n);
+	blk_kind_set(obj, KIND_SUB);
 	if (n < 2) (*mem)[0] = (*mem)[1] = (*mem)[2] = (*mem)[3] = 0;
 	return obj;
 }
@@ -250,6 +274,7 @@ static inline p64 sub_cap_new (i64 n, i64 cap, p64 *mem) {
 	i64 bytes = cap < 2 ? 32 : cap * 16;
 	p64 obj = boxed_new(bytes, mem, 0);
 	len_to_set(obj, n);
+	blk_kind_set(obj, KIND_SUB);
 	return obj;
 }
 
@@ -257,12 +282,13 @@ static inline p64 sub_cap_new (i64 n, i64 cap, p64 *mem) {
 static inline p64 arr_lit_new (i64 n, p64 *mem) {
 	p64 obj = boxed_new(n * (i64)sizeof(i64), mem, 0);
 	len_to_set(obj, n);
+	blk_kind_set(obj, KIND_ARR);
 	return obj;
 }
 
 // An object's memory block of S bytes holds its values in [0, S/16) and its keys from S/16, so entry i
 // is value mem[i] with key sub_keys(mem)[i], and a key is appended without moving the others
-#define sub_cap(o) (mem_to_get(o, p64) ? mem_to_get(o, p64)[-2] / 16 : 0)
+#define sub_cap(o) (mem_to_get(o, p64) ? blk_size(mem_to_get(o, p64)) / 16 : 0)
 
 // An object field can hold a raw f64 in place of a value, so writing a flt to it allocates nothing. Its
 // key is then kept with the tag IS_FKY (a string key's IS_STR with bit 10 flipped): a site comparing
@@ -445,6 +471,7 @@ hot f64 bits_to_f64 (i64 u) { f64 v; memcpy(&v, &u, 8); return v; }
 // box/unbox 64-bit IEEE-754 floats
 hot i64 flt_to_any (f64 v) {
 	p64 p = new_to_get(1, sizeof(f64));
+	blk_kind_set(p, KIND_FLTBOX);
 	*(f64*)p = v;
 	return any_to_nan(IS_FLT, p);
 }
@@ -1293,7 +1320,7 @@ hot int obj_write_fast (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos) {
 	i64 n = len_to_get(obj, i64);
 	p64 mem = mem_to_get(obj, p64);
 	if (!mem || n >= 8) return 0;
-	i64 cap = mem[-2] / 16;
+	i64 cap = blk_size(mem) / 16;
 	p64 keys = mem + cap;
 	for (i64 i = 0; i < n; i++) {
 		i64 k = keys[i];
@@ -1331,7 +1358,7 @@ hot i64 any_to_key (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 hi
 	if (writable && obj_write_fast(key, container, slot, obj, pos)) return **slot;
 	if (obj && hint >= 0 && hint < len_to_get(obj, i64)) {
 		p64 mem = mem_to_get(obj, p64);
-		if (mem[mem[-2] / 16 + hint] == key) {
+		if (mem[blk_size(mem) / 16 + hint] == key) {
 			*slot = &mem[hint];
 			return mem[hint];
 		}
@@ -1523,7 +1550,7 @@ static inline int lf_float_scan (i64 v, int depth, int *budget) {
 	p64 mem = mem_to_get(obj, p64);
 	i64 len = len_to_get(obj, i64);
 	if (!mem || len <= 0) return 0;
-	i64 cap = sub ? mem[-2] / 16 : 0;
+	i64 cap = sub ? blk_size(mem) / 16 : 0;
 	if (sub && len > cap) len = cap;
 	for (i64 i = 0; i < len && *budget > 0; i++) {
 		--*budget;
@@ -1555,7 +1582,7 @@ hot i64 any_to_idx (i64 index, i64 container, p64 *slot, p64 writable) {
 			*slot = &mem[i];
 			return mem[i];
 		}
-		if (writable && i == n && mem && n < (u64)mem[-2] / sizeof(i64)) {
+		if (writable && i == n && mem && n < (u64)blk_size(mem) / sizeof(i64)) {
 			mem[n] = IS_NIL;
 			len_to_set(obj, n + 1);
 			*slot = &mem[n];
@@ -1617,7 +1644,7 @@ hot i64 any_to_idx_i (i64 i, i64 container, p64 *slot, p64 writable) {
 			*slot = &mem[i];
 			return mem[i];
 		}
-		if (writable && (u64)i == n && mem && n < (u64)mem[-2] / sizeof(i64)) {
+		if (writable && (u64)i == n && mem && n < (u64)blk_size(mem) / sizeof(i64)) {
 			mem[n] = IS_NIL;
 			len_to_set(obj, n + 1);
 			*slot = &mem[n];
@@ -1672,7 +1699,7 @@ hot void idx_set_f64 (i64 index, i64 container, f64 v) {
 				mem[i] = f64_to_bits(v);
 				return;
 			}
-			if (i == n && mem && n < (u64)mem[-2] / sizeof(i64)) {
+			if (i == n && mem && n < (u64)blk_size(mem) / sizeof(i64)) {
 				mem[n] = f64_to_bits(v);
 				obj[0] = h + 4;
 				return;
@@ -2334,7 +2361,7 @@ static inline int dg_learn (p64 obj, p64 mem, int n, const i64 *keys, const i64 
 		if (shape & 1) {
 			i64 h = hint ? hint[k] : -1;
 			i64 len = len_to_get(obj, i64);
-			if (h >= 0 && h < len && mem[mem[-2] / 16 + h] == keys[k]) at = h;
+			if (h >= 0 && h < len && mem[blk_size(mem) / 16 + h] == keys[k]) at = h;
 			else {
 				i64 p = pc_find(shape, keys[k]);
 				if (p >= 0 && !(p & 1)) at = p >> 1;
@@ -2342,7 +2369,7 @@ static inline int dg_learn (p64 obj, p64 mem, int n, const i64 *keys, const i64 
 		} else {
 			i64 len = len_to_get(obj, i64);
 			for (i64 j = 0; j < len; j++) {
-				if (mem[mem[-2] / 16 + j] == keys[k]) { at = j; break; }
+				if (mem[blk_size(mem) / 16 + j] == keys[k]) { at = j; break; }
 			}
 		}
 		if (at < 0) return 0;

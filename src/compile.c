@@ -1026,7 +1026,7 @@ static Text *compile_function (Node *child, int64_t index) {
 		: 0;
 	Buf buf = buf_new();
 	put(&buf, "{");
-	put(&buf, (child->types || child->state) ? "p64 rbp=new_to_get(0,8);" : "static i64 rbp[4];");
+	put(&buf, (child->types || child->state) ? "p64 rbp=new_to_get(0,8);blk_kind_set(rbp,KIND_FUN);" : "static i64 rbp[4];");
 	put(&buf, "fun_to_set(rbp,&fun");
 	put_i64(&buf, index);
 	put(&buf, ");len_to_set(rbp,");
@@ -1855,7 +1855,7 @@ static Text *compile_children_allocate (int64_t value, Node *child, int64_t inde
 					put(&buf, ",&rsp);");
 				} else {
 					if (index) put(&buf, ";p64 rsp;p64 rbp=arr_lit_new(rdi,&rsp);");
-					else put(&buf, ";p64 rbp=new_to_get(0,8);p64 rsp=0;");
+					else put(&buf, ";p64 rbp=new_to_get(0,8);blk_kind_set(rbp,KIND_ARR);p64 rsp=0;");
 				}
 			}
 			put(&buf, "len_to_set(rbp,rdi);env_to_set(rbp,art);p64 art=rbp;");
@@ -1872,7 +1872,7 @@ static Text *compile_children_allocate (int64_t value, Node *child, int64_t inde
 				put(&buf, "]={0};p64 rbp=_dpo;p64 rsp=_dpm;mem_to_set(rbp,rsp);");
 			} else {
 				if (index) put(&buf, ";p64 rsp;p64 rbp=arr_lit_new(rdi,&rsp);");
-				else put(&buf, ";p64 rbp=new_to_get(0,8);p64 rsp=0;");
+				else put(&buf, ";p64 rbp=new_to_get(0,8);blk_kind_set(rbp,KIND_ARR);p64 rsp=0;");
 			}
 			put(&buf, "len_to_set(rbp,rdi);");
 			return finish(&buf);
@@ -4314,7 +4314,7 @@ static Text *lf_value (Node *n, Node *frame) {
 			put_i64(&buf, t);
 			put(&buf, ",p64);_sm=mem_to_get(_sb,p64);if(_sm&&");
 			put_i64(&buf, at);
-			put(&buf, "<len_to_get(_sb,i64))_sk=_sm[_sm[-2]/16+");
+			put(&buf, "<len_to_get(_sb,i64))_sk=_sm[(_sm[-2]&GC_SIZE_MASK)/16+");
 			put_i64(&buf, at);
 			put(&buf, "];}if(_sm&&key_raw(_sk)==str_to_any(_s");
 			put_i64(&buf, string_slot(flt_field_key(n)->child.str));
@@ -4694,7 +4694,7 @@ static Text *lf_statement (Node *n, Node *frame) {
 			put_i64(&buf, t);
 			put(&buf, ",p64);p64 _sm=mem_to_get(_sb,p64);if(_sm&&");
 			put_i64(&buf, at);
-			put(&buf, "<len_to_get(_sb,i64)&&_sm[_sm[-2]/16+");
+			put(&buf, "<len_to_get(_sb,i64)&&_sm[(_sm[-2]&GC_SIZE_MASK)/16+");
 			put_i64(&buf, at);
 			put(&buf, "]==str_to_any(_s");
 			put_i64(&buf, string_slot(flt_field_key(lhs)->child.str));
@@ -8709,7 +8709,7 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 			put_text(&buf, compile_dispatch(0, lhs, frame, stack, index));
 			put(&buf, "i64 _so=rax;p64 _sm=0;i64 _sk=0;if(any_is_sub(_so)){p64 _sb=any_to_val(_so,p64);_sm=mem_to_get(_sb,p64);if(_sm&&");
 			put_i64(&buf, at);
-			put(&buf, "<len_to_get(_sb,i64))_sk=_sm[_sm[-2]/16+");
+			put(&buf, "<len_to_get(_sb,i64))_sk=_sm[(_sm[-2]&GC_SIZE_MASK)/16+");
 			put_i64(&buf, at);
 			put(&buf, "];}if(_sm&&key_raw(_sk)==str_to_any(_s");
 			put_i64(&buf, string_slot(rhs->child.str));
@@ -8775,7 +8775,7 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 			put_i64(&buf, t);
 			put(&buf, ",p64);_sm=mem_to_get(_sb,p64);if(_sm&&");
 			put_i64(&buf, at);
-			put(&buf, "<len_to_get(_sb,i64)&&_sm[_sm[-2]/16+");
+			put(&buf, "<len_to_get(_sb,i64)&&_sm[(_sm[-2]&GC_SIZE_MASK)/16+");
 			put_i64(&buf, at);
 			put(&buf, "]==str_to_any(_s");
 			put_i64(&buf, string_slot(key->child.str));

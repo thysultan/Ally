@@ -53,16 +53,18 @@ p64 ars_end = 0;
 typedef struct { p08 start, end; } heap_hole;
 // fresh: past it, the chunk has never been handed out and is still zero from mmap. starts, marks,
 // olds, and ages: a bit per 16 bytes, at a block's payload; summary: a bit per word of starts that has
-// any, built by each collection. dirty: a bit per page written since the page was protected. A large
-// chunk holds one block and marks it in its header. young means the chunk received allocation since
-// the last collection, so a minor collection has to sweep it. live is the bytes kept by the last sweep.
+// any, built by each collection. dirty: a bit per page written since the page was protected. seen: a
+// bit per old block that a minor collection has to scan, set when a protected page faults or when a
+// page is left writable. A large chunk holds one block and marks it in its header. young means the
+// chunk received allocation since the last collection, so a minor collection has to sweep it. live is
+// the bytes kept by the last sweep.
 typedef struct {
 	p08 start, end, fresh;
-	u64 *starts, *marks, *olds, *ages, *summary, *dirty, *sticky;
-	u08 *tally;
+	u64 *starts, *marks, *olds, *ages, *summary, *dirty, *sticky, *seen;
+	u08 *tally, *held;
 	heap_hole *holes;
 	i64 pages, live, holes_n, holes_cap;
-	int large, old, young, aged, ro;
+	int large, old, young, aged, ro, remembered;
 } heap_chunk_t;
 static heap_chunk_t *heap_chunks = 0;
 static i64 heap_count = 0;
@@ -85,6 +87,7 @@ static i64 gc_granted = 0, gc_threshold = GC_FLOOR, gc_since_major = 0, gc_major
 static int gc_stress = -1, gc_minor = 0, gc_barrier = 0, gc_force_major = 0;
 static i64 gc_promoted = 0;
 static i64 gc_pagesz = 0;
+static int gc_pshift = 0;
 // Mark live heap blocks and sweep the rest; runs when granted bytes pass the threshold.
 static void gc_collect (void);
 // Marks promises, queued reactions, fetch jobs, and an unhandled rejection so collection keeps them.
@@ -107,10 +110,14 @@ static void gc_unprotect_all (void);
 static void gc_protect_old (void);
 static void gc_restrict_spans (void);
 static void gc_pages_mark (u08 *mix, i64 pages, p08 start, p08 lo, p08 hi);
+static void gc_remember_page (heap_chunk_t *c, i64 page);
 
 // Allocates a zeroed heap chunk of bytes; large chunks hold one block and skip the starts bitmap.
 static i64 heap_chunk (i64 bytes, int large) {
-	if (!gc_pagesz) gc_pagesz = sysconf(_SC_PAGESIZE);
+	if (!gc_pagesz) {
+		gc_pagesz = sysconf(_SC_PAGESIZE);
+		while ((1LL << gc_pshift) < gc_pagesz) gc_pshift++;
+	}
 	i64 map = (bytes + gc_pagesz - 1) & ~(gc_pagesz - 1);
 	p08 start = mmap(0, (size_t)map, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
 	if (start == MAP_FAILED) ally_fail("out of memory");
@@ -118,7 +125,7 @@ static i64 heap_chunk (i64 bytes, int large) {
 		heap_chunks = realloc(heap_chunks, (heap_count ? heap_count * 2 : 1) * sizeof *heap_chunks);
 		if (!heap_chunks) ally_fail("out of memory");
 	}
-	heap_chunk_t c = {start, start + map, large ? start + map : start, 0, 0, 0, 0, 0, 0, 0, 0, 0, map / gc_pagesz, 0, -1, 0, large, 0, 1, 0, 0};
+	heap_chunk_t c = {start, start + map, large ? start + map : start, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, map / gc_pagesz, 0, -1, 0, large, 0, 1, 0, 0, 0};
 	if (!large) {
 		size_t words = (size_t)(map >> 10), summary = (words + 63) / 64;
 		c.starts = calloc(words * 4 + summary, sizeof(u64));
@@ -142,8 +149,27 @@ static void heap_drop (heap_chunk_t *c) {
 	free(c->starts);
 	free(c->dirty);
 	free(c->sticky);
+	free(c->seen);
 	free(c->tally);
+	free(c->held);
 	free(c->holes);
+}
+
+// Records that pages overlapping lo..hi hold a live young block (1) or a live old block (2).
+static void gc_held_mark (heap_chunk_t *c, p08 lo, p08 hi, u08 flag) {
+	if (!c->held || hi <= lo) return;
+	i64 a = (i64)(lo - c->start) >> gc_pshift, b = (i64)(hi - 1 - c->start) >> gc_pshift;
+	if (a < 0) a = 0;
+	if (b >= c->pages) b = c->pages - 1;
+	for (; a <= b; a++) c->held[a] |= flag;
+}
+
+// Clears the live-page map sweep rebuilds for this chunk.
+static void gc_held_reset (heap_chunk_t *c) {
+	if (!c->held) {
+		c->held = calloc((size_t)c->pages, 1);
+		if (!c->held) ally_fail("out of memory");
+	} else memset(c->held, 0, (size_t)c->pages);
 }
 
 // the bit of the 16 bytes at p in a chunk's bitmap
@@ -240,18 +266,32 @@ p08 heap_alloc_slow (i64 need) {
 static i64 heap_size (const void *p) {
 	static i64 last = 0;
 	if (!p) return 0;
-	if (last < heap_count && (p08)p > heap_chunks[last].start && (p08)p < heap_chunks[last].end) return ((p64)p)[-2] & ~15LL;
+	if (last < heap_count && (p08)p > heap_chunks[last].start && (p08)p < heap_chunks[last].end) return blk_size(p);
 	for (i64 i = heap_count - 1; i >= 0; i--) {
 		if ((p08)p > heap_chunks[i].start && (p08)p < heap_chunks[i].end) {
 			last = i;
-			return ((p64)p)[-2] & ~15LL;
+			return blk_size(p);
 		}
 	}
 	return 0;
 }
 
 // Key slots of an object memory block sit just past the value slots; null mem stays null.
-static p64 sub_keys (p64 mem) { return mem ? mem + mem[-2] / 16 : mem; }
+static p64 sub_keys (p64 mem) { return mem ? mem + blk_size(mem) / 16 : mem; }
+
+// Kind of an array and, when its slots live in their own block, of that block.
+static void arr_kind (p64 obj) {
+	if (!heap_size(obj)) return;
+	p64 mem = mem_to_get(obj, p64);
+	int own = mem && mem != obj + 6 && heap_size(mem);
+	if (arr_is_raw(obj)) {
+		blk_kind_set(obj, own ? KIND_ARR : KIND_RARR);
+		if (own) blk_kind_set(mem, arr_is_f64(obj) ? KIND_RAWF : KIND_RAWI);
+	} else {
+		blk_kind_set(obj, KIND_ARR);
+		if (own) blk_kind_set(mem, KIND_VALS);
+	}
+}
 
 // an array of raw f64s or integers goes back to holding values
 void arr_plain (p64 obj) {
@@ -262,6 +302,7 @@ void arr_plain (p64 obj) {
 	else for (i64 i = 0; i < n; i++) mem[i] = cof_to_dec(mem[i]);
 	len_to_set(obj, n);
 	obj[0] = 0;
+	arr_kind(obj);
 }
 
 // the object of a value, for code that reads an array's length or elements
@@ -288,6 +329,7 @@ p64 frame_to_heap (p64 frame) {
 	p64 mem = mem_to_get(frame, p64);
 	p64 moved = 0;
 	p64 obj = mem ? sub_cap_new(n, sub_cap(frame), &moved) : new_to_get(4, sizeof(i64));
+	if (!mem) blk_kind_set(obj, KIND_FUN);
 	obj[0] = frame[0];
 	len_to_set(obj, n);
 	fun_to_set(obj, fun_to_get(frame, i64));
@@ -374,9 +416,10 @@ static i64 mkstr (const c32 *chars, i64 len) {
 	i64 bytes = (len + 1) * (i64)sizeof(c32);
 	p64 mem;
 	p64 obj = boxed_new(bytes, &mem, 0);
+	blk_kind_set(obj, KIND_STR);
 	s32 chars_at = (s32)mem;
 	if (len) memcpy(chars_at, chars, (size_t)len * sizeof(c32));
-	i64 slot = mem[-2];
+	i64 slot = blk_size(mem);
 	if (__builtin_expect((p08)obj - 16 < heap_dirty, 0)) memset(chars_at + len, 0, (size_t)(slot - len * (i64)sizeof(c32)));
 	else chars_at[len] = 0;
 	mem[-1] = len * (i64)sizeof(c32);
@@ -390,6 +433,7 @@ static i64 mkcstr (const char *s) {
 	i64 len = (i64)strlen(s);
 	p64 raw;
 	p64 obj = boxed_new((len + 1) * (i64)sizeof(c32), &raw, 1);
+	blk_kind_set(obj, KIND_STR);
 	s32 mem = (s32)raw;
 	for (i64 i = 0; i < len; i++) mem[i] = (c32)(unsigned char)s[i];
 	mem[len] = 0;
@@ -1720,6 +1764,7 @@ static i64 str_cat (i64 a, i64 b) {
 		if (cap < 16) cap = 16;
 		p64 raw;
 		p64 grown = boxed_new(cap * (i64)sizeof(c32), &raw, 0);
+		blk_kind_set(grown, KIND_STR);
 		mem = (s32)raw;
 		if (an) memcpy(mem, am, (size_t)an * sizeof(c32));
 		if (bn == 1) mem[an] = *bm;
@@ -1735,6 +1780,7 @@ static i64 str_cat (i64 a, i64 b) {
 	mem[total] = 0;
 	((p64)mem)[-1] = total * (i64)sizeof(c32);
 	p64 obj = new_to_get(4, sizeof(i64));
+	blk_kind_set(obj, KIND_STR);
 	len_to_set(obj, total);
 	mem_to_set(obj, mem);
 	fun_to_set(obj, &fun_of_str);
@@ -1966,6 +2012,7 @@ static p64 rex_data (i64 v) {
 p64 any_to_box (i64 v, i64 kind) {
 	p64 mem;
 	p64 obj = boxed_new((i64)sizeof(i64), &mem, 1);
+	blk_kind_set(obj, KIND_ARR);
 	mem[0] = v;
 	len_to_set(obj, 1);
 	fun_to_set(obj, kind == IS_STR ? (i64)&fun_of_str : (i64)&fun_of_num);
@@ -2229,6 +2276,7 @@ void any_to_ext (p64 sub, i64 sup_val) {
 	if (!add) return;
 	i64 total = n + add;
 	p64 nmem = new_to_get(total * 2, sizeof(i64)), nkeys = sub_keys(nmem);
+	blk_kind_set(nmem, KIND_VALS);
 	nmem[-1] = 1;
 	for (i64 i = 0; i < n; i++) {
 		nmem[i] = sub_val(smem, i);
@@ -2291,6 +2339,7 @@ static p64 obj_index (p64 mem, i64 n) {
 		i64 slots = 16;
 		while (slots < n * 4) slots *= 2;
 		idx = new_to_get(3 + OBJ_ZEROS + slots, sizeof(i64));
+		blk_kind_set(idx, KIND_IDX);
 		idx[1] = slots - 1;
 		mem[-1] = (i64)idx | sub_closed(mem);
 	}
@@ -2357,6 +2406,7 @@ static void obj_reserve (p64 obj, i64 cap) {
 	i64 n = len_to_get(obj, i64);
 	p64 mem = mem_to_get(obj, p64);
 	p64 grown = new_to_get(cap * 2, sizeof(i64)), keys = sub_keys(mem), gkeys = sub_keys(grown);
+	blk_kind_set(grown, KIND_VALS);
 	for (i64 i = 0; i < n; i++) {
 		grown[i] = mem[i];
 		gkeys[i] = keys[i];
@@ -2485,6 +2535,7 @@ static i64 sub_shape (p64 obj) {
 		if (s[0] == n && (n == 0 || memcmp(s + 1, keys, (size_t)n * sizeof(i64)) == 0)) return obj[0] = (i64)s | 1;
 	}
 	p64 shape = new_to_get(n + 1, sizeof(i64));
+	blk_kind_set(shape, KIND_SHAPE);
 	shape[0] = n;
 	for (i64 i = 0; i < n; i++) shape[i + 1] = keys[i];
 	shape_insert(shape);
@@ -2536,13 +2587,19 @@ i64 fast_link_fill (i64 v, i64 key, p64 site) {
 // shifted left 12, or tagged in bit 0 like a shape) keeps that block. Free runs become the spans the
 // bump pointer moves through next
 static heap_chunk_t **gc_sorted;
-static heap_chunk_t *gc_hint;
+static heap_chunk_t *gc_hint, *gc_seen_chunk;
 static p08 gc_lo, gc_hi;
+static p64 gc_seen;
+static u64 gc_seen_end;
 static p64 *gc_stack;
 static i64 gc_sp, gc_cap, gc_live;
 
 // the block p points into, or 0, with its chunk in *in
 static p64 gc_block (u64 p, heap_chunk_t **in) {
+	if (gc_seen && p >= (u64)gc_seen && p <= gc_seen_end) {
+		*in = gc_seen_chunk;
+		return gc_seen;
+	}
 	if (p < (u64)gc_lo || p >= (u64)gc_hi) return 0;
 	heap_chunk_t *c = 0;
 	if (gc_hint && p >= (u64)gc_hint->start && p < (u64)gc_hint->end) c = gc_hint;
@@ -2564,27 +2621,35 @@ static p64 gc_block (u64 p, heap_chunk_t **in) {
 	} else {
 		if (p >= (u64)c->fresh) return 0;
 		u64 i = (p - (u64)c->start) >> 4;
-		i64 w = (i64)(i >> 6);
-		u64 bits = c->starts[w] & (~0ULL >> (63 - (i & 63)));
-		if (!bits) {
-			/* the nearest earlier word with a block start, found through the summary */
-			i64 k = w - 1;
-			for (;;) {
-				if (k < 0) return 0;
-				u64 sb = c->summary[k >> 6] & (~0ULL >> (63 - (k & 63)));
-				if (sb) {
-					k = (k & ~63LL) + 63 - __builtin_clzll(sb);
-					break;
+		/* Most heap references name the block payload, so a set starts bit ends the lookup. */
+		if (!(p & 15) && (c->starts[i >> 6] & (1ULL << (i & 63)))) {
+			b = (p64)p;
+		} else {
+			i64 w = (i64)(i >> 6);
+			u64 bits = c->starts[w] & (~0ULL >> (63 - (i & 63)));
+			if (!bits) {
+				/* the nearest earlier word with a block start, found through the summary */
+				i64 k = w - 1;
+				for (;;) {
+					if (k < 0) return 0;
+					u64 sb = c->summary[k >> 6] & (~0ULL >> (63 - (k & 63)));
+					if (sb) {
+						k = (k & ~63LL) + 63 - __builtin_clzll(sb);
+						break;
+					}
+					k = (k & ~63LL) - 1;
 				}
-				k = (k & ~63LL) - 1;
+				w = k;
+				bits = c->starts[w];
 			}
-			w = k;
-			bits = c->starts[w];
+			b = (p64)(c->start + ((u64)w * 64 + 63 - (u64)__builtin_clzll(bits)) * 16);
 		}
-		b = (p64)(c->start + ((u64)w * 64 + 63 - (u64)__builtin_clzll(bits)) * 16);
 	}
 	i64 h = b[-2];
-	if ((h & GC_FREE) || p < (u64)b || p > (u64)b + (u64)(h & ~15LL)) return 0;
+	if ((h & GC_FREE) || p < (u64)b || p > (u64)b + (u64)(h & GC_SIZE_MASK)) return 0;
+	gc_seen = b;
+	gc_seen_end = (u64)b + (u64)(h & GC_SIZE_MASK);
+	gc_seen_chunk = c;
 	*in = c;
 	return b;
 }
@@ -2593,6 +2658,7 @@ static p64 gc_block (u64 p, heap_chunk_t **in) {
 // blocks unmarked: they stay live until the next major collection, and their pages are scanned only
 // when a write may have stored a young pointer in them
 static void gc_push (u64 p) {
+	if (gc_seen && p >= (u64)gc_seen && p <= gc_seen_end) return;
 	heap_chunk_t *c;
 	p64 b = gc_block(p, &c);
 	if (!b) return;
@@ -2619,9 +2685,23 @@ static void gc_push (u64 p) {
 // a word as a raw pointer (4-byte aligned, as heap pointers are), a nan-boxed value (exponent byte
 // 0x80) or a pointer tagged in bit 0
 static inline void gc_mark (i64 w) {
-	if (!(w & 3) && gc_in(w)) gc_push((u64)w);
-	if ((w & 0xFF) == 0x80 && gc_in(w >> 12)) gc_push((u64)(w >> 12));
-	if ((w & 3) == 1 && gc_in(w & ~1LL)) gc_push((u64)w & ~1ULL);
+	if ((w & 0xFF) == 0x80) {
+		/* A raw pointer can end in 0x80, so the word is still tried as an address.
+		   Nil and booleans carry no heap payload. Other nan tags do. */
+		if (gc_in(w)) gc_push((u64)w);
+		i64 tag = w & 0xFFF;
+		if (tag != IS_NIL && tag != IS_VAR) {
+			i64 p = w >> 12;
+			if (gc_in(p)) gc_push((u64)p);
+		}
+		return;
+	}
+	if (!(w & 3)) {
+		if (gc_in(w)) gc_push((u64)w);
+	} else if ((w & 3) == 1) {
+		i64 p = w & ~1LL;
+		if (gc_in(p)) gc_push((u64)p);
+	}
 }
 
 // Marks every aligned word in lo..hi that looks like a heap pointer.
@@ -2682,14 +2762,56 @@ static void gc_scan_data (void) {
 	}
 }
 
-// traces the blocks marked so far: their payloads and header word [-1], which can hold an object's index
-static __attribute__((noinline)) void gc_drain (void) {
-	while (gc_sp) {
-		p64 b = gc_stack[--gc_sp];
-		i64 n = (b[-2] & ~15LL) / 8;
+// traces one heap block by its kind tag. Roots stay conservative; an untagged block is still scanned word by word.
+static void gc_trace (p64 b) {
+	i64 n = blk_size(b) / 8, kind = blk_kind(b), i;
+	switch (kind) {
+	case KIND_CHARS:
+	case KIND_RAWF:
+	case KIND_RAWI:
+	case KIND_IDX:
+	case KIND_FLTBOX:
+		return;
+	case KIND_SHAPE:
+		for (i = 1; i < n; i++) gc_mark(b[i]);
+		return;
+	case KIND_STR:
+	case KIND_RARR:
 		gc_mark(b[-1] & ~1LL);
-		for (i64 i = 0; i < n; i++) gc_mark(b[i]);
+		for (i = 0; i < n && i < 4; i++) gc_mark(b[i]);
+		return;
+	case KIND_ARR:
+	case KIND_SUB:
+	case KIND_FUN:
+		gc_mark(b[-1] & ~1LL);
+		/* Inline slots live in this block, which is already marked. */
+		if (kind != KIND_FUN && n >= 6 && (p64)b[1] == b + 6) {
+			gc_mark(b[0]);
+			gc_mark(b[2]);
+			gc_mark(b[3]);
+			gc_mark(b[5] & ~1LL);
+			for (i = 6; i < n; i++) gc_mark(b[i]);
+		} else {
+			for (i = 0; i < n && i < 4; i++) gc_mark(b[i]);
+			if (kind == KIND_FUN && n > 4) {
+				for (i = 4; i < n; i++) gc_mark(b[i]);
+			}
+		}
+		return;
+	case KIND_VALS:
+		gc_mark(b[-1] & ~1LL);
+		for (i = 0; i < n; i++) gc_mark(b[i]);
+		return;
+	default:
+		gc_mark(b[-1] & ~1LL);
+		for (i = 0; i < n; i++) gc_mark(b[i]);
+		return;
 	}
+}
+
+// traces the blocks marked so far
+static __attribute__((noinline)) void gc_drain (void) {
+	while (gc_sp) gc_trace(gc_stack[--gc_sp]);
 }
 
 // qsort compare: chunks by start address.
@@ -2766,7 +2888,7 @@ static void gc_stick (heap_chunk_t *c, p08 lo, p08 hi) {
 		if (!c->sticky) ally_fail("out of memory");
 	}
 	if (hi <= lo) return;
-	i64 a = (i64)(lo - c->start) / gc_pagesz, b = (i64)(hi - 1 - c->start) / gc_pagesz;
+	i64 a = (i64)(lo - c->start) >> gc_pshift, b = (i64)(hi - 1 - c->start) >> gc_pshift;
 	if (a < 0) a = 0;
 	if (b >= c->pages) b = c->pages - 1;
 	for (; a <= b; a++) c->sticky[a >> 6] |= 1ULL << (a & 63);
@@ -2782,7 +2904,7 @@ static int gc_tenure (heap_chunk_t *c, p64 b) {
 		return 1;
 	}
 	gc_promote(c, b);
-	p08 lo = (p08)b - 16, hi = (p08)b + (b[-2] & ~15LL);
+	p08 lo = (p08)b - 16, hi = (p08)b + blk_size(b);
 	gc_stick(c, lo, hi);
 	return 0;
 }
@@ -2824,6 +2946,8 @@ static __attribute__((noinline)) void gc_sweep (void) {
 			b[-2] &= ~GC_MARK;
 			c.young = gc_tenure(&c, b);
 			c.old = (b[-2] & GC_OLD) != 0;
+			gc_held_reset(&c);
+			gc_held_mark(&c, c.start, c.end, c.old ? 2 : 1);
 			c.live = c.end - c.start;
 			gc_live += c.live;
 			heap_chunks[kept++] = c;
@@ -2840,7 +2964,7 @@ static __attribute__((noinline)) void gc_sweep (void) {
 					for (u64 bits = c.starts[w]; bits; bits &= bits - 1) {
 						p64 b = (p64)(c.start + (w * 64 + (u64)__builtin_ctzll(bits)) * 16);
 						if (!(b[-2] & GC_FREE)) continue;
-						gc_add_span((p08)b - 16, (p08)b + (b[-2] & ~15LL), kept);
+						gc_add_span((p08)b - 16, (p08)b + blk_size(b), kept);
 					}
 				}
 			}
@@ -2856,6 +2980,7 @@ static __attribute__((noinline)) void gc_sweep (void) {
 		i64 live = 0;
 		u64 words = (u64)(c.fresh - c.start + 1023) >> 10;
 		i64 span_from = span_count;
+		gc_held_reset(&c);
 		for (u64 w = 0; w < words; w++) {
 			u64 bits = gc_minor ? (c.marks[w] | c.olds[w]) : c.marks[w];
 			for (; bits; bits &= bits - 1) {
@@ -2866,13 +2991,34 @@ static __attribute__((noinline)) void gc_sweep (void) {
 				int old = (c.olds[w] & (1ULL << (bi & 63))) != 0;
 				if (!marked && !(gc_minor && old)) continue;
 				if ((p08)b - 16 > prev) gc_free(&c, prev, (p08)b - 16, kept);
-				prev = (p08)b + (b[-2] & ~15LL);
+				prev = (p08)b + blk_size(b);
 				live += prev - ((p08)b - 16);
-				if (old) any_old = 1;
-				else if (gc_tenure(&c, b)) any_young = 1;
-				else any_old = 1;
+				/* The old bit was read above, so tenure does not look it up again.
+				   Stress still promotes on the first survival. */
+				if (old) {
+					any_old = 1;
+				} else if (!gc_stress && c.tally[bi] + 1 < GC_TENURE) {
+					if (c.tally[bi] < 255) c.tally[bi]++;
+					c.ages[bi >> 6] |= 1ULL << (bi & 63);
+					any_young = 1;
+				} else {
+					c.olds[bi >> 6] |= 1ULL << (bi & 63);
+					c.ages[bi >> 6] &= ~(1ULL << (bi & 63));
+					c.tally[bi] = 0;
+					gc_stick(&c, (p08)b - 16, prev);
+					any_old = 1;
+					old = 1;
+				}
+				{
+					p08 lo = (p08)b - 16;
+					i64 pa = (i64)(lo - c.start) >> gc_pshift, pb = (i64)(prev - 1 - c.start) >> gc_pshift;
+					u08 flag = old ? 2 : 1;
+					if (pa < 0) pa = 0;
+					if (pb >= c.pages) pb = c.pages - 1;
+					if (pa == pb) c.held[pa] |= flag;
+					else for (; pa <= pb; pa++) c.held[pa] |= flag;
+				}
 			}
-			c.marks[w] = 0;
 		}
 		if (prev < c.end) gc_free(&c, prev, c.end, kept);
 		c.old = any_old;
@@ -2908,32 +3054,35 @@ static void gc_restrict_spans (void) {
 		}
 		u08 *oldp = masks[sp.chunk];
 		if (!oldp) {
-			oldp = calloc((size_t)c->pages, 1);
-			if (!oldp) ally_fail("out of memory");
-			u64 words = (u64)(c->fresh - c->start + 1023) >> 10;
-			for (u64 w = 0; w < words; w++) {
-				for (u64 bits = c->olds[w]; bits; bits &= bits - 1) {
-					p64 b = (p64)(c->start + (w * 64 + (u64)__builtin_ctzll(bits)) * 16);
-					if (b[-2] & GC_FREE) continue;
-					gc_pages_mark(oldp, c->pages, c->start, (p08)b - 16, (p08)b + (b[-2] & ~15LL));
+			if (c->held) oldp = c->held;
+			else {
+				oldp = calloc((size_t)c->pages, 1);
+				if (!oldp) ally_fail("out of memory");
+				u64 words = (u64)(c->fresh - c->start + 1023) >> 10;
+				for (u64 w = 0; w < words; w++) {
+					for (u64 bits = c->olds[w]; bits; bits &= bits - 1) {
+						p64 b = (p64)(c->start + (w * 64 + (u64)__builtin_ctzll(bits)) * 16);
+						if (b[-2] & GC_FREE) continue;
+						gc_pages_mark(oldp, c->pages, c->start, (p08)b - 16, (p08)b + blk_size(b));
+					}
 				}
+				masks[sp.chunk] = oldp;
 			}
-			masks[sp.chunk] = oldp;
 		}
 		p08 at = sp.start;
 		while (at < sp.end) {
-			i64 page = (i64)(at - c->start) / gc_pagesz;
+			i64 page = (i64)(at - c->start) >> gc_pshift;
 			p08 page_end = c->start + (page + 1) * gc_pagesz;
 			if (page_end > sp.end) page_end = sp.end;
-			if (!(page >= 0 && page < c->pages && !oldp[page])) {
+			if (!(page >= 0 && page < c->pages && !(c->held ? (oldp[page] & 2) : oldp[page]))) {
 				at = page_end;
 				continue;
 			}
 			p08 run = at;
 			at = page_end;
 			while (at < sp.end) {
-				i64 next = (i64)(at - c->start) / gc_pagesz;
-				if (next < 0 || next >= c->pages || oldp[next]) break;
+				i64 next = (i64)(at - c->start) >> gc_pshift;
+				if (next < 0 || next >= c->pages || (c->held ? (oldp[next] & 2) : oldp[next])) break;
 				at += gc_pagesz;
 				if (at > sp.end) at = sp.end;
 			}
@@ -2943,7 +3092,7 @@ static void gc_restrict_spans (void) {
 		}
 	}
 	span_count = kept;
-	for (i64 i = 0; i < heap_count; i++) free(masks[i]);
+	for (i64 i = 0; i < heap_count; i++) if (masks[i] && masks[i] != heap_chunks[i].held) free(masks[i]);
 	free(masks);
 	free(src);
 }
@@ -2968,7 +3117,7 @@ static __attribute__((noinline)) void gc_unprotect_all (void) {
 // Marks pages overlapping lo..hi.
 static void gc_pages_mark (u08 *mix, i64 pages, p08 start, p08 lo, p08 hi) {
 	if (hi <= lo) return;
-	i64 a = (i64)(lo - start) / gc_pagesz, b = (i64)(hi - 1 - start) / gc_pagesz;
+	i64 a = (i64)(lo - start) >> gc_pshift, b = (i64)(hi - 1 - start) >> gc_pshift;
 	if (a < 0) a = 0;
 	if (b >= pages) b = pages - 1;
 	for (; a <= b; a++) mix[a] = 1;
@@ -2987,24 +3136,37 @@ static __attribute__((noinline)) void gc_protect_old (void) {
 			c->dirty = calloc((size_t)words, sizeof(u64));
 			if (!c->dirty) ally_fail("out of memory");
 		} else memset(c->dirty, 0, (size_t)words * sizeof(u64));
+		c->remembered = 0;
+		if (!c->large) {
+			size_t seen_words = (size_t)((c->end - c->start) >> 10);
+			if (!c->seen) {
+				c->seen = calloc(seen_words, sizeof(u64));
+				if (!c->seen) ally_fail("out of memory");
+			} else memset(c->seen, 0, seen_words * sizeof(u64));
+		}
 		if (c->large) {
 			int sticky = 0;
 			if (c->sticky) for (i64 p = 0; p < words; p++) if (c->sticky[p]) sticky = 1;
 			if (sticky) {
 				memset(c->dirty, 0xff, (size_t)words * sizeof(u64));
 				memset(c->sticky, 0, (size_t)words * sizeof(u64));
+				c->remembered = 1;
 			} else if (mprotect(c->start, (size_t)(c->end - c->start), PROT_READ) == 0) c->ro = 1;
 			continue;
 		}
 		u08 *mix = calloc((size_t)c->pages, 1);
 		if (!mix) ally_fail("out of memory");
 		if (c->young) {
-			u64 nwords = (u64)(c->fresh - c->start + 1023) >> 10;
-			for (u64 w = 0; w < nwords; w++) {
-				for (u64 bits = c->starts[w]; bits; bits &= bits - 1) {
-					p64 b = (p64)(c->start + (w * 64 + (u64)__builtin_ctzll(bits)) * 16);
-					p08 lo = (p08)b - 16, hi = (p08)b + (b[-2] & ~15LL);
-					if (!(b[-2] & GC_FREE) && !gc_is_old(c, b)) gc_pages_mark(mix, c->pages, c->start, lo, hi);
+			if (c->held) {
+				for (i64 p = 0; p < c->pages; p++) if (c->held[p] & 1) mix[p] = 1;
+			} else {
+				u64 nwords = (u64)(c->fresh - c->start + 1023) >> 10;
+				for (u64 w = 0; w < nwords; w++) {
+					for (u64 bits = c->starts[w]; bits; bits &= bits - 1) {
+						p64 b = (p64)(c->start + (w * 64 + (u64)__builtin_ctzll(bits)) * 16);
+						p08 lo = (p08)b - 16, hi = (p08)b + blk_size(b);
+						if (!(b[-2] & GC_FREE) && !gc_is_old(c, b)) gc_pages_mark(mix, c->pages, c->start, lo, hi);
+					}
 				}
 			}
 		}
@@ -3027,18 +3189,77 @@ static __attribute__((noinline)) void gc_protect_old (void) {
 		}
 		if (c->sticky) memset(c->sticky, 0, (size_t)words * sizeof(u64));
 		free(mix);
+		/* Writable pages with no old block need no remembered scan. Span pages are often dirty
+		   and hold only free space, so the old-page map keeps this walk off those pages. */
+		for (i64 p = 0; p < c->pages; p++)
+			if ((c->dirty[p >> 6] & (1ULL << (p & 63))) && (!c->held || (c->held[p] & 2)))
+				gc_remember_page(c, p);
 	}
 }
 
-// Write-barrier fault: a store into an old chunk dirties that page and makes it writable again.
+// Nearest block payload at or before slot, or 0. Uses the starts bitmap only: the summary is rebuilt
+// at collection, and a fault can arrive while the mutator is running.
+static p64 gc_payload_before (heap_chunk_t *c, u64 slot) {
+	i64 w = (i64)(slot >> 6);
+	u64 n = slot & 63, bits;
+	if (!c->starts || w >= (i64)((c->end - c->start) >> 10)) return 0;
+	bits = c->starts[w] & (n == 63 ? ~0ULL : (1ULL << (n + 1)) - 1);
+	while (!bits) {
+		if (w == 0) return 0;
+		bits = c->starts[--w];
+	}
+	return (p64)(c->start + ((u64)w * 64 + 63 - (u64)__builtin_clzll(bits)) * 16);
+}
+
+// Records old block b when a minor collection will have to scan it.
+static void gc_remember_old (heap_chunk_t *c, p64 b) {
+	u64 i;
+	if (!b || !c->seen || !c->olds || (b[-2] & GC_FREE)) return;
+	i = heap_bit(c, b);
+	if (c->olds[i >> 6] & (1ULL << (i & 63))) c->seen[i >> 6] |= 1ULL << (i & 63);
+}
+
+// Records every old block that overlaps this page. Later stores to the page do not fault, so the
+// first fault, and every page left writable, has to note all of those blocks.
+static void gc_remember_page (heap_chunk_t *c, i64 page) {
+	p08 page_lo, page_hi, limit;
+	u64 first, slot;
+	p64 prev;
+	if (page < 0 || page >= c->pages) return;
+	if (c->large) {
+		c->remembered = 1;
+		return;
+	}
+	if (!c->seen || !c->starts || !c->olds) return;
+	page_lo = c->start + ((i64)page << gc_pshift);
+	page_hi = page_lo + gc_pagesz;
+	if (page_lo >= c->fresh) return;
+	if (page_hi > c->end) page_hi = c->end;
+	first = (u64)(page_lo - c->start) >> 4;
+	prev = gc_payload_before(c, first);
+	if (prev && heap_bit(c, prev) < first && page_lo < (p08)prev + blk_size(prev)) gc_remember_old(c, prev);
+	/* A block whose payload starts at page_hi still has its header on this page. */
+	limit = page_hi + 16;
+	if (limit > c->fresh) limit = c->fresh;
+	for (slot = first; c->start + (slot << 4) < limit; slot++) {
+		if (c->starts[slot >> 6] & (1ULL << (slot & 63))) {
+			p64 b = (p64)(c->start + (slot << 4));
+			if ((p08)b - 16 < page_hi && (p08)b + blk_size(b) > page_lo) gc_remember_old(c, b);
+		}
+	}
+}
+
+// Write-barrier fault: a store into an old chunk dirties that page, records the old blocks on it,
+// and makes the page writable again.
 static void gc_fault (int sig, siginfo_t *info, void *ctx) {
 	(void)ctx;
 	u64 addr = (u64)info->si_addr;
 	for (i64 i = 0; i < heap_count; i++) {
 		heap_chunk_t *c = &heap_chunks[i];
 		if (addr < (u64)c->start || addr >= (u64)c->end) continue;
-		i64 page = (i64)((addr - (u64)c->start) / (u64)gc_pagesz);
+		i64 page = (i64)((addr - (u64)c->start) >> gc_pshift);
 		if (c->dirty) c->dirty[page >> 6] |= 1ULL << (page & 63);
+		gc_remember_page(c, page);
 		mprotect(c->start + page * gc_pagesz, (size_t)gc_pagesz, PROT_READ | PROT_WRITE);
 		return;
 	}
@@ -3050,7 +3271,10 @@ static void gc_fault (int sig, siginfo_t *info, void *ctx) {
 static void gc_barrier_init (void) {
 	if (gc_barrier) return;
 	gc_barrier = 1;
-	if (!gc_pagesz) gc_pagesz = sysconf(_SC_PAGESIZE);
+	if (!gc_pagesz) {
+		gc_pagesz = sysconf(_SC_PAGESIZE);
+		while ((1LL << gc_pshift) < gc_pagesz) gc_pshift++;
+	}
 	struct sigaction sa;
 	memset(&sa, 0, sizeof sa);
 	sa.sa_sigaction = gc_fault;
@@ -3060,58 +3284,32 @@ static void gc_barrier_init (void) {
 	sigaction(SIGSEGV, &sa, 0);
 }
 
-// True when any page overlapping lo..hi was written, or was left writable because it is mixed.
-static int gc_pages_dirty (heap_chunk_t *c, p08 lo, p08 hi) {
-	if (hi <= lo || !c->dirty) return 0;
-	i64 a = (i64)(lo - c->start) / gc_pagesz, b = (i64)(hi - 1 - c->start) / gc_pagesz;
-	if (a < 0) a = 0;
-	if (b >= c->pages) b = c->pages - 1;
-	for (; a <= b; a++) if (c->dirty[a >> 6] & (1ULL << (a & 63))) return 1;
-	return 0;
-}
-
 // Traces one old block. Minor collection cannot queue old blocks, so their fields are scanned here.
 static void gc_scan_block (p64 b) {
-	i64 n = (b[-2] & ~15LL) / 8;
-	gc_mark(b[-1] & ~1LL);
-	for (i64 i = 0; i < n; i++) gc_mark(b[i]);
+	gc_trace(b);
 }
 
-// True when any page overlapping lo..hi is sticky, so a block promoted on the previous collection
-// is scanned even when those pages were not written again.
-static int gc_pages_sticky (heap_chunk_t *c, p08 lo, p08 hi) {
-	if (hi <= lo || !c->sticky) return 0;
-	i64 a = (i64)(lo - c->start) / gc_pagesz, b = (i64)(hi - 1 - c->start) / gc_pagesz;
-	if (a < 0) a = 0;
-	if (b >= c->pages) b = c->pages - 1;
-	for (; a <= b; a++) if (c->sticky[a >> 6] & (1ULL << (a & 63))) return 1;
-	return 0;
-}
-
-// Scans old blocks that sit on pages written since they were protected, and pages of blocks
-// promoted by the previous collection. Young blocks on those pages are left alone: leftover words
-// in them look like pointers, and a live young block is reached from the roots or from an old block.
-// Walking the old bits keeps the scan proportional to the old blocks, not to the nursery.
+// Scans old blocks recorded since the last protection: blocks on pages that faulted, and blocks on
+// pages left writable because they are mixed or were just promoted. Young blocks stay out of this
+// scan. Leftover words in them look like pointers, and a live young block is reached from the roots
+// or from an old block.
 static __attribute__((noinline)) void gc_scan_dirty (void) {
 	for (i64 i = 0; i < heap_count; i++) {
 		heap_chunk_t *c = &heap_chunks[i];
-		if (!c->old || (!c->dirty && !c->sticky)) continue;
+		if (!c->old) continue;
 		if (c->large) {
 			p64 b = (p64)(c->start + 16);
-			int sticky = 0;
-			if (c->sticky) for (i64 p = 0; p < (c->pages + 63) / 64; p++) if (c->sticky[p]) sticky = 1;
-			if ((b[-2] & GC_OLD) && (gc_pages_dirty(c, c->start, c->end) || sticky)) gc_scan_block(b);
+			if (c->remembered && (b[-2] & GC_OLD)) gc_scan_block(b);
 			continue;
 		}
-		if (!c->olds) continue;
+		if (!c->seen) continue;
 		u64 words = (u64)(c->fresh - c->start + 1023) >> 10;
 		for (u64 w = 0; w < words; w++) {
-			for (u64 bits = c->olds[w]; bits; bits &= bits - 1) {
+			for (u64 bits = c->seen[w]; bits; bits &= bits - 1) {
 				u64 bi = w * 64 + (u64)__builtin_ctzll(bits);
 				p64 b = (p64)(c->start + bi * 16);
 				if (b[-2] & GC_FREE) continue;
-				p08 lo = (p08)b - 16, hi = (p08)b + (b[-2] & ~15LL);
-				if (gc_pages_dirty(c, lo, hi) || gc_pages_sticky(c, lo, hi)) gc_scan_block(b);
+				gc_scan_block(b);
 			}
 		}
 	}
@@ -3148,6 +3346,7 @@ static void gc_collect (void) {
 	}
 	qsort(gc_sorted, (size_t)heap_count, sizeof *gc_sorted, gc_by_start);
 	gc_hint = 0;
+	gc_seen = 0;
 	memset(pcache, 0, sizeof pcache);
 	if (debug) t1 = gc_now();
 	gc_scan_stack();
@@ -3158,14 +3357,16 @@ static void gc_collect (void) {
 	if (class_edges) gc_scan(class_edges, class_edges + class_edges_len);
 	promise_scan();
 	fiber_scan();
+	double td0 = debug ? gc_now() : 0, tdirty = 0;
 	if (gc_minor) gc_scan_dirty();
+	if (debug) tdirty = gc_now() - td0;
 	if (debug) t2 = gc_now();
 	gc_drain();
 	if (debug) t3 = gc_now();
 	gc_sweep();
 	gc_protect_old();
-	if (debug) fprintf(stderr, "gc: %s prepare %.2f roots %.2f mark %.2f sweep %.2f ms, live %lld KB, chunks %lld\n",
-		gc_minor ? "minor" : "major", t1 - t0, t2 - t1, t3 - t2, gc_now() - t3, gc_live >> 10, heap_count);
+	if (debug) fprintf(stderr, "gc: %s prepare %.2f roots %.2f dirty %.2f mark %.2f sweep %.2f ms, live %lld KB, chunks %lld\n",
+		gc_minor ? "minor" : "major", t1 - t0, t2 - t1, tdirty, t3 - t2, gc_now() - t3, gc_live >> 10, heap_count);
 	// stress collects every few grants, but no sooner than a quarter of live data, so the marking work stays linear in allocation
 	if (gc_stress) gc_threshold = gc_live / 4;
 	else {
@@ -3267,6 +3468,7 @@ int arr_int_ready (i64 v) {
 	if (arr_is_int(obj)) return 1;
 	if (arr_is_raw(obj) ? arr_raw_len(obj) : len_to_get(obj, i64)) return 0;
 	obj[0] = 3;
+	arr_kind(obj);
 	return 1;
 }
 
@@ -3515,6 +3717,7 @@ int idx_put_raw_i (i64 container, i64 i, i64 v) {
 		for (i64 k = 0; k < n; k++) grown[k] = mem[k];
 		mem_to_set(obj, grown);
 		mem = grown;
+		arr_kind(obj);
 	}
 	mem[n] = v;
 	obj[0] = (n + 1) << 2 | 3;
@@ -3549,7 +3752,7 @@ void idx_set_f64_wide (i64 index, i64 container, f64 v) {
 	i64 at = (index & 0xFF) == 0 ? index >> 8 : any_is_nan(index) ? -1 : any_to_int(index);
 	if (any_is_mem(container) && at >= 0) {
 		p64 obj = any_to_val(container, p64);
-		if (arr_is_raw(obj) ? arr_raw_len(obj) == 0 : len_to_get(obj, i64) == 0) obj[0] = 1;
+		if (arr_is_raw(obj) ? arr_raw_len(obj) == 0 : len_to_get(obj, i64) == 0) { obj[0] = 1; arr_kind(obj); }
 		i64 n = arr_raw_len(obj), i = at;
 		if (arr_is_f64(obj) && i == n) {
 			p64 mem = mem_to_get(obj, p64);
@@ -3560,6 +3763,7 @@ void idx_set_f64_wide (i64 index, i64 container, f64 v) {
 				for (i64 k = 0; k < n; k++) grown[k] = mem[k];
 				mem_to_set(obj, grown);
 				mem = grown;
+				arr_kind(obj);
 			}
 			mem[n] = f64_to_bits(v);
 			obj[0] = (n + 1) << 2 | 1;
@@ -3628,6 +3832,7 @@ i64 any_to_idx_wide (i64 index, i64 container, p64 *slot, p64 writable) {
 			if (cap < i + 1) cap = i + 1;
 			if (cap < 8) cap = 8;
 			p64 grown = new_to_get(cap, sizeof(i64));
+			blk_kind_set(grown, KIND_VALS);
 			for (i64 k = 0; k < n; k++) grown[k] = mem[k];
 			mem_to_set(obj, grown);
 			mem = grown;
@@ -3695,6 +3900,7 @@ i64 any_to_mat (i64 src, i64 unused, p64 arr_obj, p64 old_mem, i64 pos, i64 old_
 	p64 smem = mem_to_get(s, p64);
 	if (any_is_sub(src) && m) {
 		p64 vals = new_to_get(m, sizeof(i64));
+		blk_kind_set(vals, KIND_VALS);
 		for (i64 i = 0; i < m; i++) vals[i] = sub_val(smem, i);
 		smem = vals;
 	}
@@ -3706,6 +3912,7 @@ i64 any_to_mat (i64 src, i64 unused, p64 arr_obj, p64 old_mem, i64 pos, i64 old_
 	i64 new_len = old_len + m - 1;
 	if (new_len < 0) new_len = 0;
 	p64 new_mem = new_len ? new_to_get(new_len, sizeof(i64)) : 0;
+	if (new_mem) blk_kind_set(new_mem, KIND_VALS);
 	for (i64 i = 0; i < pos && i < new_len; i++) new_mem[i] = old_mem[i];
 	for (i64 i = 0; i < m; i++) new_mem[pos + i] = smem[i];
 	if (arr_obj) {
@@ -3758,6 +3965,7 @@ i64 any_to_sat (i64 src, p64 obj) {
 // object rest: a copy of src without the n given keys
 i64 any_to_rst (i64 src, p64 keys, i64 n) {
 	p64 out = new_to_get(4, sizeof(i64));
+	blk_kind_set(out, KIND_SUB);
 	len_to_set(out, 0);
 	if (any_is_sub(src)) {
 		p64 s = any_to_val(src, p64);
@@ -3890,6 +4098,7 @@ static i64 con_clear (i64 arc, p64 arv, p64 art) {
 // function object wrapping a native function
 static i64 fun_native (x64 native) {
 	p64 f = new_to_get(4, sizeof(i64));
+	blk_kind_set(f, KIND_FUN);
 	fun_to_set(f, native);
 	return fun_to_any(f);
 }
@@ -3899,7 +4108,9 @@ i64 sys_console (void) {
 	static i64 console = 0;
 	if (console) return console;
 	p64 obj = new_to_get(4, sizeof(i64));
+	blk_kind_set(obj, KIND_SUB);
 	p64 mem = new_to_get(6, sizeof(i64)), keys = sub_keys(mem);
+	blk_kind_set(mem, KIND_VALS);
 	mem[0] = fun_native(con_print);
 	mem[1] = fun_native(con_write);
 	mem[2] = fun_native(con_clear);
@@ -4063,7 +4274,9 @@ i64 mod_sys (void) {
 	static i64 module = 0;
 	if (module) return module;
 	p64 obj = new_to_get(4, sizeof(i64));
+	blk_kind_set(obj, KIND_SUB);
 	p64 mem = new_to_get(16, sizeof(i64)), keys = sub_keys(mem);
+	blk_kind_set(mem, KIND_VALS);
 	mem[0] = sys_console();
 	mem[1] = sys_args();
 	mem[2] = fun_native(&sys_read);
@@ -4090,7 +4303,9 @@ i64 mod_sys (void) {
 // an object of n native functions keyed by name
 static i64 mod_object (i64 n, const char **names, x64 *natives) {
 	p64 obj = new_to_get(4, sizeof(i64));
+	blk_kind_set(obj, KIND_SUB);
 	p64 mem = new_to_get(n * 2, sizeof(i64)), keys = sub_keys(mem);
+	blk_kind_set(mem, KIND_VALS);
 	for (i64 i = 0; i < n; i++) {
 		mem[i] = fun_native(natives[i]);
 		keys[i] = const_str(names[i]);
@@ -4426,7 +4641,9 @@ i64 mod_math (void) {
 	i64 consts = (i64)(sizeof math_constants / sizeof math_constants[0]);
 	i64 n = fns + consts;
 	p64 obj = new_to_get(4, sizeof(i64));
+	blk_kind_set(obj, KIND_SUB);
 	p64 mem = new_to_get(n * 2, sizeof(i64));
+	blk_kind_set(mem, KIND_VALS);
 	for (i64 i = 0; i < fns; i++) mem[i] = fun_native(natives[i]);
 	for (i64 i = 0; i < consts; i++) mem[fns + i] = wd_to_dec(wd_text(math_constants[i]));
 	for (i64 i = 0; i < n; i++) sub_keys(mem)[i] = const_str(names[i]);
@@ -4753,7 +4970,9 @@ static int json_hex (c32 c) {
 // Empty object used while parsing JSON.
 static p64 json_object (void) {
 	p64 obj = new_to_get(4, sizeof(i64));
+	blk_kind_set(obj, KIND_SUB);
 	p64 mem = new_to_get(8, sizeof(i64));
+	blk_kind_set(mem, KIND_VALS);
 	len_to_set(obj, 0);
 	mem_to_set(obj, mem);
 	fun_to_set(obj, &fun_of_sub);
@@ -4768,6 +4987,7 @@ static void json_push (p64 obj, i64 val) {
 	if (n >= cap) {
 		i64 grow = cap < 4 ? 4 : cap * 2;
 		p64 next = new_to_get(grow, sizeof(i64));
+		blk_kind_set(next, KIND_VALS);
 		for (i64 i = 0; i < n; i++) next[i] = mem[i];
 		mem_to_set(obj, next);
 		mem = next;
@@ -5146,6 +5366,7 @@ static void promise_settle (i64 promise, int status, i64 value) {
 // Function object whose environment holds promise, used for then and catch.
 static i64 promise_bound (i64 promise, x64 native) {
 	p64 f = new_to_get(4, sizeof(i64));
+	blk_kind_set(f, KIND_FUN);
 	env_to_set(f, promise);
 	fun_to_set(f, native);
 	return fun_to_any(f);
@@ -9175,10 +9396,11 @@ static inline __attribute__((always_inline)) void rex_arr_push (RexArray *out, i
 	if (__builtin_expect(out->len >= out->cap, 0)) {
 		i64 next = out->cap ? out->cap * 2 : 8;
 		p64 grown = new_to_get(next, sizeof(i64));
+		blk_kind_set(grown, KIND_VALS);
 		if (out->len) memcpy(grown, out->mem, (size_t)out->len * sizeof(i64));
 		mem_to_set(out->arr, grown);
 		out->mem = grown;
-		out->cap = ((p64)grown)[-2] / (i64)sizeof(i64);
+		out->cap = blk_size(grown) / (i64)sizeof(i64);
 	}
 	out->mem[out->len++] = value;
 	len_to_set(out->arr, out->len);
@@ -9392,10 +9614,11 @@ static __attribute__((noinline)) void rex_out_grow (sbuf *b, p64 obj, i64 n) {
 	i64 cap = b->cap ? b->cap * 2 : 32;
 	while (cap < need) cap *= 2;
 	c32 *data = (c32 *)new_to_get(cap + 1, sizeof(c32));
+	blk_kind_set((p64)data, KIND_CHARS);
 	if (b->len) memcpy(data, b->data, (size_t)b->len * sizeof(c32));
 	mem_to_set(obj, data);
 	b->data = data;
-	b->cap = ((p64)data)[-2] / (i64)sizeof(c32) - 1;
+	b->cap = blk_size(data) / (i64)sizeof(c32) - 1;
 }
 
 // Append units to a replacement buffer.
@@ -9431,6 +9654,7 @@ static i64 rex_replace (i64 subject, i64 needle, i64 replacement, int all) {
 			}
 			nparts = rex_parse_subst(parts, w, wn, m.ncap);
 			obj = new_to_get(4, sizeof(i64));
+			blk_kind_set(obj, KIND_STR);
 			fun_to_set(obj, &fun_of_str);
 			rex_out_grow(&b, obj, n + wn);
 		}
