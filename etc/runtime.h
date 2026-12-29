@@ -229,6 +229,30 @@ static inline p64 new_to_get (i64 count, i64 size) {
 	return block;
 }
 
+// A raw integer or f64 slot block. Collection does not scan these words, and a fill writes every live slot,
+// so leftover bytes from a reused span can stay until the stores cover them. The kind is set here so a
+// collection between this allocation and arr_kind does not treat the leftover words as pointers.
+static inline p64 new_raw_get (i64 count, i64 size) {
+	i64 bytes = count * size;
+	if (bytes < 32) bytes = 32;
+	bytes = (bytes + 15) & ~15LL;
+	i64 need = bytes + 16;
+	p08 at;
+	if (__builtin_expect(heap_end - heap_top >= need && need <= ALLY_CHUNK_BYTES / 4, 1)) {
+		at = heap_top;
+		heap_top += need;
+		u64 i = (u64)(at + 16 - heap_base) >> 4;
+		heap_bits[i >> 6] |= 1ULL << (i & 63);
+	} else {
+		at = heap_alloc_slow(need);
+	}
+	p64 block = (p64)(at + 16);
+	block[-2] = bytes;
+	block[-1] = 0;
+	blk_kind_set(block, KIND_RAWI);
+	return block;
+}
+
 // one block holding a 4-word object and slot_bytes of slots behind an inline memory header.
 // zero clears the whole block when it came from reused heap, and always clears the slots when asked.
 static inline p64 boxed_new (i64 slot_bytes, p64 *mem, int zero) {
@@ -278,11 +302,30 @@ static inline p64 sub_cap_new (i64 n, i64 cap, p64 *mem) {
 	return obj;
 }
 
-// an array of n slots in the same block as its object; slots start zeroed
+// an array of n slots in the same block as its object. Runtime arrays start with
+// room for at least 8 slots; length stays n. Unused slots start at zero because
+// GC traces the whole inline block.
 static inline p64 arr_lit_new (i64 n, p64 *mem) {
-	p64 obj = boxed_new(n * (i64)sizeof(i64), mem, 0);
+	i64 slots = n < 8 ? 8 : n;
+	p64 obj = boxed_new(slots * (i64)sizeof(i64), mem, 0);
+	i64 cap = (i64)(blk_size(*mem) / sizeof(i64));
+	if (cap > n) memset(*mem + n, 0, (size_t)(cap - n) * sizeof(i64));
 	len_to_set(obj, n);
 	blk_kind_set(obj, KIND_ARR);
+	return obj;
+}
+
+// An empty array with a separate slot block of cap slots. Length stays 0 until a write.
+// Boxed slot blocks are traced for their whole capacity, so the unused slots start at zero.
+static inline p64 arr_empty_new (i64 cap, p64 *mem) {
+	p64 obj = new_to_get(0, 8);
+	blk_kind_set(obj, KIND_ARR);
+	len_to_set(obj, 0);
+	p64 slots = new_to_get(cap, sizeof(i64));
+	memset(slots, 0, (size_t)blk_size(slots));
+	blk_kind_set(slots, KIND_VALS);
+	mem_to_set(obj, slots);
+	*mem = slots;
 	return obj;
 }
 
@@ -311,6 +354,8 @@ static inline p64 arr_lit_new (i64 n, p64 *mem) {
 #define arr_is_f64(obj) ((((p64)(obj))[0] & 3) == 1)
 #define arr_is_int(obj) ((((p64)(obj))[0] & 3) == 3)
 #define arr_raw_len(obj) (((p64)(obj))[0] >> 2)
+// Slot capacity of an array memory block. A missing block holds no slots.
+hot u64 arr_slot_cap (p64 mem) { return mem ? (u64)blk_size(mem) / sizeof(i64) : 0; }
 // Turn a raw f64 or integer array back into an array of boxed values, restoring its length.
 void arr_plain (p64 obj);
 // If v is a raw array, restore it to boxed values, then return the object behind v.
@@ -1663,8 +1708,24 @@ hot i64 idx_get_i (i64 container, i64 i) {
 void idx_put_i (i64 container, i64 i, i64 v);
 // Return 1 when v is already a raw integer array, or when an empty array was just marked as one; otherwise 0.
 int arr_int_ready (i64 v);
+// Grow a raw integer array and store v at its new end. The caller has already checked that i is that end.
+int idx_grow_raw_i (i64 container, i64 v);
+// Finish a raw integer store that the spare-capacity append did not take: a negative index, or a grow.
+int idx_put_raw_i_slow (i64 container, i64 i, i64 v);
 // Store integer v raw at i of a raw integer array when that write fits, growing at the end; return 0 otherwise.
-int idx_put_raw_i (i64 container, i64 i, i64 v);
+// A write at the current length with spare capacity stays here, so a dense fill does not call out.
+hot int idx_put_raw_i (i64 container, i64 i, i64 v) {
+	p64 obj = any_to_val(container, p64);
+	if (!arr_is_int(obj)) return 0;
+	i64 n = arr_raw_len(obj);
+	p64 mem = mem_to_get(obj, p64);
+	if (i == n && (u64)n < arr_slot_cap(mem)) {
+		mem[n] = v;
+		obj[0] = (n + 1) << 2 | 3;
+		return 1;
+	}
+	return idx_put_raw_i_slow(container, i, v);
+}
 // element-wise decimal add or subtract of two arrays, or of one array and a scalar.
 // SIMD handles equal-exponent number pairs; every other pair falls back to the ordinary operators.
 // Returns the first index it did not write, so a fast loop can resume when an array is short.
@@ -1722,17 +1783,25 @@ i64 fun_of_str (i64 arc, p64 arv, p64 are);
 i64 fun_of_mem (i64 arc, p64 arv, p64 are);
 // Stub callable stored on an object; it returns null.
 i64 fun_of_sub (i64 arc, p64 arv, p64 are);
-// Build a regex object with source and flags, and store the compiled pattern in the object's header word.
+// Receiver of the current method call, so a shared method can see its object.
+i64 call_recv_get (void);
+void call_recv_set (i64 v);
+// Shared regex.test function and its property key.
+i64 rex_test_value (void);
+i64 rex_test_key (void);
+// Build a regex object with source, flags, and the shared test method.
 hot i64 rex_lit (p64 rex, i64 source, i64 flags, i64 source_key, i64 flags_key) {
 	p64 mem;
-	p64 obj = sub_lit_new(2, &mem);
+	p64 obj = sub_lit_new(3, &mem);
 	env_to_set(obj, 0);
 	// The object's own header word [-1] holds the compiled pattern.
 	obj[-1] = (i64)rex;
 	mem[0] = source;
 	mem[1] = flags;
-	mem[2] = source_key;
-	mem[3] = flags_key;
+	mem[2] = rex_test_value();
+	mem[3] = source_key;
+	mem[4] = flags_key;
+	mem[5] = rex_test_key();
 	fun_to_set(obj, (i64)&fun_of_sub);
 	return sub_to_any(obj);
 }
@@ -1940,6 +2009,18 @@ i64 typ_str_localeCompare (i64 arc, p64 arv);
 i64 typ_str_normalize (i64 arc, p64 arv);
 // Return the string argument itself.
 i64 typ_str_toString (i64 arc, p64 arv);
+// Format any value as text, branching on the runtime tag. Numbers may take a radix.
+i64 typ_var_toString (i64 arc, p64 arv);
+// Format a decimal number as text, or null when the argument is not a decimal.
+i64 typ_dec_toString (i64 arc, p64 arv);
+// Format an observed int as text, or null when the argument is not a decimal number.
+i64 typ_int_toString (i64 arc, p64 arv);
+// Format a float as text, including IEEE inaccuracies, or null when the argument is not a float.
+i64 typ_flt_toString (i64 arc, p64 arv);
+// Format null, true, or false as text, or null for any other value.
+i64 typ_nil_toString (i64 arc, p64 arv);
+// Format an object, array, or regex as text, or null when the argument is not an object.
+i64 typ_obj_toString (i64 arc, p64 arv);
 // Return the string argument itself.
 i64 typ_str_valueOf (i64 arc, p64 arv);
 // Return true when the string has no unpaired surrogate.
@@ -1962,8 +2043,6 @@ i64 typ_num_NaN (i64 arc, p64 arv);
 i64 typ_num_POSITIVE_INFINITY (i64 arc, p64 arv);
 // Return null; dec64 has no infinity.
 i64 typ_num_NEGATIVE_INFINITY (i64 arc, p64 arv);
-// Return true when the regex matches the string.
-i64 typ_rex_test (i64 arc, p64 arv);
 // Return true only when the argument is null, the Ally NaN.
 i64 typ_num_isNaN (i64 arc, p64 arv);
 // Return true when the argument is a dec64 number.

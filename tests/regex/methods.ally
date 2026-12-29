@@ -1,7 +1,7 @@
 import sys as {console}
 
-console.print(rex.test(#/ell/, 'hello'))
-console.print(rex.test(#/z/, 'hello'))
+console.print(#/ell/.test('hello'))
+console.print(#/z/.test('hello'))
 console.print(str.search('hello', #/l/))
 console.print(str.search('hello', #/z/))
 console.print(str.replace('a-b-c', #/-/g, '+'))
@@ -17,7 +17,7 @@ console.print(str.split('ab', #//))
 console.print(str.split('ab', #/a*/))
 console.print(str.replaceAll('aaa', #/a/, 'b'))
 console.print(str.search('aba', #/a/g))
-console.print(rex.test(#/a/, 1))
+console.print(#/a/.test(1))
 console.print(str.split('a,b', ','))
 console.print(str.split('abc'))
 console.print(str.replace('ab', #/a/, 1))

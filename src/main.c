@@ -199,11 +199,27 @@ static int read_file (const char *path, unsigned char **bytes, size_t *count) {
 	return 1;
 }
 
+/* Whether every byte is ASCII, so the lexer can scan the file without widening it to UTF-16. */
+static int bytes_ascii (const unsigned char *bytes, size_t count) {
+	for (size_t i = 0; i < count; i++) if (bytes[i] >= 0x80) return 0;
+	return 1;
+}
+
+/* ASCII trim uses the same spaces text_trim accepts below 128. */
+static Text ascii_source (unsigned char *bytes, size_t count) {
+	size_t start = 0, end = count;
+	while (start < end && (bytes[start] == 9 || bytes[start] == 10 || bytes[start] == 11 || bytes[start] == 12 || bytes[start] == 13 || bytes[start] == 32)) start++;
+	while (end > start && (bytes[end - 1] == 9 || bytes[end - 1] == 10 || bytes[end - 1] == 11 || bytes[end - 1] == 12 || bytes[end - 1] == 13 || bytes[end - 1] == 32)) end--;
+	Text text = {NULL, end - start, bytes + start};
+	return text;
+}
+
 /* readFileSync(path, 'utf8').trim(). A file that cannot be read is a non-syntax error. */
 static Text read_source (const char *path) {
 	unsigned char *bytes = NULL;
 	size_t count = 0;
 	if (!is_file(path) || !read_file(path, &bytes, &count)) ally_fail();
+	if (bytes_ascii(bytes, count)) return ascii_source(bytes, count);
 	Text raw = text_from_utf8(ally_arena, bytes, count);
 	return text_trim(raw);
 }
@@ -244,7 +260,8 @@ static Loaded load_file_module (const char *name, Text *from) {
 	Loaded loaded;
 	loaded.path = text_ascii(target);
 	Text trimmed = read_source(target);
-	loaded.source = text_make(trimmed.units, trimmed.length);
+	loaded.source = arena_alloc(ally_arena, sizeof(Text));
+	*loaded.source = trimmed;
 	return loaded;
 }
 
@@ -648,11 +665,13 @@ static Loaded load_url_module (const char *name, Text *from) {
 	if (!ok) ally_error(cat("ally: missing module ", name));
 
 	url_budget_module(final_url);
-	Text raw = text_from_utf8(ally_arena, body, length);
-	Text trimmed = text_trim(raw);
+	Text trimmed;
+	if (bytes_ascii(body, length)) trimmed = ascii_source(body, length);
+	else trimmed = text_trim(text_from_utf8(ally_arena, body, length));
 	Loaded loaded;
 	loaded.path = text_ascii(final_url);
-	loaded.source = text_make(trimmed.units, trimmed.length);
+	loaded.source = arena_alloc(ally_arena, sizeof(Text));
+	*loaded.source = trimmed;
 	return loaded;
 }
 

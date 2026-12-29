@@ -184,6 +184,9 @@ extern const char *ally_source_name;
 void ally_locate (long line, long column);
 /* Restore the cursor after a failed lookahead. */
 void lexer_restore_index (long index);
+/* Restore a cursor saved with its line, column, and line start. */
+void lexer_restore_at (long index, long line, long column, long line_start);
+long lexer_line_start (void);
 /* User-facing error at the current error position. */
 void ally_error (const char *message);
 /* User-facing error at a source position. */
@@ -195,10 +198,11 @@ void ally_fail_at (long line, long column);
 /* Internal error: print the message and exit. */
 void ally_fatal (const char *message);
 
-/* Source text as UTF-16 code units (KTD4). */
+/* Source text as UTF-16 code units (KTD4). ASCII source may keep the original bytes and leave units NULL. */
 typedef struct Text {
 	uint16_t *units;
 	size_t length;
+	unsigned char *bytes;
 } Text;
 
 /* Decode UTF-8 into UTF-16. Invalid sequences become U+FFFD. */
@@ -209,6 +213,8 @@ Text text_trim (Text text);
 size_t text_to_utf8 (Arena *arena, Text text, unsigned char **out);
 /* Copy UTF-16 units into the arena. */
 Text *text_make (const uint16_t *units, size_t length);
+/* Same units share one Text for the rest of the compile. */
+Text *text_intern (const uint16_t *units, size_t length);
 /* ASCII C string as Text. */
 Text *text_ascii (const char *s);
 /* Concatenate two texts. */
@@ -288,15 +294,16 @@ struct Node {
 	int64_t value;
 	int64_t props;
 	ChildKind child_kind;
+	int heap_frame; /* a constructor frame allocated directly on the heap */
 	union {
 		double num;
 		Text *str;
 		NodeList *nodes;
 		TextList *strs;
 	} child;
-	long caret;
-	long line;
-	long column;
+	int caret;
+	int line;
+	int column;
 	int64_t literal_exact; /* 1: a decimal literal rounded once to DEC64, literal_coef * 10^props; 2: too large (nan) */
 	int64_t literal_coef;
 	int64_t literal_integer; /* 1: a number spelled as an integer that fits an i64, literal_int */
@@ -310,17 +317,16 @@ struct Node {
 	int64_t frame_name; /* n when this scope's frame is the C stack array fn with no header, else 0 */
 	int64_t frame_keys; /* for such a frame, where its keys start within its slots */
 	int64_t extra_cap; /* properties the compiler sees being added after this object is built */
-	int heap_frame; /* a constructor frame allocated directly on the heap */
 	Node *frame;
 	Node *scope;
 	Node *superclass;
 	Node *target;
 	Node *module;
-	int global;
-	int self;
-	int first_load;
-	int constant; /* binding cannot be reassigned: import, fun declaration, or class */
-	int frozen; /* import object: properties cannot be written */
+	unsigned char global;
+	unsigned char self;
+	unsigned char first_load;
+	unsigned char constant; /* binding cannot be reassigned: import, fun declaration, or class */
+	unsigned char frozen; /* import object: properties cannot be written */
 	long module_index;
 };
 
@@ -372,7 +378,7 @@ Node *lexer_node_strs (int64_t token, int64_t value, int64_t props, TextList *st
 /* Lexer state, shared with the parser and compiler. */
 extern Text state_value;
 extern Node *state_child;
-extern double state_token;
+extern long state_token;
 extern long state_index;
 extern long state_line;
 extern long state_column;
@@ -408,29 +414,29 @@ Text *compile_part (size_t part, size_t parts);
 
 /* Lexer functions. */
 /* Move the cursor to an absolute index and keep line and column in step. */
-double lexer_jump (double value);
+long lexer_jump (long value);
 /* Advance one unit. */
-double lexer_move (double value);
+long lexer_move (long value);
 /* Step back one unit. */
-double lexer_back (double value);
+long lexer_back (long value);
 /* Read the unit at value into state_token. Once a read passes the end, state_token stays 0. */
-double lexer_code (double value);
+long lexer_code (long value);
 /* Look ahead value units and store the result in state_token. */
-double lexer_char (double value);
+long lexer_char (long value);
 /* Last unit stored by lexer_char or lexer_code. */
-double lexer_scan (void);
+long lexer_scan (void);
 /* Unit at the cursor plus value, without moving. */
-double lexer_look (double value);
+long lexer_look (long value);
 /* Hash step, with ToInt32 for the << operands. */
 double lexer_hash (double value, double index);
 /* Source slice from value to index, swapping the ends if needed. */
-Text *lexer_subs (double value, double index);
+Text *lexer_subs (long value, long index);
 /* Decimal digit. */
-double lexer_numb (double value);
+long lexer_numb (long value);
 /* Identifier unit: letter, underscore, or a unit above 127. */
-double lexer_word (double value);
+long lexer_word (long value);
 /* Operator punctuation. */
-double lexer_sign (double value);
+long lexer_sign (long value);
 /* Node pushed back by the parser, or NULL. */
 Node *lexer_next_get (void);
 /* Push a node back for the next parse_peek. */
@@ -438,9 +444,9 @@ Node *lexer_next_set (Node *value);
 /* Start lexing a source text. */
 void lexer_open (Text *value);
 /* Skip units at or below space. Returns 10 when a newline was skipped. */
-double lexer_whitespace (double value);
+long lexer_whitespace (long value);
 /* Skip a line comment or a block comment. */
-double lexer_comment (double value);
+long lexer_comment (long value);
 /* Number literal: decimal, hex, binary, or octal. */
 double lexer_number (double value);
 /* Octal digits. */
@@ -454,11 +460,13 @@ double lexer_hexadecimal (double value);
 /* Scan `#/pattern/flags`. The cursor is on `#` and the next unit is `/`. */
 Text *lexer_regex (Text **flags);
 /* String or template body, collecting pieces and escape rewrites. */
-double lexer_template (double value, double index, TextList *props);
+double lexer_template (long value, long index, TextList *props);
 /* Hash an identifier or keyword as it is scanned. */
-double lexer_identity (double value, double index, double props);
+double lexer_identity (double value, long index, double props);
 /* Hash an operator, stopping at the longest token the table knows. */
-double lexer_operator (double value, double index, double props);
+double lexer_operator (double value, long index, double props);
+/* Exact DEC64 fields and the integer value of the number just scanned, when the spelling allows. */
+void lexer_number_info (long start, long end, int64_t *coef, int64_t *exponent, int64_t *integer, int *exact, int *whole);
 
 /* Token classification functions. */
 /* Binding strength of a token. */

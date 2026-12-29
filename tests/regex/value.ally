@@ -1,6 +1,6 @@
 import sys as {console}
 
-rex re = #/a/i
+obj re = #/a/i
 console.print((#/ell/).source)
 console.print((#/a/i).flags)
 console.print((#/ell/).missing)
@@ -11,8 +11,9 @@ console.print(#/ell/ == #/ell/i)
 console.print(#/a/ == #/b/)
 var alias = re
 console.print(re == alias, re === alias)
-console.print(sizeof re, keyof re, 'source' in re, 'flags' in re)
-console.print(re === {source: 'a', flags: 'i'})
+console.print(sizeof re, keyof re, 'source' in re, 'flags' in re, 'test' in re)
+console.print(re.test === #/b/.test)
+console.print(re === {source: 'a', flags: 'i', test: re.test})
 
 fun make {
 	return #/a/i
@@ -21,12 +22,12 @@ var x = make()
 var y = make()
 console.print(x == y)
 x.source = 'changed'
-console.print(x, y, re, rex.test(x, 'A'))
+console.print(x, y, re, x.test('A'))
 
 for int i = 0, i < 12, i++ {
 	re[str.fromCharCode(98 + i)] = i
 }
-console.print(rex.test(re, 'A'), str.search('ba', re), str.split('bab', re), str.replace('bab', re, 'x'))
+console.print(re.test('A'), str.search('ba', re), str.split('bab', re), str.replace('bab', re, 'x'))
 var plain = {source: 'a', flags: ''}
-console.print(rex.test(plain, 'a'), str.search('a', plain), str.replace('a', plain, 'x'))
-console.print(#//, rex.test(#//, 'z'))
+console.print(plain.test('a'), str.search('a', plain), str.replace('a', plain, 'x'))
+console.print(#//, #//.test('z'))

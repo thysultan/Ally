@@ -5,7 +5,7 @@ Pronounced L-I, Ally is a static programming language with semi-optional types. 
 ## Reserved
 
 ```
-dec, int, flt, str, rex, obj, def, fun, var, nil,
+dec, int, flt, str, obj, def, fun, var, nil,
 true, false, null,
 import, export, as,
 continue, break, return, throw, keyof, typeof, sizeof, instanceof,
@@ -148,31 +148,31 @@ A regex literal is `#/pattern/flag`. `#` followed by hex digits stays a hex numb
 ```
 import sys as {console}
 
-rex re = #/ell/i
+obj re = #/ell/i
 console.print(typeof #/ell/)           // 'object'
 console.print(#0366d6)                 // 222934
-console.print(#/a\/b/)                 // {source:a\/b,flags:}
+console.print(#/a\/b/)                 // {source:a\/b,flags:,test:function}
 ```
 
-The type keyword is `rex`. Each evaluation of a regex literal creates an object with the properties `source` and `flags`, and `typeof` returns `'object'`. A missing property returns `null`. `==` compares regex objects by identity, and `===` compares their properties deeply. Matching uses the pattern and flags compiled from the original literal. `rex` cannot be used as a name.
+A regex is an object. Each evaluation of a regex literal creates an object with the properties `source`, `flags`, and a shared `test` method, and `typeof` returns `'object'`. A missing property returns `null`. `==` compares regex objects by identity, and `===` compares their properties deeply. Matching uses the pattern and flags compiled from the original literal.
 
 ```
 import sys as {console}
 
-console.print(#/ell/)                  // {source:ell,flags:}
-console.print(#/ell/i)                 // {source:ell,flags:i}
+console.print(#/ell/)                  // {source:ell,flags:,test:function}
+console.print(#/ell/i)                 // {source:ell,flags:i,test:function}
 console.print((#/ell/).source)         // ell
 console.print((#/a/i).flags)           // i
 console.print((#/ell/).missing)        // null
 ```
 
-The pattern language follows ECMA-262 with Unicode mode off. Matching uses UTF-16 code units. The first-slice flags are `g`, `i`, `m`, and `s`. `i` folds case without Unicode mode. `m` changes `^` and `$`. `s` lets `.` match line terminators. `g` makes `str.replace` replace every match. `rex.test`, `str.search`, and `str.split` ignore `g`.
+The pattern language follows ECMA-262 with Unicode mode off. Matching uses UTF-16 code units. The first-slice flags are `g`, `i`, `m`, and `s`. `i` folds case without Unicode mode. `m` changes `^` and `$`. `s` lets `.` match line terminators. `g` makes `str.replace` replace every match. `test`, `str.search`, and `str.split` ignore `g`.
 
 ```
 import sys as {console}
 
-console.print(rex.test(#/ell/, 'hello'))                 // true
-console.print(rex.test(#/z/, 'hello'))                   // false
+console.print(#/ell/.test('hello'))                 // true
+console.print(#/z/.test('hello'))                   // false
 console.print(str.search('hello', #/l/))                 // 2
 console.print(str.search('hello', #/z/))                 // -1
 console.print(str.replace('a-b-c', #/-/g, '+'))          // a+b+c
@@ -190,7 +190,7 @@ An unterminated literal, a line break in the pattern, an invalid pattern, an unk
 import sys as {console}
 
 try {
-	console.print(rex.test(#/(a+)+b/, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'))
+	console.print(#/(a+)+b/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'))
 } catch err {
 	console.print(err)                   // regex match step limit exceeded
 }
@@ -366,7 +366,6 @@ definition - types, denoted as 'def'
 function - functions, denoted as 'fun'
 object - objects, denoted as 'obj'
 array - arrays, also denoted as 'obj'
-regex - regular expressions, denoted as 'rex'
 ```
 
 In the form of examples this includes.
@@ -382,7 +381,7 @@ nil flag = true
 
 obj object = {dec len = 0, str text = ''}
 str string = 'hello'
-rex pattern = #/ell/i
+obj pattern = #/ell/i
 
 obj array = ['hello']
 obj array = ['hello', 'world']
@@ -785,7 +784,7 @@ Functions work in decimal, never through binary doubles. `math.sin`, `math.cos` 
 
 ### Number
 
-The number helpers are called on the `dec` type as `dec.name(...)`. The `flt` type has `toFixed`, `toString`, `isNaN`, and `isFinite`.
+The number helpers are called on the `dec` type as `dec.name(...)`. The `int` type has `toString`. The `flt` type has `toFixed`, `toString`, `isNaN`, and `isFinite`. `nil.toString` formats `null`, `true`, and `false`. `obj.toString` formats objects, arrays, and regexes. `var.toString` formats any value.
 
 ```
 dec.isNaN(dec value) bool
@@ -797,6 +796,7 @@ dec.parseInt(str text, dec radix) dec
 
 dec.valueOf(dec value) dec
 dec.toString(dec value, dec radix) str
+int.toString(dec value, dec radix) str
 dec.toFixed(dec value, dec digits) str
 dec.toPrecision(dec value, dec digits) str
 dec.toExponential(dec value, dec digits) str
@@ -810,6 +810,10 @@ flt.toFixed(flt value, dec digits) str
 flt.toString(flt value, dec radix) str
 flt.isNaN(flt value) bool
 flt.isFinite(flt value) bool
+
+nil.toString(nil value) str
+obj.toString(obj value) str
+var.toString(var value, dec radix) str
 
 dec.EPSILON
 dec.MAX_SAFE_INTEGER

@@ -1,0 +1,14 @@
+import sys as {console}
+
+console.print(dec.toString(12.25), dec.toString(255, 16))
+int n = 255
+console.print(int.toString(n), int.toString(n, 16), int.toString(12.25))
+flt tenth = 0.1
+flt fifth = 0.2
+console.print(flt.toString(tenth), flt.toString(tenth + fifth), flt.toString(flt(255), 16))
+console.print(str.toString("hi"))
+console.print(nil.toString(null), nil.toString(true), nil.toString(false))
+console.print(obj.toString([1, 2]), obj.toString({a: 1}), obj.toString(#/ell/i))
+fun f { return 1 }
+console.print(var.toString(12.25), var.toString(tenth), var.toString("hi"), var.toString(true), var.toString(null), var.toString([1, 2]), var.toString({a: 1}), var.toString(#/ell/i), var.toString(f), var.toString(255, 16))
+console.print(dec.toString("x"), flt.toString(1.5), int.toString("1"), str.toString(1), nil.toString(1), obj.toString(1), var.toString())

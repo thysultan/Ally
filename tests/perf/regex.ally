@@ -31,16 +31,16 @@ measure('literal', () {
 	return sum
 })
 
-rex p_anchored = #/^[a-z]+@[a-z]+\.[a-z]+$/
+obj p_anchored = #/^[a-z]+@[a-z]+\.[a-z]+$/
 measure('anchored', () {
 	int sum = 0
 	for int i = 0, i < 200000, i++ {
-		if rex.test(p_anchored, email) { sum += 1 }
+		if p_anchored.test(email) { sum += 1 }
 	}
 	return sum
 })
 
-rex p_search = #/needle/
+obj p_search = #/needle/
 measure('search', () {
 	int sum = 0
 	for int i = 0, i < 3000, i++ {
@@ -49,16 +49,16 @@ measure('search', () {
 	return sum
 })
 
-rex p_miss = #/absent/
+obj p_miss = #/absent/
 measure('miss', () {
 	int sum = 0
 	for int i = 0, i < 3000, i++ {
-		if rex.test(p_miss, long) { sum += 1 }
+		if p_miss.test(long) { sum += 1 }
 	}
 	return sum
 })
 
-rex p_ignorecase = #/NEEDLE/i
+obj p_ignorecase = #/NEEDLE/i
 measure('ignorecase', () {
 	int sum = 0
 	for int i = 0, i < 1500, i++ {
@@ -67,7 +67,7 @@ measure('ignorecase', () {
 	return sum
 })
 
-rex p_alternation = #/cat|wolf|bird|fish|needle/
+obj p_alternation = #/cat|wolf|bird|fish|needle/
 measure('alternation', () {
 	int sum = 0
 	for int i = 0, i < 200, i++ {
@@ -76,7 +76,7 @@ measure('alternation', () {
 	return sum
 })
 
-rex p_digits = #/\d{4}-\d{2}-\d{2}/
+obj p_digits = #/\d{4}-\d{2}-\d{2}/
 measure('digits', () {
 	int sum = 0
 	for int i = 0, i < 3000, i++ {
@@ -85,7 +85,7 @@ measure('digits', () {
 	return sum
 })
 
-rex p_backref = #/\b([a-z]+)-\1\b/
+obj p_backref = #/\b([a-z]+)-\1\b/
 measure('backref', () {
 	int sum = 0
 	for int i = 0, i < 400, i++ {
@@ -94,7 +94,7 @@ measure('backref', () {
 	return sum
 })
 
-rex p_replace = #/(\d+)/g
+obj p_replace = #/(\d+)/g
 measure('replace', () {
 	int sum = 0
 	for int i = 0, i < 5000, i++ {
@@ -103,7 +103,7 @@ measure('replace', () {
 	return sum
 })
 
-rex p_split = #/,\s*/
+obj p_split = #/,\s*/
 measure('split', () {
 	int sum = 0
 	for int i = 0, i < 5000, i++ {
@@ -112,16 +112,16 @@ measure('split', () {
 	return sum
 })
 
-rex p_backtrack = #/^a*a*a*b$/
+obj p_backtrack = #/^a*a*a*b$/
 measure('backtrack', () {
 	int sum = 0
 	for int i = 0, i < 3000, i++ {
-		if rex.test(p_backtrack, backtrack) { sum += 1 }
+		if p_backtrack.test(backtrack) { sum += 1 }
 	}
 	return sum
 })
 
-rex p_lookbehind = #/(?<=2026-12-28 )echo/
+obj p_lookbehind = #/(?<=2026-12-28 )echo/
 measure('lookbehind', () {
 	int sum = 0
 	for int i = 0, i < 2000, i++ {

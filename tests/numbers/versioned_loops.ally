@@ -112,6 +112,7 @@ fun swapped {
 	}
 	console.print(t)
 }
+// printed at the end, since a literal nothing uses is not built and gives no key order
 var sample = {u: 1.0, v: 2.0}
 
 elements()
@@ -128,3 +129,4 @@ grows()
 nested()
 nested()
 others()
+console.print(sample.u, sample.v)

@@ -85,6 +85,9 @@ static i64 span_count = 0, span_next = 0, span_cap = 0;
 // bytes handed to the bump pointer since the last collection, which runs once they pass the threshold
 static i64 gc_granted = 0, gc_threshold = GC_FLOOR, gc_since_major = 0, gc_major_threshold = GC_MAJOR;
 static int gc_stress = -1, gc_minor = 0, gc_barrier = 0, gc_force_major = 0;
+// After a collection that kept at least half the mapped heap, a full heap means live data.
+// Growing is then cheaper than collecting again before the nursery threshold.
+static int gc_prefer_grow = 0;
 static i64 gc_promoted = 0;
 static i64 gc_pagesz = 0;
 static int gc_pshift = 0;
@@ -111,6 +114,8 @@ static void gc_protect_old (void);
 static void gc_restrict_spans (void);
 static void gc_pages_mark (u08 *mix, i64 pages, p08 start, p08 lo, p08 hi);
 static void gc_remember_page (heap_chunk_t *c, i64 page);
+static int gc_is_old (heap_chunk_t *c, p64 b);
+static void gc_stick (heap_chunk_t *c, p08 lo, p08 hi);
 
 // Allocates a zeroed heap chunk of bytes; large chunks hold one block and skip the starts bitmap.
 static i64 heap_chunk (i64 bytes, int large) {
@@ -228,6 +233,14 @@ static int heap_take_span (i64 need) {
 	return 0;
 }
 
+// True when the current span or a later free span can hold need bytes, without consuming either.
+static int heap_has_room (i64 need) {
+	if (span_chunk >= 0 && span_end - heap_top >= need) return 1;
+	for (i64 i = span_next; i < span_count; i++)
+		if (spans[i].end - spans[i].start >= need) return 1;
+	return 0;
+}
+
 // Slow allocation: maybe collect, then bump through a free span or a new chunk; large requests get their own chunk.
 p08 heap_alloc_slow (i64 need) {
 	if (gc_stress < 0) {
@@ -236,6 +249,9 @@ p08 heap_alloc_slow (i64 need) {
 		if (getenv("ALLY_GC_OFF")) gc_threshold = INT64_MAX;
 	}
 	if (gc_granted >= gc_threshold) gc_collect();
+	// A chunk can fill under the nursery threshold. If the last collection left the heap
+	// mostly garbage, collect and reuse it. If it left the heap mostly live, grow.
+	else if (!heap_has_room(need) && gc_granted > 0 && !gc_prefer_grow && gc_threshold != INT64_MAX) gc_collect();
 	if (need > ALLY_CHUNK_BYTES / 4) {
 		gc_granted += need;
 		i64 c = heap_chunk(need, 1);
@@ -300,6 +316,9 @@ void arr_plain (p64 obj) {
 	i64 n = arr_raw_len(obj);
 	if (arr_is_f64(obj)) for (i64 i = 0; i < n; i++) mem[i] = flt_to_any(bits_to_f64(mem[i]));
 	else for (i64 i = 0; i < n; i++) mem[i] = cof_to_dec(mem[i]);
+	// Boxed slot blocks are traced for their whole capacity, so unused raw leftovers must not look like pointers.
+	i64 cap = (i64)arr_slot_cap(mem);
+	if (mem && n < cap) memset(mem + n, 0, (size_t)(cap - n) * sizeof(i64));
 	len_to_set(obj, n);
 	obj[0] = 0;
 	arr_kind(obj);
@@ -1725,13 +1744,63 @@ static void sb_value (sbuf *b, i64 v) {
 	}
 }
 
+// Interned results of toString for tags whose text never changes.
+static i64 ts_text[8];
+static i64 ts_ascii[128];
+enum { TS_NULL, TS_TRUE, TS_FALSE, TS_FUN, TS_GEN, TS_NAN, TS_INF, TS_NINF };
+
+static i64 ts_intern (int slot, const char *s) {
+	if (!ts_text[slot]) ts_text[slot] = const_str(s);
+	return ts_text[slot];
+}
+
+// One-character string, interned for ASCII.
+static i64 chr_to_str (c32 ch) {
+	if (ch < 128) {
+		if (!ts_ascii[ch]) ts_ascii[ch] = mkstr(&ch, 1);
+		return ts_ascii[ch];
+	}
+	return mkstr(&ch, 1);
+}
+
+// Decimal text in a stack buffer, then one string allocation.
+static i64 dec_plain_str (i64 v) {
+	c32 tmp[48];
+	sbuf b = { tmp, 0, 48 };
+	sb_dec_plain(&b, v);
+	if (b.len == 1 && tmp[0] < 128) return chr_to_str(tmp[0]);
+	return mkstr(tmp, b.len);
+}
+
+// Float text matching console.print, interned for NaN and infinities.
+static i64 flt_plain_str (i64 v) {
+	f64 x = flt_to_val(v);
+	if (isnan(x)) return ts_intern(TS_NAN, "NaN");
+	if (isinf(x)) return x < 0 ? ts_intern(TS_NINF, "-Infinity") : ts_intern(TS_INF, "Infinity");
+	if (x == 0.0) return chr_to_str('0');
+	char buf[32];
+	int n = snprintf(buf, sizeof(buf), "%.17g", x);
+	c32 tmp[32];
+	if (n < 0) n = 0;
+	if (n > 32) n = 32;
+	for (int i = 0; i < n; i++) tmp[i] = (c32)(unsigned char)buf[i];
+	if (n == 1 && tmp[0] < 128) return chr_to_str(tmp[0]);
+	return mkstr(tmp, n);
+}
+
 // Convert any value to a string, printing it when it is not already a string.
 i64 any_to_str (i64 v) {
-	if (any_is_chr(v)) {
-		c32 ch = (c32)(-any_to_val(v, i64));
-		return mkstr(&ch, 1);
+	if (!any_is_nan(v)) return dec_plain_str(v);
+	i64 tag = any_to_tag(v, i64);
+	if (tag == IS_STR) {
+		if (any_is_chr(v)) return chr_to_str((c32)(-any_to_val(v, i64)));
+		return v;
 	}
-	if (any_is_str(v)) return v;
+	if (tag == IS_NIL) return ts_intern(TS_NULL, "null");
+	if (tag == IS_VAR) return any_to_val(v, i64) ? ts_intern(TS_TRUE, "true") : ts_intern(TS_FALSE, "false");
+	if (tag == IS_FLT) return flt_plain_str(v);
+	if (any_is_gen(v)) return ts_intern(TS_GEN, "generator");
+	if (tag != IS_MEM && tag != IS_SUB) return ts_intern(TS_FUN, "function");
 	sbuf b = {0};
 	sb_value(&b, v);
 	i64 r = mkstr(b.data, b.len);
@@ -2593,6 +2662,9 @@ static p64 gc_seen;
 static u64 gc_seen_end;
 static p64 *gc_stack;
 static i64 gc_sp, gc_cap, gc_live;
+// Set while a minor collection scans an old block. If that block still points at a young
+// block, its pages stay remembered so a later minor collection does not free the child.
+static int gc_scan_old, gc_old_young;
 
 // the block p points into, or 0, with its chunk in *in
 static p64 gc_block (u64 p, heap_chunk_t **in) {
@@ -2667,10 +2739,19 @@ static p64 gc_block (u64 p, heap_chunk_t **in) {
 // blocks unmarked: they stay live until the next major collection, and their pages are scanned only
 // when a write may have stored a young pointer in them
 static void gc_push (u64 p) {
-	if (gc_seen && p >= (u64)gc_seen && p <= gc_seen_end) return;
 	heap_chunk_t *c;
-	p64 b = gc_block(p, &c);
-	if (!b) return;
+	p64 b;
+	if (gc_seen && p >= (u64)gc_seen && p <= gc_seen_end) {
+		b = gc_seen;
+		c = gc_seen_chunk;
+	} else {
+		b = gc_block(p, &c);
+		if (!b) return;
+	}
+	if (gc_scan_old && gc_minor) {
+		int old = c->large ? (b[-2] & GC_OLD) != 0 : gc_is_old(c, b);
+		if (!old) gc_old_young = 1;
+	}
 	if (c->large) {
 		if (b[-2] & GC_MARK) return;
 		if (gc_minor && (b[-2] & GC_OLD)) return;
@@ -3294,8 +3375,12 @@ static void gc_barrier_init (void) {
 }
 
 // Traces one old block. Minor collection cannot queue old blocks, so their fields are scanned here.
-static void gc_scan_block (p64 b) {
+static void gc_scan_block (heap_chunk_t *c, p64 b) {
+	gc_scan_old = 1;
+	gc_old_young = 0;
 	gc_trace(b);
+	gc_scan_old = 0;
+	if (gc_old_young) gc_stick(c, (p08)b - 16, (p08)b + blk_size(b));
 }
 
 // Scans old blocks recorded since the last protection: blocks on pages that faulted, and blocks on
@@ -3308,7 +3393,7 @@ static __attribute__((noinline)) void gc_scan_dirty (void) {
 		if (!c->old) continue;
 		if (c->large) {
 			p64 b = (p64)(c->start + 16);
-			if (c->remembered && (b[-2] & GC_OLD)) gc_scan_block(b);
+			if (c->remembered && (b[-2] & GC_OLD)) gc_scan_block(c, b);
 			continue;
 		}
 		if (!c->seen) continue;
@@ -3318,7 +3403,7 @@ static __attribute__((noinline)) void gc_scan_dirty (void) {
 				u64 bi = w * 64 + (u64)__builtin_ctzll(bits);
 				p64 b = (p64)(c->start + bi * 16);
 				if (b[-2] & GC_FREE) continue;
-				gc_scan_block(b);
+				gc_scan_block(c, b);
 			}
 		}
 	}
@@ -3363,6 +3448,8 @@ static void gc_collect (void) {
 	if (ars_end) gc_scan_rs();
 	if (shapes) gc_scan(shapes, shapes + shape_mask + 1);
 	if (const_strings) gc_scan(const_strings, const_strings + const_strings_cap);
+	gc_scan(ts_text, ts_text + 8);
+	gc_scan(ts_ascii, ts_ascii + 128);
 	if (class_edges) gc_scan(class_edges, class_edges + class_edges_len);
 	promise_scan();
 	fiber_scan();
@@ -3394,6 +3481,11 @@ static void gc_collect (void) {
 	}
 	gc_granted = 0;
 	gc_minor = 0;
+	{
+		i64 mapped = 0;
+		for (i64 i = 0; i < heap_count; i++) mapped += heap_chunks[i].end - heap_chunks[i].start;
+		gc_prefer_grow = mapped > 0 && gc_live * 2 >= mapped;
+	}
 }
 
 // the shape of an object literal just built, interned once per literal by the code that builds it
@@ -3707,9 +3799,31 @@ i64 num_add_map_scalar (p64 x, u64 nx, i64 y, p64 z, u64 nz, i64 from, i64 to, i
 	return i;
 }
 
+// Grow obj's slot block so it can hold at least min_cap slots, copying the n live slots.
+static p64 arr_grow_slots (p64 obj, p64 mem, i64 n, i64 min_cap) {
+	i64 cap = mem ? (i64)arr_slot_cap(mem) * 2 : 8;
+	if (cap < min_cap) cap = min_cap;
+	if (cap < 8) cap = 8;
+	p64 grown = arr_is_raw(obj) ? new_raw_get(cap, sizeof(i64)) : new_to_get(cap, sizeof(i64));
+	if (n && mem) memcpy(grown, mem, (size_t)n * sizeof(i64));
+	mem_to_set(obj, grown);
+	return grown;
+}
+
+// Grow a raw integer array and store v at its new end.
+int idx_grow_raw_i (i64 container, i64 v) {
+	p64 obj = any_to_val(container, p64);
+	i64 n = arr_raw_len(obj);
+	p64 mem = arr_grow_slots(obj, mem_to_get(obj, p64), n, n + 1);
+	mem[n] = v;
+	obj[0] = (n + 1) << 2 | 3;
+	arr_kind(obj);
+	return 1;
+}
+
 // for a fast loop: stores the integer v raw at i past the cached length of an array of raw integers when
 // the general path would store it there, growing it at its end or counting from the end; 0 otherwise
-int idx_put_raw_i (i64 container, i64 i, i64 v) {
+int idx_put_raw_i_slow (i64 container, i64 i, i64 v) {
 	p64 obj = any_to_val(container, p64);
 	if (!arr_is_int(obj)) return 0;
 	i64 n = arr_raw_len(obj);
@@ -3719,15 +3833,7 @@ int idx_put_raw_i (i64 container, i64 i, i64 v) {
 		return 1;
 	}
 	if (i != n) return 0;
-	if (!mem || n >= heap_size(mem) / (i64)sizeof(i64)) {
-		i64 cap = mem ? heap_size(mem) / (i64)sizeof(i64) * 2 : 8;
-		if (cap < 8) cap = 8;
-		p64 grown = new_to_get(cap, sizeof(i64));
-		for (i64 k = 0; k < n; k++) grown[k] = mem[k];
-		mem_to_set(obj, grown);
-		mem = grown;
-		arr_kind(obj);
-	}
+	if ((u64)n >= arr_slot_cap(mem)) return idx_grow_raw_i(container, v);
 	mem[n] = v;
 	obj[0] = (n + 1) << 2 | 3;
 	return 1;
@@ -3765,13 +3871,8 @@ void idx_set_f64_wide (i64 index, i64 container, f64 v) {
 		i64 n = arr_raw_len(obj), i = at;
 		if (arr_is_f64(obj) && i == n) {
 			p64 mem = mem_to_get(obj, p64);
-			if (!mem || n >= heap_size(mem) / (i64)sizeof(i64)) {
-				i64 cap = mem ? heap_size(mem) / (i64)sizeof(i64) * 2 : 8;
-				if (cap < 8) cap = 8;
-				p64 grown = new_to_get(cap, sizeof(i64));
-				for (i64 k = 0; k < n; k++) grown[k] = mem[k];
-				mem_to_set(obj, grown);
-				mem = grown;
+			if ((u64)n >= arr_slot_cap(mem)) {
+				mem = arr_grow_slots(obj, mem, n, n + 1);
 				arr_kind(obj);
 			}
 			mem[n] = f64_to_bits(v);
@@ -3836,15 +3937,9 @@ i64 any_to_idx_wide (i64 index, i64 container, p64 *slot, p64 writable) {
 			return IS_NIL;
 		}
 		p64 mem = mem_to_get(obj, p64);
-		if (i >= heap_size(mem) / (i64)sizeof(i64)) {
-			i64 cap = heap_size(mem) / (i64)sizeof(i64) * 2;
-			if (cap < i + 1) cap = i + 1;
-			if (cap < 8) cap = 8;
-			p64 grown = new_to_get(cap, sizeof(i64));
-			blk_kind_set(grown, KIND_VALS);
-			for (i64 k = 0; k < n; k++) grown[k] = mem[k];
-			mem_to_set(obj, grown);
-			mem = grown;
+		if ((u64)i >= arr_slot_cap(mem)) {
+			mem = arr_grow_slots(obj, mem, n, i + 1);
+			blk_kind_set(mem, KIND_VALS);
 		}
 		for (i64 k = n; k <= i; k++) mem[k] = IS_NIL;
 		len_to_set(obj, i + 1);
@@ -4992,12 +5087,12 @@ static p64 json_object (void) {
 static void json_push (p64 obj, i64 val) {
 	i64 n = len_to_get(obj, i64);
 	p64 mem = mem_to_get(obj, p64);
-	i64 cap = heap_size(mem) / (i64)sizeof(i64);
+	i64 cap = (i64)arr_slot_cap(mem);
 	if (n >= cap) {
 		i64 grow = cap < 4 ? 4 : cap * 2;
 		p64 next = new_to_get(grow, sizeof(i64));
 		blk_kind_set(next, KIND_VALS);
-		for (i64 i = 0; i < n; i++) next[i] = mem[i];
+		if (n) memcpy(next, mem, (size_t)n * sizeof(i64));
 		mem_to_set(obj, next);
 		mem = next;
 	}
@@ -9032,14 +9127,42 @@ static inline __attribute__((always_inline)) int rex_search (p64 rex, const c32 
 // Characters of a string value, and their count.
 static inline __attribute__((always_inline)) s32 typ_units (i64 v, i64 *n);
 
-// rex.test(subject): true when the pattern matches.
-__attribute__((always_inline)) i64 typ_rex_test (i64 arc, p64 arv) {
-	if (arc < 2) return IS_NIL;
-	p64 rex = rex_data(arv[0]);
-	if (!rex || !any_is_str(arv[1])) return IS_NIL;
+// Receiver of the current method call.
+static __thread i64 call_recv;
+
+i64 call_recv_get (void) { return call_recv; }
+void call_recv_set (i64 v) { call_recv = v; }
+
+// Shared regex.test body: the receiver is the regex.
+static i64 rex_method_test (i64 arc, p64 arv, p64 are) {
+	(void)are;
+	if (arc < 1) return IS_NIL;
+	p64 rex = rex_data(call_recv);
+	if (!rex || !any_is_str(arv[0])) return IS_NIL;
 	i64 n;
-	s32 h = typ_units(arv[1], &n);
+	s32 h = typ_units(arv[0], &n);
 	return var_to_any(rex_search(rex, h, n));
+}
+
+// One function object shared by every regex.
+static i64 rex_test_funobj[4];
+static i64 rex_test_fun;
+static i64 rex_test_name;
+
+i64 rex_test_value (void) {
+	if (!rex_test_fun) {
+		fun_to_set(rex_test_funobj, (i64)&rex_method_test);
+		len_to_set(rex_test_funobj, 1);
+		env_to_set(rex_test_funobj, 0);
+		mem_to_set(rex_test_funobj, 0);
+		rex_test_fun = fun_to_any(rex_test_funobj);
+	}
+	return rex_test_fun;
+}
+
+i64 rex_test_key (void) {
+	if (!rex_test_name) rex_test_name = const_str("test");
+	return rex_test_name;
 }
 
 // type helper methods: str.name(...) compiles to a direct call of typ_str_name(arc, arv), and each
@@ -9938,10 +10061,13 @@ i64 typ_str_normalize (i64 arc, p64 arv) {
 	return mkstr(h, n);
 }
 
+// Prototype of var.toString: any value as text, branching on the runtime tag.
+i64 typ_var_toString (i64 arc, p64 arv);
+
 // str.toString(s) and str.valueOf(s): s itself
 i64 typ_str_toString (i64 arc, p64 arv) {
 	if (arc < 1 || !any_is_str(arv[0])) return IS_NIL;
-	return arv[0];
+	return any_to_str(arv[0]);
 }
 
 // str.valueOf(s): s itself.
@@ -10504,13 +10630,63 @@ i64 typ_num_toString (i64 arc, p64 arv) {
 		if (any_is_nan(arv[1])) return IS_NIL;
 		radix = dec_int(arv[1]);
 	}
-	if (radix == 10) {
-		sbuf b = {0};
-		sb_num(&b, arv[0]);
-		return typ_done(&b);
-	}
+	if (radix == 10) return dec_plain_str(arv[0]);
 	if (radix < 2 || radix > 36) return IS_NIL;
 	return typ_radix_text(arv[0], (int)radix);
+}
+
+// a float as text: the same observation console.print uses, including IEEE inaccuracies
+static i64 typ_flt_text (i64 arc, p64 arv) {
+	i64 radix = 10;
+	if (arc >= 2 && !any_is_nil(arv[1])) {
+		if (any_is_nan(arv[1])) return IS_NIL;
+		radix = dec_int(arv[1]);
+	}
+	if (radix == 10) return flt_plain_str(arv[0]);
+	if (radix < 2 || radix > 36) return IS_NIL;
+	i64 d = f64_to_dec(flt_to_val(arv[0]));
+	if (any_is_nan(d)) return IS_NIL;
+	return typ_radix_text(d, (int)radix);
+}
+
+// Any value as text. Numbers may take a radix; every other tag uses the printed form of that value.
+i64 typ_var_toString (i64 arc, p64 arv) {
+	if (arc < 1) return IS_NIL;
+	if (arc >= 2 && !any_is_nil(arv[1])) {
+		if (!any_is_nan(arv[0])) return typ_num_toString(arc, arv);
+		if (any_is_flt(arv[0])) return typ_flt_text(arc, arv);
+	}
+	return any_to_str(arv[0]);
+}
+
+// dec.toString: a decimal number, then the shared formatter
+i64 typ_dec_toString (i64 arc, p64 arv) {
+	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
+	return typ_var_toString(arc, arv);
+}
+
+// int.toString: an observed int is a decimal number
+i64 typ_int_toString (i64 arc, p64 arv) {
+	if (arc < 1 || any_is_nan(arv[0])) return IS_NIL;
+	return typ_var_toString(arc, arv);
+}
+
+// flt.toString: a float, formatted on its own binary value
+i64 typ_flt_toString (i64 arc, p64 arv) {
+	if (arc < 1 || !any_is_flt(arv[0])) return IS_NIL;
+	return typ_var_toString(arc, arv);
+}
+
+// nil.toString: null, true, and false
+i64 typ_nil_toString (i64 arc, p64 arv) {
+	if (arc < 1 || !(any_is_nil(arv[0]) || any_is_var(arv[0]))) return IS_NIL;
+	return typ_var_toString(arc, arv);
+}
+
+// obj.toString: objects, arrays, and regexes
+i64 typ_obj_toString (i64 arc, p64 arv) {
+	if (arc < 1 || !any_is_obj(arv[0])) return IS_NIL;
+	return typ_var_toString(arc, arv);
 }
 
 // Formats the number argument in scientific or engineering mode.
