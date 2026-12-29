@@ -3858,6 +3858,18 @@ static int lf_element_ok (Node *n, Node *frame) {
 	return lf_var(a, frame, 1) >= 0 && (lf_int_ok(i, frame) || lf_value_ok(i, frame));
 }
 
+/* a direct type-method call, with its argument list, or NULL */
+static Node *lf_method_of (Node *n, Node **args) {
+	if (args) *args = NULL;
+	if (!n || n->token != token_expression || n->value != token_operator || n->props != token_expression
+			|| n->child_kind != CHILD_NODES || !n->child.nodes || !n->child.nodes->length) return NULL;
+	Node *callee = n->child.nodes->items[0];
+	if (!callee || callee->token != token_method || !callee->child.str) return NULL;
+	if (!type_method(callee->props, callee->child.str)) return NULL;
+	if (args) *args = n->child.nodes->length > 1 ? n->child.nodes->items[1] : NULL;
+	return callee;
+}
+
 /* an expression evaluated to a value */
 static int lf_value_ok (Node *n, Node *frame) {
 	if (!n) return 0;
@@ -3876,6 +3888,14 @@ static int lf_value_ok (Node *n, Node *frame) {
 			if (!math || !math->global || !lf_value_ok(sq, frame)) return 0;
 			return 1;
 		}
+		Node *method_args = NULL;
+		if (lf_method_of(n, &method_args)) {
+			if (method_args && method_args->child.nodes) {
+				for (size_t i = 0; i < method_args->child.nodes->length; i++)
+					if (!lf_value_ok(method_args->child.nodes->items[i], frame)) return 0;
+			}
+			return 1;
+		}
 		Node *callee = n->child.nodes->items[0], *args = n->child.nodes->length > 1 ? n->child.nodes->items[1] : NULL;
 		Node *stable = known_callee(callee);
 		if (!stable || !inline_call_ok(stable, args) || !args || !args->child.nodes) return 0;
@@ -3885,6 +3905,11 @@ static int lf_value_ok (Node *n, Node *frame) {
 	if (int_cast(n)) return lf_value_ok(nodes_get(n->child.nodes, 1), frame);
 	if (n->props == token_logical_and || n->props == token_logical_or)
 		return lf_value_ok(nodes_get(n->child.nodes, 0), frame) && lf_value_ok(nodes_get(n->child.nodes, 1), frame);
+	if (n->props == token_sizeof) {
+		Node *arg = nodes_get(n->child.nodes, 1);
+		if (!arg) arg = nodes_get(n->child.nodes, 0);
+		return lf_value_ok(arg, frame);
+	}
 	if (!lf_operator(n->props)) return 0;
 	return lf_value_ok(nodes_get(n->child.nodes, 0), frame) && lf_value_ok(nodes_get(n->child.nodes, 1), frame);
 }
@@ -4329,7 +4354,40 @@ static Text *lf_value (Node *n, Node *frame) {
 			put(&buf, ")");
 			return finish(&buf);
 		}
+		Node *method_args = NULL;
+		Node *method = lf_method_of(n, &method_args);
+		if (method) {
+			int64_t argc = method_args && method_args->child.nodes ? (int64_t)method_args->child.nodes->length : 0;
+			int64_t t = lf_tmp++;
+			Buf buf = buf_new();
+			put(&buf, "({i64 _lm");
+			put_i64(&buf, t);
+			put(&buf, "[");
+			put_i64(&buf, argc > 0 ? argc : 1);
+			put(&buf, "];");
+			for (int64_t i = 0; i < argc; i++) {
+				put(&buf, "_lm");
+				put_i64(&buf, t);
+				put(&buf, "[");
+				put_i64(&buf, i);
+				put(&buf, "]=");
+				put_text(&buf, lf_value(method_args->child.nodes->items[i], frame));
+				put(&buf, ";");
+			}
+			put(&buf, type_method(method->props, method->child.str));
+			put(&buf, "(");
+			put_i64(&buf, argc);
+			put(&buf, ",_lm");
+			put_i64(&buf, t);
+			put(&buf, ");})");
+			return finish(&buf);
+		}
 		return lf_inline(n, frame);
+	}
+	if (n->props == token_sizeof) {
+		Node *arg = nodes_get(n->child.nodes, 1);
+		if (!arg) arg = nodes_get(n->child.nodes, 0);
+		return lf_call("any_to_len", text_ascii("0"), lf_value(arg, frame));
 	}
 	if (int_cast(n)) return lf_call("any_to_cast", lf_value(rhs, frame), text_ascii("9"));
 	Text *fused = lf_fused(n, frame, 0);
@@ -5057,6 +5115,7 @@ static Text *lf_whole_loop (Node *n) {
 /* a scalar loop stays on integer coefficients when every literal is a whole number and every operator is +, - or * */
 static int lf_whole_ok (Node *n) {
 	if (!n) return 1;
+	if (n->token == token_method) return 0;
 	if (n->token == token_statement && (n->value == token_while || n->value == token_for)) return 0;
 	if (n->token == token_literal) {
 		if (n->value == token_number) return n->literal_exact == 1 && n->props == 0

@@ -6980,7 +6980,7 @@ static void rex_restore_state (RexMatch *m, i64 base) {
 }
 
 // Whether ch is in the class at pc. ASCII units use the bitmap rex_prepare appended.
-static int rex_class_has (const i64 *code, i64 pc, c32 ch, i64 flags) {
+static inline __attribute__((always_inline)) int rex_class_has (const i64 *code, i64 pc, c32 ch, i64 flags) {
 	i64 nranges = code[pc + 3];
 	i64 bits_at = pc + 4 + nranges * 2;
 	if (ch < 128) {
@@ -7681,13 +7681,17 @@ static i64 NAME (RexMatch *m, i64 start, i64 last) { \
 	const c32 *s = m->s + r->offset; \
 	uint32x4_t t0 = vdupq_n_u32((uint32_t)(r->filter == RF_FOLD ? (r->a | 32) : r->a)); \
 	uint32x4_t t1 = vdupq_n_u32((uint32_t)(r->filter == RF_FOLD ? 32 : (r->b - r->a))); \
-	for (; start + 8 <= last + 1; start += 8) { \
+	for (; start + 16 <= last + 1; start += 16) { \
 		uint32x4_t v0 = vld1q_u32((const uint32_t *)(s + start)); \
 		uint32x4_t v1 = vld1q_u32((const uint32_t *)(s + start + 4)); \
+		uint32x4_t v2 = vld1q_u32((const uint32_t *)(s + start + 8)); \
+		uint32x4_t v3 = vld1q_u32((const uint32_t *)(s + start + 12)); \
 		uint32x4_t x = (TEST(v0)); \
 		uint32x4_t y = (TEST(v1)); \
-		if (!ally_neon_any32(vorrq_u32(x, y))) continue; \
-		uint32_t mask = rex_mask(x) | (rex_mask(y) << 4); \
+		uint32x4_t z = (TEST(v2)); \
+		uint32x4_t w = (TEST(v3)); \
+		if (!ally_neon_any32(vorrq_u32(vorrq_u32(x, y), vorrq_u32(z, w)))) continue; \
+		uint32_t mask = rex_mask(x) | (rex_mask(y) << 4) | (rex_mask(z) << 8) | (rex_mask(w) << 12); \
 		if (!r->boundary) return start + __builtin_ctz(mask); \
 		while (mask) { \
 			i64 at = start + __builtin_ctz(mask); \
@@ -7793,12 +7797,16 @@ static i64 NAME (RexMatch *m, i64 start, i64 last) { \
 	const c32 *s = m->s + r->offset; \
 	rex_vec t0 = rex_vdup((uint32_t)(r->filter == RF_FOLD ? (r->a | 32) : r->a)); \
 	rex_vec t1 = rex_vdup((uint32_t)(r->filter == RF_FOLD ? 32 : (r->b - r->a))); \
-	for (; start + 8 <= last + 1; start += 8) { \
+	for (; start + 16 <= last + 1; start += 16) { \
 		rex_vec v0 = rex_vload(s + start); \
 		rex_vec v1 = rex_vload(s + start + 4); \
+		rex_vec v2 = rex_vload(s + start + 8); \
+		rex_vec v3 = rex_vload(s + start + 12); \
 		rex_vec x = (TEST(v0)); \
 		rex_vec y = (TEST(v1)); \
-		uint32_t mask = rex_vmask(x) | (rex_vmask(y) << 4); \
+		rex_vec z = (TEST(v2)); \
+		rex_vec w = (TEST(v3)); \
+		uint32_t mask = rex_vmask(x) | (rex_vmask(y) << 4) | (rex_vmask(z) << 8) | (rex_vmask(w) << 12); \
 		if (!mask) continue; \
 		if (!r->boundary) return start + __builtin_ctz(mask); \
 		while (mask) { \
@@ -7831,7 +7839,7 @@ static i64 rex_candidate (RexMatch *m, i64 start) {
 	if (start > last) return -1;
 	if (r->filter == RF_ANY && !r->boundary) return start;
 #ifdef REX_VECTOR
-	if (start + 8 <= last + 1) {
+	if (start + 16 <= last + 1) {
 		if (r->filter == RF_FOLD) start = rex_scan_filter_fold(m, start, last);
 		else if (!(m->flags & REX_FLAG_I)) {
 			if (r->filter == RF_ONE) start = rex_scan_filter_one(m, start, last);
@@ -8291,14 +8299,23 @@ static i64 rex_scan_one (const c32 *s, i64 from, i64 end, c32 ch) {
 	i64 i = from;
 #ifdef REX_NEON
 	uint32x4_t v = vdupq_n_u32(ch);
-	for (; i + 4 <= end; i += 4) {
-		uint32x4_t x = vceqq_u32(vld1q_u32((const uint32_t *)(s + i)), v);
-		if (ally_neon_any32(x)) return i + __builtin_ctz(rex_mask(x));
+	for (; i + 16 <= end; i += 16) {
+		uint32x4_t a0 = vceqq_u32(vld1q_u32((const uint32_t *)(s + i)), v);
+		uint32x4_t a1 = vceqq_u32(vld1q_u32((const uint32_t *)(s + i + 4)), v);
+		uint32x4_t a2 = vceqq_u32(vld1q_u32((const uint32_t *)(s + i + 8)), v);
+		uint32x4_t a3 = vceqq_u32(vld1q_u32((const uint32_t *)(s + i + 12)), v);
+		if (ally_neon_any32(vorrq_u32(vorrq_u32(a0, a1), vorrq_u32(a2, a3)))) {
+			uint32_t mask = rex_mask(a0) | (rex_mask(a1) << 4) | (rex_mask(a2) << 8) | (rex_mask(a3) << 12);
+			return i + __builtin_ctz(mask);
+		}
 	}
 #elif defined(REX_VECTOR)
 	rex_vec v = rex_vdup(ch);
-	for (; i + 4 <= end; i += 4) {
-		uint32_t mask = rex_vmask(rex_veq(rex_vload(s + i), v));
+	for (; i + 16 <= end; i += 16) {
+		uint32_t mask = rex_vmask(rex_veq(rex_vload(s + i), v))
+			| (rex_vmask(rex_veq(rex_vload(s + i + 4), v)) << 4)
+			| (rex_vmask(rex_veq(rex_vload(s + i + 8), v)) << 8)
+			| (rex_vmask(rex_veq(rex_vload(s + i + 12), v)) << 12);
 		if (mask) return i + __builtin_ctz(mask);
 	}
 #endif
@@ -8306,90 +8323,410 @@ static i64 rex_scan_one (const c32 *s, i64 from, i64 end, c32 ch) {
 	return -1;
 }
 
-// Search a pattern that is only a literal, before falling back to the interpreter.
-static int rex_literal_find (RexMatch *m, i64 from) {
-	const RexInfo *r = m->info;
-	const c32 *s = m->s;
-	const i64 *c = m->code;
-	i64 len = r->minlen;
-	i64 last = m->n - len;
-	i64 i = from;
-	if (i > last) return 0;
-	i64 p1 = r->p1, p2 = r->p2;
-	int fold = (int)(m->flags & REX_FLAG_I);
-	c32 c1 = (c32)c[2*p1+1], c2 = (c32)c[2*p2+1];
-	uint32_t mask1 = (fold && c1 >= 'A' && c1 <= 'Z') ? 32 : 0;
-	uint32_t mask2 = (fold && c2 >= 'A' && c2 <= 'Z') ? 32 : 0;
+// Whether the atom at p matches ch, without a full match object.
+static inline __attribute__((always_inline)) int rex_raw_atom (const i64 *c, i64 flags, i64 p, c32 ch) {
+	if (c[p] == REX_CHAR) {
+		if (!(flags & REX_FLAG_I)) return ch == (c32)c[p+1];
+		return rex_fold(ch) == rex_fold((c32)c[p+1]);
+	}
+	if (c[p] == REX_CLASS) {
+		if (!(flags & REX_FLAG_I) && c[p+3] == 1 && !c[p+2])
+			return (i64)ch >= c[p+4] && (i64)ch <= c[p+5];
+		return rex_class_has(c, p, ch, flags);
+	}
+	return (flags & REX_FLAG_S) || !rex_line(ch);
+}
 
-	// Non-ASCII letters can have several Unicode equivalents; search with the generic filter.
-	if (fold && (c1 >= 128 || c2 >= 128)) {
-		for (; i <= last; i++) {
-			if (rex_fold(s[i+p1]) != c1) continue;
-			int ok = 1;
-			for (i64 j = 0; j < len; j++) if (rex_fold(s[i+j]) != (c32)c[2*j+1]) { ok = 0; break; }
-			if (ok) {
-				m->caps[0] = i;
-				m->caps[1] = i + len;
-				return 1;
-			}
+// End index of a deterministic match at start, or -1. Capture writes are skipped.
+static inline __attribute__((always_inline)) i64 rex_det_end (const i64 *code, const RexInfo *r, i64 flags, i64 ncap, const c32 *s, i64 n, i64 start) {
+	if (ncap) return -1;
+	const RexDop *d = (const RexDop *)((const i64 *)r + r->dops);
+	i64 pos = start;
+	for (i64 k = 0; k < r->ndops; k++) {
+		// A required atom followed by the same greedy repeat is one plus-quantifier.
+		if (k + 1 < r->ndops && d[k].kind == 2 && d[k+1].kind == 5 && d[k].a == d[k+1].a && d[k].b == d[k+1].b) {
+			uint32_t lo = (uint32_t)d[k].a;
+			uint32_t width = (uint32_t)(d[k].b - d[k].a);
+			if (pos >= n || (uint32_t)(s[pos] - lo) > width) return -1;
+			pos++;
+			const c32 *p = s + pos, *end = s + n;
+			while (p < end && (uint32_t)(*p - lo) <= width) p++;
+			pos = p - s;
+			k++;
+			continue;
 		}
+		switch (d[k].kind) {
+		case 1:
+			if (pos >= n) return -1;
+			if (s[pos] != (c32)d[k].a &&
+			    (!(flags & REX_FLAG_I) || rex_fold(s[pos]) != (c32)d[k].a)) return -1;
+			pos++;
+			break;
+		case 2:
+			if (pos >= n || (uint32_t)(s[pos] - d[k].a) > (uint32_t)(d[k].b - d[k].a)) return -1;
+			pos++;
+			break;
+		case 3:
+			if (pos >= n || !rex_raw_atom(code, flags, d[k].pc, s[pos])) return -1;
+			pos++;
+			break;
+		case 4: {
+			c32 ch = (c32)d[k].a;
+			const c32 *p = s + pos, *end = s + n;
+			if (!(flags & REX_FLAG_I)) {
+				while (p < end && *p == ch) p++;
+			} else {
+				while (p < end && rex_fold(*p) == ch) p++;
+			}
+			pos = p - s;
+			break;
+		}
+		case 5: {
+			uint32_t lo = (uint32_t)d[k].a;
+			uint32_t width = (uint32_t)(d[k].b - d[k].a);
+			const c32 *p = s + pos, *end = s + n;
+			while (p < end && (uint32_t)(*p - lo) <= width) p++;
+			pos = p - s;
+			break;
+		}
+		case 6:
+			while (pos < n && rex_raw_atom(code, flags, d[k].pc, s[pos])) pos++;
+			break;
+		case 7:
+			break;
+		case 8:
+			if (!(pos == 0 || ((flags & REX_FLAG_M) && pos > 0 && rex_line(s[pos-1])))) return -1;
+			break;
+		case 9:
+			if (!(pos == n || ((flags & REX_FLAG_M) && pos < n && rex_line(s[pos])))) return -1;
+			break;
+		case 10: case 11: {
+			int left = pos > 0 && rex_word(s[pos-1]);
+			int right = pos < n && rex_word(s[pos]);
+			if ((left != right) != (d[k].kind == 10)) return -1;
+			break;
+		}
+		default:
+			return -1;
+		}
+	}
+	return pos;
+}
+
+// Bind a regex and subject for a search that does not backtrack.
+static inline __attribute__((always_inline)) void rex_open_lite (RexMatch *m, p64 rex, const c32 *s, i64 n) {
+	m->code = (const i64 *)rex[4];
+	m->ncode = rex[5];
+	m->s = s;
+	m->n = n;
+	m->ncap = rex[6];
+	m->flags = rex[7];
+	m->nquant = rex[8];
+	m->info = (const RexInfo *)rex[9];
+	m->limited = 0;
+	m->caps = m->local_caps;
+	m->prog = m->local_prog;
+	m->stack = m->local_stack;
+	m->arena = m->local_arena;
+	m->scratch = m->local_scratch;
+	m->delim_cache = -1;
+}
+
+// Choose the two rarest units of a literal, matching rex_prepare.
+static inline __attribute__((always_inline)) void rex_pair_pick (const c32 *pat, i64 len, i64 *p1, i64 *p2) {
+	i64 a = 0, b = len > 0 ? len - 1 : 0;
+	int f1 = 1000, f2 = 1000;
+	for (i64 j = 0; j < len; j++) {
+		int f = rex_frequency(pat[j]);
+		if (f < f1) { b = a; f2 = f1; a = j; f1 = f; }
+		else if (f < f2) { b = j; f2 = f; }
+	}
+	*p1 = a;
+	*p2 = b;
+}
+
+// One subject unit equals a literal unit, folding ASCII letters when asked.
+static inline __attribute__((always_inline)) int rex_lit_eq (c32 ch, c32 want, int fold) {
+	if (!fold || ch == want) return ch == want;
+	if (want < 128) {
+		if (want >= 'A' && want <= 'Z') return (ch | 32) == (c32)(want | 32);
 		return 0;
 	}
+	return rex_fold(ch) == want;
+}
 
-	for (; i <= last; ) {
-		uint32_t mask = 0;
-		int width = 1;
 #ifdef REX_NEON
-		if (i + 16 <= last + 1) {
-			uint32x4_t v1 = vdupq_n_u32(c1 | mask1), v2 = vdupq_n_u32(c2 | mask2);
-			uint32x4_t z1 = vdupq_n_u32(mask1), z2 = vdupq_n_u32(mask2);
-			uint32x4_t a[4];
-			for (int k = 0; k < 4; k++) {
-				uint32x4_t x = vld1q_u32((const uint32_t *)(s + i + 4*k + p1));
-				uint32x4_t y = vld1q_u32((const uint32_t *)(s + i + 4*k + p2));
-				a[k] = vandq_u32(vceqq_u32(vorrq_u32(x, z1), v1), vceqq_u32(vorrq_u32(y, z2), v2));
-			}
-			width = 16;
-			if (ally_neon_any32(vorrq_u32(vorrq_u32(a[0], a[1]), vorrq_u32(a[2], a[3]))))
-				mask = rex_mask(a[0]) | (rex_mask(a[1]) << 4) | (rex_mask(a[2]) << 8) | (rex_mask(a[3]) << 12);
-		} else
-#elif defined(REX_VECTOR)
-		if (i + 16 <= last + 1) {
-			rex_vec v1 = rex_vdup(c1 | mask1), v2 = rex_vdup(c2 | mask2);
-			rex_vec z1 = rex_vdup(mask1), z2 = rex_vdup(mask2);
-			rex_vec a[4];
-			for (int k = 0; k < 4; k++) {
-				rex_vec x = rex_vload(s + i + 4*k + p1);
-				rex_vec y = rex_vload(s + i + 4*k + p2);
-				a[k] = rex_vand(rex_veq(rex_vor(x, z1), v1), rex_veq(rex_vor(y, z2), v2));
-			}
-			width = 16;
-			rex_vec any = rex_vor(rex_vor(a[0], a[1]), rex_vor(a[2], a[3]));
-			if (rex_vmask(any))
-				mask = rex_vmask(a[0]) | (rex_vmask(a[1]) << 4) | (rex_vmask(a[2]) << 8) | (rex_vmask(a[3]) << 12);
-		} else
+// Nonzero when any 32-bit lane is set. Kept as one instruction so a miss skips mask packing.
+static inline __attribute__((always_inline)) uint32_t rex_neon_hit (uint32x4_t v) {
+	uint32_t hit;
+	__asm__ ("umaxv %s0, %1.4s" : "=w" (hit) : "w" (v));
+	return hit;
+}
 #endif
-		{
-			mask = ((s[i+p1] | mask1) == (c1 | mask1) && (s[i+p2] | mask2) == (c2 | mask2));
+
+// Literal unit j, from a copied pattern or from CHAR bytecode.
+static inline __attribute__((always_inline)) c32 rex_lit_want (const c32 *pat, const i64 *code, i64 j) {
+	return pat ? pat[j] : (c32)code[2*j + 1];
+}
+
+// First index of a literal at or after from, or -1. pat is used when non-NULL, otherwise code.
+static inline __attribute__((always_inline)) i64 rex_lit_at (const c32 *s, i64 n, i64 from, const c32 *pat, const i64 *code, i64 len, i64 p1, i64 p2, int fold) {
+	if (len <= 0) return from <= n ? from : -1;
+	if (from < 0) from = 0;
+	i64 last = n - len;
+	if (from > last) return -1;
+	c32 c1 = rex_lit_want(pat, code, p1), c2 = rex_lit_want(pat, code, p2);
+	uint32_t mask1 = (fold && c1 >= 'A' && c1 <= 'Z') ? 32 : 0;
+	uint32_t mask2 = (fold && c2 >= 'A' && c2 <= 'Z') ? 32 : 0;
+	if (fold && (c1 >= 128 || c2 >= 128)) {
+		for (i64 i = from; i <= last; i++) {
+			if (rex_fold(s[i+p1]) != rex_fold(c1)) continue;
+			int ok = 1;
+			for (i64 j = 0; j < len; j++) if (!rex_lit_eq(s[i+j], rex_lit_want(pat, code, j), 1)) { ok = 0; break; }
+			if (ok) return i;
+		}
+		return -1;
+	}
+	if (last - from < 32) {
+		for (i64 i = from; i <= last; i++) {
+			int ok = 1;
+			for (i64 j = 0; j < len; j++) if (!rex_lit_eq(s[i+j], rex_lit_want(pat, code, j), fold)) { ok = 0; break; }
+			if (ok) return i;
+		}
+		return -1;
+	}
+	i64 i = from;
+#ifdef REX_NEON
+	// ASCII subjects compare as bytes, so one load covers four times as many units.
+	if (c1 < 128 && c2 < 128) {
+		uint8x16_t b1 = vdupq_n_u8((uint8_t)(c1 | mask1)), b2 = vdupq_n_u8((uint8_t)(c2 | mask2));
+		uint8x16_t f1 = vdupq_n_u8((uint8_t)mask1), f2 = vdupq_n_u8((uint8_t)mask2);
+		for (; i + 16 <= last + 1; i += 16) {
+			uint32x4_t x0 = vld1q_u32((const uint32_t *)(s + i + p1));
+			uint32x4_t x1 = vld1q_u32((const uint32_t *)(s + i + p1 + 4));
+			uint32x4_t x2 = vld1q_u32((const uint32_t *)(s + i + p1 + 8));
+			uint32x4_t x3 = vld1q_u32((const uint32_t *)(s + i + p1 + 12));
+			uint32x4_t y0 = vld1q_u32((const uint32_t *)(s + i + p2));
+			uint32x4_t y1 = vld1q_u32((const uint32_t *)(s + i + p2 + 4));
+			uint32x4_t y2 = vld1q_u32((const uint32_t *)(s + i + p2 + 8));
+			uint32x4_t y3 = vld1q_u32((const uint32_t *)(s + i + p2 + 12));
+			uint32x4_t wide = vorrq_u32(vorrq_u32(vorrq_u32(x0, x1), vorrq_u32(x2, x3)), vorrq_u32(vorrq_u32(y0, y1), vorrq_u32(y2, y3)));
+			if (vmaxvq_u32(wide) > 127) { i = from; goto wide_scan; }
+			uint8x16_t p1b = vcombine_u8(vmovn_u16(vcombine_u16(vmovn_u32(x0), vmovn_u32(x1))), vmovn_u16(vcombine_u16(vmovn_u32(x2), vmovn_u32(x3))));
+			uint8x16_t p2b = vcombine_u8(vmovn_u16(vcombine_u16(vmovn_u32(y0), vmovn_u32(y1))), vmovn_u16(vcombine_u16(vmovn_u32(y2), vmovn_u32(y3))));
+			uint8x16_t hit = vandq_u8(vceqq_u8(vorrq_u8(p1b, f1), b1), vceqq_u8(vorrq_u8(p2b, f2), b2));
+			if (!vmaxvq_u8(hit)) continue;
+			uint8_t lanes[16];
+			vst1q_u8(lanes, hit);
+			for (int k = 0; k < 16; k++) {
+				if (!lanes[k]) continue;
+				i64 at = i + k;
+				int ok = 1;
+				for (i64 j = 0; j < len; j++) if (!rex_lit_eq(s[at+j], rex_lit_want(pat, code, j), fold)) { ok = 0; break; }
+				if (ok) return at;
+			}
+		}
+		goto scalar_tail;
+	}
+wide_scan: ;
+	uint32x4_t v1 = vdupq_n_u32(c1 | mask1), v2 = vdupq_n_u32(c2 | mask2);
+	uint32x4_t z1 = vdupq_n_u32(mask1), z2 = vdupq_n_u32(mask2);
+	for (; i + 32 <= last + 1; i += 32) {
+		uint32x4_t a0 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2)), z2), v2));
+		uint32x4_t a1 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1 + 4)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2 + 4)), z2), v2));
+		uint32x4_t a2 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1 + 8)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2 + 8)), z2), v2));
+		uint32x4_t a3 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1 + 12)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2 + 12)), z2), v2));
+		uint32x4_t a4 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1 + 16)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2 + 16)), z2), v2));
+		uint32x4_t a5 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1 + 20)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2 + 20)), z2), v2));
+		uint32x4_t a6 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1 + 24)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2 + 24)), z2), v2));
+		uint32x4_t a7 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1 + 28)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2 + 28)), z2), v2));
+		uint32x4_t any = vorrq_u32(vorrq_u32(vorrq_u32(a0, a1), vorrq_u32(a2, a3)), vorrq_u32(vorrq_u32(a4, a5), vorrq_u32(a6, a7)));
+		if (__builtin_expect(!rex_neon_hit(any), 1)) continue;
+		uint32_t mask = rex_mask(a0) | (rex_mask(a1) << 4) | (rex_mask(a2) << 8) | (rex_mask(a3) << 12)
+			| (rex_mask(a4) << 16) | (rex_mask(a5) << 20) | (rex_mask(a6) << 24) | (rex_mask(a7) << 28);
+		while (mask) {
+			i64 at = i + __builtin_ctz(mask);
+			int ok = 1;
+			for (i64 j = 0; j < len; j++) if (!rex_lit_eq(s[at+j], rex_lit_want(pat, code, j), fold)) { ok = 0; break; }
+			if (ok) return at;
+			mask &= mask - 1;
+		}
+	}
+	for (; i + 16 <= last + 1; i += 16) {
+		uint32x4_t a0 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2)), z2), v2));
+		uint32x4_t a1 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1 + 4)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2 + 4)), z2), v2));
+		uint32x4_t a2 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1 + 8)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2 + 8)), z2), v2));
+		uint32x4_t a3 = vandq_u32(vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p1 + 12)), z1), v1), vceqq_u32(vorrq_u32(vld1q_u32((const uint32_t *)(s + i + p2 + 12)), z2), v2));
+		if (__builtin_expect(!rex_neon_hit(vorrq_u32(vorrq_u32(a0, a1), vorrq_u32(a2, a3))), 1)) continue;
+		uint32_t mask = rex_mask(a0) | (rex_mask(a1) << 4) | (rex_mask(a2) << 8) | (rex_mask(a3) << 12);
+		while (mask) {
+			i64 at = i + __builtin_ctz(mask);
+			int ok = 1;
+			for (i64 j = 0; j < len; j++) if (!rex_lit_eq(s[at+j], rex_lit_want(pat, code, j), fold)) { ok = 0; break; }
+			if (ok) return at;
+			mask &= mask - 1;
+		}
+	}
+#elif defined(REX_VECTOR)
+	rex_vec v1 = rex_vdup(c1 | mask1), v2 = rex_vdup(c2 | mask2);
+	rex_vec z1 = rex_vdup(mask1), z2 = rex_vdup(mask2);
+	for (; i + 16 <= last + 1; i += 16) {
+		uint32_t mask = 0;
+		for (int k = 0; k < 4; k++) {
+			rex_vec x = rex_vload(s + i + 4*k + p1);
+			rex_vec y = rex_vload(s + i + 4*k + p2);
+			rex_vec a = rex_vand(rex_veq(rex_vor(x, z1), v1), rex_veq(rex_vor(y, z2), v2));
+			mask |= rex_vmask(a) << (4*k);
 		}
 		while (mask) {
 			i64 at = i + __builtin_ctz(mask);
 			int ok = 1;
-			if (!fold) {
-				for (i64 j = 0; j < len; j++) if (s[at+j] != (c32)c[2*j+1]) { ok = 0; break; }
-			} else {
-				for (i64 j = 0; j < len; j++) if (rex_fold(s[at+j]) != (c32)c[2*j+1]) { ok = 0; break; }
-			}
-			if (ok) {
-				m->caps[0] = at;
-				m->caps[1] = at + len;
-				return 1;
-			}
+			for (i64 j = 0; j < len; j++) if (!rex_lit_eq(s[at+j], rex_lit_want(pat, code, j), fold)) { ok = 0; break; }
+			if (ok) return at;
 			mask &= mask - 1;
 		}
-		i += width;
 	}
+#endif
+scalar_tail:
+	for (; i <= last; i++) {
+		if ((s[i+p1] | mask1) != (c1 | mask1) || (s[i+p2] | mask2) != (c2 | mask2)) continue;
+		int ok = 1;
+		for (i64 j = 0; j < len; j++) if (!rex_lit_eq(s[i+j], rex_lit_want(pat, code, j), fold)) { ok = 0; break; }
+		if (ok) return i;
+	}
+	return -1;
+}
+
+// First index of pat in s at or after from, or -1. fold compares ASCII letters by case.
+static inline __attribute__((always_inline)) i64 rex_find_units (const c32 *s, i64 n, i64 from, const c32 *pat, i64 len, int fold) {
+	i64 p1 = 0, p2 = len > 0 ? len - 1 : 0;
+	if (len > 0) rex_pair_pick(pat, len, &p1, &p2);
+	return rex_lit_at(s, n, from, pat, NULL, len, p1, p2, fold);
+}
+
+// Copy a run of CHAR instructions into pat. Returns the length, or -1 when the run is not only characters.
+static i64 rex_copy_chars (const i64 *c, i64 p, i64 end, c32 *pat, i64 cap) {
+	i64 n = 0;
+	while (p < end && c[p] == REX_CHAR) {
+		if (n >= cap) return -1;
+		pat[n++] = (c32)c[p+1];
+		p += 2;
+	}
+	return p == end ? n : -1;
+}
+
+// Whether the pattern is a positive fixed literal lookbehind followed by a literal.
+static inline __attribute__((always_inline)) int rex_look_shape (const i64 *c, i64 ncode, i64 *look_len, i64 *suf_at, i64 *suf_len) {
+	if (ncode < 2 || c[0] != REX_BEHIND || c[2]) return 0;
+	i64 after = c[1];
+	if (after < 6 || after > ncode) return 0;
+	i64 nlook = 0, p = 5;
+	while (p < after - 1) {
+		if (c[p] != REX_CHAR) return 0;
+		nlook++;
+		p += 2;
+	}
+	if (p != after - 1 || c[after - 1] != REX_BEHINDRET) return 0;
+	i64 ns = 0, q = after;
+	while (q < ncode && c[q] == REX_CHAR) { ns++; q += 2; }
+	if (q >= ncode || c[q] != REX_MATCH || nlook + ns <= 0) return 0;
+	*look_len = nlook;
+	*suf_at = after;
+	*suf_len = ns;
+	return 1;
+}
+
+// Search a positive literal lookbehind by finding the concatenated literal.
+static inline __attribute__((always_inline)) int rex_look_find (RexMatch *m, i64 from) {
+	i64 look_len = 0, suf_at = 0, suf_len = 0;
+	if (m->ncap || !rex_look_shape(m->code, m->ncode, &look_len, &suf_at, &suf_len)) return 0;
+	i64 total = look_len + suf_len;
+	c32 local[64];
+	c32 *pat = local;
+	if (total > 64) {
+		pat = malloc((size_t)total * sizeof(c32));
+		if (!pat) { rex_limit(m); return 0; }
+	}
+	i64 n = 0;
+	for (i64 p = 5; n < look_len; p += 2) pat[n++] = (c32)m->code[p+1];
+	for (i64 p = suf_at; n < total; p += 2) pat[n++] = (c32)m->code[p+1];
+	int fold = (int)(m->flags & REX_FLAG_I);
+	// The first-unit filter already points at the suffix, so only those starts need a compare.
+	for (i64 start = from; start <= m->n; ) {
+		start = rex_candidate(m, start);
+		if (start < 0) break;
+		int ok = start >= look_len && start + suf_len <= m->n;
+		if (ok) {
+			for (i64 j = 0; j < total; j++) {
+				c32 ch = m->s[start - look_len + j];
+				c32 want = pat[j];
+				if (fold ? rex_fold(ch) != rex_fold(want) : ch != want) { ok = 0; break; }
+			}
+		}
+		if (ok) {
+			if (pat != local) free(pat);
+			m->caps[0] = start;
+			m->caps[1] = start + suf_len;
+			return 1;
+		}
+		start++;
+	}
+	if (pat != local) free(pat);
 	return 0;
+}
+
+// Leftmost match among literal alternatives. Ties keep the earlier alternative.
+static inline __attribute__((always_inline)) int rex_alt_find (RexMatch *m, i64 from) {
+	const RexInfo *r = m->info;
+	i64 best = -1, best_len = 0;
+	int fold = (int)(m->flags & REX_FLAG_I);
+	for (i64 k = 0; k < r->nalt; k++) {
+		c32 local[32];
+		c32 *pat = local;
+		i64 p = r->alt[k], len = 0;
+		while (m->code[p] == REX_CHAR) { len++; p += 2; }
+		if (len > 32) {
+			pat = malloc((size_t)len * sizeof(c32));
+			if (!pat) { rex_limit(m); return 0; }
+		}
+		if (rex_copy_chars(m->code, r->alt[k], p, pat, len) != len) {
+			if (pat != local) free(pat);
+			return 0;
+		}
+		i64 at = rex_find_units(m->s, m->n, from, pat, len, fold);
+		if (pat != local) free(pat);
+		if (at >= 0 && (best < 0 || at < best)) {
+			best = at;
+			best_len = len;
+			if (best == from) break;
+		}
+	}
+	if (best < 0) return 0;
+	m->caps[0] = best;
+	m->caps[1] = best + best_len;
+	return 1;
+}
+
+// Copy a literal pattern out of bytecode. Returns NULL when allocation fails.
+static c32 *rex_lit_pat (const i64 *c, i64 len, c32 *local, i64 cap) {
+	c32 *pat = local;
+	if (len > cap) {
+		pat = malloc((size_t)len * sizeof(c32));
+		if (!pat) return NULL;
+	}
+	for (i64 j = 0; j < len; j++) pat[j] = (c32)c[2*j + 1];
+	return pat;
+}
+
+// Search a pattern that is only a literal, before falling back to the interpreter.
+static int rex_literal_find (RexMatch *m, i64 from) {
+	const RexInfo *r = m->info;
+	i64 len = r->minlen;
+	i64 at = rex_lit_at(m->s, m->n, from, NULL, m->code, len, r->p1, r->p2, (int)(m->flags & REX_FLAG_I));
+	if (at < 0) return 0;
+	m->caps[0] = at;
+	m->caps[1] = at + len;
+	return 1;
 }
 
 // Next candidate after a delimiter atom.
@@ -8419,6 +8756,12 @@ static int rex_find_from (RexMatch *m, i64 from) {
 	if (from < 0) from = 0;
 	const RexInfo *r = m->info;
 	if (r->literal) return rex_literal_find(m, from);
+	if (r->nalt) return rex_alt_find(m, from);
+	if (!m->ncap && m->ncode > 0 && m->code[0] == REX_BEHIND) {
+		i64 look_len = 0, suf_at = 0, suf_len = 0;
+		if (rex_look_shape(m->code, m->ncode, &look_len, &suf_at, &suf_len))
+			return rex_look_find(m, from);
+	}
 	for (i64 start = from; start <= m->n; start++) {
 		if (m->limited) return 0;
 		if (r->delimited && !r->anchored) start = rex_delim_candidate(m, start);
@@ -8429,25 +8772,44 @@ static int rex_find_from (RexMatch *m, i64 from) {
 	return 0;
 }
 
-// Search a subject and leave captures on the match.
-static int rex_search (p64 rex, const c32 *s, i64 n) {
+// Full search for patterns that need a match object. Kept out of line so an anchored test stays small.
+static __attribute__((noinline)) int rex_search_full (p64 rex, const c32 *s, i64 n) {
+	const RexInfo *r = (const RexInfo *)rex[9];
 	RexMatch m;
+	i64 look_len = 0, suf_at = 0, suf_len = 0;
+	int lite = r->literal || r->nalt || (!rex[6] && rex_look_shape((const i64 *)rex[4], rex[5], &look_len, &suf_at, &suf_len));
+	if (lite) {
+		rex_open_lite(&m, rex, s, n);
+		int hit = rex_find_from(&m, 0);
+		rex_finish(&m);
+		return hit;
+	}
 	rex_open(&m, rex, s, n);
 	int hit = rex_find_from(&m, 0);
 	rex_finish(&m);
 	return hit;
 }
 
+// Search a subject and leave captures on the match.
+static inline __attribute__((always_inline)) int rex_search (p64 rex, const c32 *s, i64 n) {
+	const RexInfo *r = (const RexInfo *)rex[9];
+	if (r->anchored && r->deterministic && rex[6] == 0)
+		return rex_det_end((const i64 *)rex[4], r, rex[7], 0, s, n, 0) >= 0;
+	return rex_search_full(rex, s, n);
+}
+
 
 // Characters of a string value, and their count.
-static s32 typ_units (i64 v, i64 *n);
+static inline __attribute__((always_inline)) s32 typ_units (i64 v, i64 *n);
 
 // rex.test(subject): true when the pattern matches.
-i64 typ_rex_test (i64 arc, p64 arv) {
-	if (arc < 2 || !rex_data(arv[0]) || !any_is_str(arv[1])) return IS_NIL;
+__attribute__((always_inline)) i64 typ_rex_test (i64 arc, p64 arv) {
+	if (arc < 2) return IS_NIL;
+	p64 rex = rex_data(arv[0]);
+	if (!rex || !any_is_str(arv[1])) return IS_NIL;
 	i64 n;
 	s32 h = typ_units(arv[1], &n);
-	return var_to_any(rex_search(rex_data(arv[0]), h, n));
+	return var_to_any(rex_search(rex, h, n));
 }
 
 // type helper methods: str.name(...) compiles to a direct call of typ_str_name(arc, arv), and each
@@ -8579,7 +8941,7 @@ i64 typ_str_trimEnd (i64 arc, p64 arv) { return typ_trim(arc, arv, 0, 1); }
 // the string helpers below share these pieces
 
 // characters of a string value, and their count
-static s32 typ_units (i64 v, i64 *n) {
+static inline __attribute__((always_inline)) s32 typ_units (i64 v, i64 *n) {
 	p64 obj = str_obj(v);
 	*n = len_to_get(obj, i64);
 	return mem_to_get(obj, s32);
@@ -8743,13 +9105,59 @@ static i64 typ_split (s32 h, i64 n, s32 k, i64 m, i64 limit, p64 out) {
 	return count;
 }
 
+static i64 typ_str_search_full (p64 rex, const c32 *h, i64 n);
+
 // str.search(s, pattern): start index of the first match, or -1; g does not change the start
 i64 typ_str_search (i64 arc, p64 arv) {
-	if (arc < 2 || !any_is_str(arv[0]) || !rex_data(arv[1])) return IS_NIL;
+	if (arc < 2 || !any_is_str(arv[0])) return IS_NIL;
+	p64 rex = rex_data(arv[1]);
+	if (!rex) return IS_NIL;
 	i64 n;
 	s32 h = typ_units(arv[0], &n);
+	const RexInfo *r = (const RexInfo *)rex[9];
+	if (r->literal) {
+		i64 at = rex_lit_at(h, n, 0, NULL, (const i64 *)rex[4], r->minlen, r->p1, r->p2, (int)(rex[7] & REX_FLAG_I));
+		return any_to_dec(at, 0);
+	}
+	i64 look_len = 0, suf_at = 0, suf_len = 0;
+	if (!rex[6] && rex_look_shape((const i64 *)rex[4], rex[5], &look_len, &suf_at, &suf_len)) {
+		const i64 *code = (const i64 *)rex[4];
+		i64 flags = rex[7];
+		int fold = (int)(flags & REX_FLAG_I);
+		i64 at = -1;
+		i64 from = look_len;
+		i64 last = n - suf_len;
+		while (from <= last) {
+			i64 start = from;
+			if (suf_len > 0 && !fold) {
+				start = rex_scan_one(h, from, last + 1, (c32)code[suf_at + 1]);
+				if (start < 0) break;
+			}
+			int ok = 1;
+			for (i64 j = 0; j < suf_len && ok; j++) {
+				c32 ch = h[start + j], want = (c32)code[suf_at + 2*j + 1];
+				if (fold ? rex_fold(ch) != rex_fold(want) : ch != want) ok = 0;
+			}
+			for (i64 j = 0; j < look_len && ok; j++) {
+				c32 ch = h[start - look_len + j], want = (c32)code[5 + 2*j + 1];
+				if (fold ? rex_fold(ch) != rex_fold(want) : ch != want) ok = 0;
+			}
+			if (ok) { at = start; break; }
+			from = start + 1;
+		}
+		return any_to_dec(at, 0);
+	}
+	return typ_str_search_full(rex, h, n);
+}
+
+// Search that needs a match object. Kept out of line so a literal search stays small.
+static __attribute__((noinline)) i64 typ_str_search_full (p64 rex, const c32 *h, i64 n) {
+	const RexInfo *r = (const RexInfo *)rex[9];
 	RexMatch m;
-	rex_open(&m, rex_data(arv[1]), h, n);
+	if (r->literal || r->nalt)
+		rex_open_lite(&m, rex, h, n);
+	else
+		rex_open(&m, rex, h, n);
 	i64 at = rex_find_from(&m, 0) ? m.caps[0] : -1;
 	rex_finish(&m);
 	return any_to_dec(at, 0);
@@ -8788,8 +9196,77 @@ static i64 rex_split (i64 subject, i64 needle, i64 limit) {
 	i64 n;
 	s32 h = typ_units(subject, &n);
 	if (limit == 0) return mem_to_any(mkarr_obj(0));
+	p64 data = rex_data(needle);
+	const RexInfo *split_info = (const RexInfo *)data[9];
+	if (data[6] == 0 && split_info->deterministic && !split_info->anchored) {
+		RexMatch m;
+		rex_open_lite(&m, data, h, n);
+		i64 local_a[64], local_b[64];
+		i64 *pa = local_a, *pb = local_b, cap = 64, np = 0;
+		i64 p = 0, q = 0, count = 0;
+		if (n == 0) {
+			i64 end = rex_det_end(m.code, split_info, m.flags, 0, h, n, 0);
+			p64 arr = mkarr_obj(end >= 0 ? 0 : 1);
+			if (end < 0) mem_to_get(arr, p64)[0] = mkstr(h, 0);
+			rex_finish(&m);
+			return mem_to_any(arr);
+		}
+		while (q < n && count < limit) {
+			if (split_info->delimited) q = rex_delim_candidate(&m, q);
+			else q = rex_candidate(&m, q);
+			if (q < 0 || q >= n) break;
+			i64 e = rex_det_end(m.code, split_info, m.flags, 0, h, n, q);
+			if (e < 0) { q++; continue; }
+			if (e > n) e = n;
+			if (e == p) { q++; continue; }
+			if (np == cap) {
+				i64 next = cap * 2;
+				i64 *na = malloc((size_t)next * sizeof(i64));
+				i64 *nb = malloc((size_t)next * sizeof(i64));
+				if (!na || !nb) { free(na); free(nb); rex_limit(&m); break; }
+				memcpy(na, pa, (size_t)np * sizeof(i64));
+				memcpy(nb, pb, (size_t)np * sizeof(i64));
+				if (pa != local_a) { free(pa); free(pb); }
+				pa = na; pb = nb; cap = next;
+			}
+			pa[np] = p;
+			pb[np] = q - p;
+			np++;
+			count++;
+			if (count == limit) break;
+			p = e;
+			q = p;
+		}
+		if (!m.limited && count < limit) {
+			if (np == cap) {
+				i64 next = cap * 2;
+				i64 *na = malloc((size_t)next * sizeof(i64));
+				i64 *nb = malloc((size_t)next * sizeof(i64));
+				if (!na || !nb) { free(na); free(nb); rex_limit(&m); }
+				else {
+					memcpy(na, pa, (size_t)np * sizeof(i64));
+					memcpy(nb, pb, (size_t)np * sizeof(i64));
+					if (pa != local_a) { free(pa); free(pb); }
+					pa = na; pb = nb; cap = next;
+				}
+			}
+			if (!m.limited) {
+				pa[np] = p;
+				pb[np] = n - p;
+				np++;
+			}
+		}
+		p64 arr = mkarr_obj(m.limited ? 0 : np);
+		if (!m.limited) {
+			p64 mem = mem_to_get(arr, p64);
+			for (i64 i = 0; i < np; i++) mem[i] = mkstr(h + pa[i], pb[i]);
+		}
+		if (pa != local_a) { free(pa); free(pb); }
+		rex_finish(&m);
+		return mem_to_any(arr);
+	}
 	RexMatch m;
-	rex_open(&m, rex_data(needle), h, n);
+	rex_open(&m, data, h, n);
 	p64 arr = mkarr_obj(0);
 	RexArray out = {arr, mem_to_get(arr, p64), 0, 0};
 	if (out.mem) out.cap = heap_size(out.mem) / (i64)sizeof(i64);
