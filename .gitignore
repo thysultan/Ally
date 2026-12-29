@@ -15,5 +15,6 @@ npm-debug.log
 coverage
 bin/
 builds/
+/ally
 thirdparty/tcc/
 thirdparty/tcc.partial/

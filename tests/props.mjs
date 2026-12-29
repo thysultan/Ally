@@ -9,7 +9,8 @@ import {spawnSync} from 'node:child_process'
 import {fileURLToPath} from 'node:url'
 
 const here = join(dirname(fileURLToPath(import.meta.url)), 'props')
-const ally = process.env.ALLY || join(here, '..', '..', 'builds', 'ally')
+const ally = process.env.ALLY || join(here, '..', '..', 'ally')
+const cache = join(here, '..', '..', 'builds', 'cache')
 const args = process.argv.slice(2)
 const update = args.includes('--update')
 const filter = args.find(arg => !arg.startsWith('--'))
@@ -40,7 +41,7 @@ for (const entry of readdirSync(here).filter(name => name.endsWith('.ally')).sor
 	const name = basename(entry, '.ally')
 	if (filter && name !== filter) continue
 	// a cc build defaults to -O2 --lto
-	const build = spawnSync(ally, ['--name', `props__${name}`, join(here, entry)], {encoding: 'utf8'})
+	const build = spawnSync(ally, ['--name', `props__${name}`, '--out', join(cache, `props__${name}`), join(here, entry)], {encoding: 'utf8'})
 	if (build.status !== 0) {
 		console.log(`FAIL ${name} (did not compile)\n${build.stderr}`)
 		failed = true

@@ -264,6 +264,8 @@ static Text *compile_export (int64_t value, NodeList *child, Node *frame, int64_
 static Text *compile_assemble (Text *body);
 /* Whether token appears anywhere in the tree. */
 static int frame_has (Node *node, int64_t token);
+/* Whether the tree contains a return, and set *maybe when a returned value may be a promise. */
+static int returns_in (Node *node, int skip_functions, int *maybe);
 /* Whether a flt variable is a field of an object frame, so it holds a boxed value. */
 static int flt_in_object (Node *child, Node *frame);
 /* Whether an expression is a flt value: a flt name, a cast, sqrt, or arithmetic that includes one. */
@@ -401,6 +403,9 @@ static Text *compile_typed (Node *fn, Node *expr, int64_t name);
 
 /* The body of main, kept for compile_part */
 static Text *state_body;
+/* Set when the program body itself returns. Main then jumps to _mx so drain still runs and the
+   process exits 0, instead of returning a boxed Ally value as the status. */
+static int state_main_return;
 
 /* the position object literals give each key, when they all give it the same one, which fast copies
    take as a constant once a check before them finds it learned */
@@ -468,6 +473,8 @@ static int cf_while_ok (Node *n);
 Text *compile_program (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
 	(void)frame;
 	dead_analyze(child);
+	int main_maybe = 0;
+	state_main_return = returns_in(child, 1, &main_maybe);
 	predict_n = 0;
 	if (predict_tab) {
 		for (int i = 0; i < predict_tab_cap; i++) predict_tab[i] = -1;
@@ -11078,6 +11085,8 @@ static Text *compile_return (int64_t value, NodeList *child, Node *frame, int64_
 		put(&buf, "goto _ie");
 		put_i64(&buf, inline_label);
 		put(&buf, ";");
+	} else if (!state_function_depth && !state_try_depth) {
+		put(&buf, "goto _mx;");
 	} else {
 		put(&buf, "return rax;");
 	}
@@ -11134,7 +11143,10 @@ static Text *compile_try (int64_t value, NodeList *child, Node *frame, int64_t s
 	put(&buf, "ally_jmp=tjp;");
 	if (!catches) {Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, handler, frame, stack, index);emit_sink=emit_inner;}
 	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 2), frame, stack, index);emit_sink=emit_inner;}
-	put(&buf, "if(tfg>0)ally_throw(ally_err);if(tfg<0){rax=rcx;return rax;}}");
+	put(&buf, "if(tfg>0)ally_throw(ally_err);if(tfg<0){rax=rcx;");
+	if (!state_function_depth && state_main_return) put(&buf, "goto _mx;");
+	else put(&buf, "return rax;");
+	put(&buf, "}}");
 	return finish(&buf);
 }
 
@@ -11357,7 +11369,9 @@ static void put_main (Buf *buf, Text *body) {
 	put_text(buf, &(Text){shape_setup.units, shape_setup.length});
 	put(buf, "do{");
 	put_text(buf, body);
-	put(buf, "}while(0);ally_loop_drain();return 0;}");
+	put(buf, "}while(0);");
+	if (state_main_return) put(buf, "_mx:;");
+	put(buf, "ally_loop_drain();return 0;}");
 }
 
 /* Which part compiles function i when the program is split into parts. Part 0 holds main; each

@@ -1,10 +1,10 @@
 // Golden checks for the C compiler: a no-regression gate on the C it generates and its error output.
 //
-//   node tests/parity/check.mjs --generate   rewrite the golden files from builds/ally
+//   node tests/parity/check.mjs --generate   rewrite the golden files from ./ally
 //   node tests/parity/check.mjs --golden     compare generated C with the goldens
 //   node tests/parity/check.mjs --errors     compare error output with the goldens
 //
-// Without a flag every mode runs. Build builds/ally first (make). Regenerate the goldens only
+// Without a flag every mode runs. Build ./ally first (make). Regenerate the goldens only
 // after checking that every difference is an intended change.
 import {readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync, statSync} from 'node:fs'
 import {join, relative, dirname, sep} from 'node:path'
@@ -14,7 +14,7 @@ import {startUrlServers} from '../url_harness.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = join(here, '..', '..')
-const ally = join(root, 'builds', 'ally')
+const ally = join(root, 'ally')
 const testsDir = join(root, 'tests')
 const golden = join(here, 'golden')
 const errorsDir = join(here, 'errors')

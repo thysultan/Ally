@@ -1,0 +1,14 @@
+import sys as {console}
+
+fun inner {
+	return 'fn'
+}
+
+console.print(inner())
+
+if true {
+	console.print('if')
+	return 'ignored'
+}
+
+console.print('unreachable')

@@ -12,7 +12,8 @@ import {spawnSync} from 'node:child_process'
 import {fileURLToPath} from 'node:url'
 
 const here = join(dirname(fileURLToPath(import.meta.url)), 'clbg')
-const ally = process.env.ALLY || join(here, '..', '..', 'builds', 'ally')
+const ally = process.env.ALLY || join(here, '..', '..', 'ally')
+const cache = join(here, '..', '..', 'builds', 'cache')
 const args = process.argv.slice(2)
 const update = args.includes('--update')
 const filter = args.find(arg => !arg.startsWith('--'))
@@ -55,7 +56,7 @@ let failed = false
 for (const entry of readdirSync(here).filter(name => name.endsWith('.ally')).sort()) {
 	const name = basename(entry, '.ally')
 	if (filter && name !== filter) continue
-	const build = spawnSync(ally, ['--name', `clbg__${name}`, join(here, entry)], {encoding: 'utf8'})
+	const build = spawnSync(ally, ['--name', `clbg__${name}`, '--out', join(cache, `clbg__${name}`), join(here, entry)], {encoding: 'utf8'})
 	if (build.status !== 0) {
 		console.log(`FAIL ${name} (did not compile)\n${build.stderr}`)
 		failed = true

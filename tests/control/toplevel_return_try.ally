@@ -1,0 +1,10 @@
+import sys as {console}
+
+try {
+	console.print('try')
+	return
+} finally {
+	console.print('finally')
+}
+
+console.print('after')

@@ -1,9 +1,12 @@
-/* ally: the native driver. It compiles one Ally program to C in <root>/builds/<name>.c, then builds
- * that C with cc into <root>/builds/<name>, linked with the runtime in <root>/builds/obj/runtime.o, and
- * prints the executable path. <root> is the parent of the directory holding ally.
+/* ally: the native driver. It compiles one Ally program to C in <root>/builds/cache/<name>.c, then
+ * builds that C with cc into <root>/builds/user/<name>, linked with the runtime in
+ * <root>/builds/cache/obj/runtime.o, and prints the executable path. <root> is the directory holding
+ * ally. --out writes the executable to the given path instead of builds/user.
  *
- *   ally [--emit] [--name <name>] [-O0|-O1|-O2|-O3|-Os] [--lto] [--tcc] [--parts <n>] [--rebuild] <file.ally>
+ *   ally [--emit] [--name <name>] [--out <path>] [-O0|-O1|-O2|-O3|-Os] [--lto] [--tcc] [--parts <n>] [--rebuild] <file.ally>
  *
+ * A lone <file.ally> writes the executable beside the source with the .ally suffix dropped, then
+ * runs it and exits with its status. A compile error stops before the run.
  * A large program is written as several C files, <name>.<i>.c, compiled at once and linked;
  * --parts sets how many.
  * --emit writes the generated C to stdout instead of building. The golden comparison uses it.
@@ -67,6 +70,24 @@ static char *utf8_of (Text *text) {
 static int exists (const char *path) {
 	struct stat info;
 	return stat(path, &info) == 0;
+}
+
+/* Whether path names a directory. */
+static int is_dir (const char *path) {
+	struct stat info;
+	return stat(path, &info) == 0 && S_ISDIR(info.st_mode);
+}
+
+/* Create path and every missing parent. */
+static void mkdir_p (const char *path) {
+	char *copy = cat(path, "");
+	for (char *p = copy + (copy[0] == '/'); *p; p++) {
+		if (*p != '/') continue;
+		*p = 0;
+		mkdir(copy, 0777);
+		*p = '/';
+	}
+	mkdir(copy, 0777);
 }
 
 /* Whether path names a regular file. */
@@ -144,6 +165,34 @@ static char *executable_path (const char *argv0) {
 	if (realpath(argv0, resolved)) return cat(resolved, "");
 	ally_fail();
 	return NULL;
+}
+
+/* The source path with a trailing .ally dropped, so a lone compile can write the binary beside it. */
+static char *without_ally (const char *file) {
+	size_t length = strlen(file);
+	if (length >= 5 && strcmp(file + length - 5, ".ally") == 0) {
+		char *out = arena_alloc(ally_arena, length - 4);
+		memcpy(out, file, length - 5);
+		out[length - 5] = 0;
+		return out;
+	}
+	return cat(file, "");
+}
+
+/* Runs the built program with inherited stdio and returns its exit status. A signal becomes 128 plus
+ * the signal number. */
+static int run_program (const char *executable) {
+	char *argv[] = {(char *)executable, NULL};
+	pid_t pid = 0;
+	if (posix_spawn(&pid, executable, NULL, NULL, argv, environ) != 0) {
+		fprintf(stderr, "ally: cannot run %s\n", executable);
+		return 1;
+	}
+	int status = 0;
+	if (waitpid(pid, &status, 0) < 0) return 1;
+	if (WIFEXITED(status)) return WEXITSTATUS(status);
+	if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+	return 1;
 }
 
 /* path.basename(file, path.extname(file)) */
@@ -761,19 +810,19 @@ typedef enum { RUNTIME_OBJECT, RUNTIME_LTO, RUNTIME_SHARED } RuntimeKind;
 #define SHARED_RUNTIME "libally.so"
 #endif
 
-/* <root>/builds/obj/runtime.o (or runtime.lto.o, or the shared library), compiled from
+/* <root>/builds/cache/obj/runtime.o (or runtime.lto.o, or the shared library), compiled from
  * <root>/etc/runtime.c when missing or older than runtime.c, runtime.h, or runtime-regex.h.
  * The LTO object is cc -O2 -flto; the others are cc -O2.
  * Builds run in parallel, so it is compiled under a private name and renamed into place. */
-static char *runtime_object (const char *root, const char *build, RuntimeKind kind) {
+static char *runtime_object (const char *root, const char *cache, RuntimeKind kind) {
 	char *etc = cat(root, "/etc");
 	char *source = cat(etc, "/runtime.c");
 	const char *name = kind == RUNTIME_LTO ? "runtime.lto.o" : kind == RUNTIME_SHARED ? SHARED_RUNTIME : "runtime.o";
-	char *object = cat(build, cat("/obj/", name));
+	char *object = cat(cache, cat("/obj/", name));
 	time_t built = modified(object);
 	if (built > modified(source) && built > modified(cat(etc, "/runtime.h")) && built > modified(cat(etc, "/runtime-regex.h"))) return object;
 
-	mkdir(cat(build, "/obj"), 0777);
+	mkdir_p(cat(cache, "/obj"));
 	char pid[32];
 	snprintf(pid, sizeof pid, ".%ld", (long)getpid());
 	char *temporary = cat(object, pid);
@@ -829,14 +878,14 @@ static size_t parts_for (Text *code, size_t parts, int lto) {
 	return parts;
 }
 
-/* Builds the parts of a split program as <build>/<stem>.<i>.c, compiled at once, then links them. */
-static int build_parts (const char *file, const char *build, const char *stem, const char *executable, const char *include, const char *level, const char *runtime, size_t parts) {
+/* Builds the parts of a split program as <cache>/<stem>.<i>.c, compiled at once, then links them. */
+static int build_parts (const char *file, const char *cache, const char *stem, const char *executable, const char *include, const char *level, const char *runtime, size_t parts, int report) {
 	char ***argvs = arena_alloc(ally_arena, parts * sizeof(char **));
 	char **objects = arena_alloc(ally_arena, parts * sizeof(char *));
 	for (size_t i = 0; i < parts; i++) {
 		char suffix[32];
 		snprintf(suffix, sizeof suffix, ".%zu", i);
-		char *base = cat(build, cat("/", cat(stem, suffix)));
+		char *base = cat(cache, cat("/", cat(stem, suffix)));
 		char *source = cat(base, ".c");
 		objects[i] = cat(base, ".o");
 		write_text(source, compile_part(i, parts));
@@ -853,7 +902,7 @@ static int build_parts (const char *file, const char *build, const char *stem, c
 		argv[9] = NULL;
 		argvs[i] = argv;
 	}
-	char *log = cat(build, cat("/", cat(stem, ".log")));
+	char *log = cat(cache, cat("/", cat(stem, ".log")));
 	if (run_cc_parallel(argvs, parts, log, file) != 0) return 1;
 
 	char **link = arena_alloc(ally_arena, (parts + 6) * sizeof(char *));
@@ -870,7 +919,7 @@ static int build_parts (const char *file, const char *build, const char *stem, c
 		fprintf(stderr, "ally: C compilation failed for %s\n%s\n", file, errors);
 		return 1;
 	}
-	printf("%s\n", executable);
+	if (report) printf("%s\n", executable);
 	return 0;
 }
 
@@ -950,25 +999,30 @@ static void write_key (const char *key_path, const char *key) {
 	fclose(written);
 }
 
-/* Writes <build>/<stem>.c, then compiles it with the runtime into <build>/<stem>: with cc at the
- * optimization level level (i.e. "-O2"), or with tcc, which does not optimize. A cc build links
- * runtime.lto.o with -flto. A large program is built in parts only when LTO is off. A program whose C, command and runtime are those
- * of the executable already there is not built again, which also spares the operating system's check
- * of a new executable on its first launch; <build>/<stem>.key records them. */
-static int build_program (const char *file, const char *name, const char *argv0, Text *code, const char *level, int lto, size_t parts, int tcc, int rebuild) {
-	char *root = dirname_of(dirname_of(executable_path(argv0)));
+/* Writes <cache>/<stem>.c, then compiles it with the runtime into <user>/<stem>, or into out when
+ * given: with cc at the optimization level level (i.e. "-O2"), or with tcc, which does not optimize.
+ * A cc build links runtime.lto.o with -flto. A large program is built in parts only when LTO is off.
+ * A program whose C, command and runtime are those of the executable already there is not built again,
+ * which also spares the operating system's check of a new executable on its first launch;
+ * <cache>/<stem>.key records them. */
+static int build_program (const char *file, const char *name, const char *out, const char *argv0, Text *code, const char *level, int lto, size_t parts, int tcc, int rebuild, int report) {
+	char *root = dirname_of(executable_path(argv0));
 	char *build = cat(root, "/builds");
+	char *cache = cat(build, "/cache");
+	char *user = cat(build, "/user");
 	char *stem = stem_of(name);
-	char *source = cat(build, cat("/", cat(stem, ".c")));
-	char *executable = cat(build, cat("/", stem));
-	char *key_path = cat(build, cat("/", cat(stem, ".key")));
+	char *source = cat(cache, cat("/", cat(stem, ".c")));
+	char *executable = out ? out : cat(user, cat("/", stem));
+	char *key_path = cat(cache, cat("/", cat(stem, ".key")));
 	char *include = cat("-I", cat(root, "/etc"));
 
-	mkdir(build, 0777);
+	mkdir_p(cache);
+	mkdir_p(user);
+	mkdir_p(dirname_of(executable));
 	char *bundle = NULL;
 	char *compiler = tcc ? find_tcc(root, &bundle) : NULL;
 	if (tcc && !compiler) fprintf(stderr, "ally: no tcc (make tcc fetches one), building with cc %s\n", level);
-	char *object = runtime_object(root, build, compiler ? RUNTIME_SHARED : lto ? RUNTIME_LTO : RUNTIME_OBJECT);
+	char *object = runtime_object(root, cache, compiler ? RUNTIME_SHARED : lto ? RUNTIME_LTO : RUNTIME_OBJECT);
 	if (!object) return 1;
 
 	char *argv[24];
@@ -983,9 +1037,9 @@ static int build_program (const char *file, const char *name, const char *argv0,
 		}
 		argv[at++] = include;
 		argv[at++] = source;
-		argv[at++] = cat("-L", cat(build, "/obj"));
+		argv[at++] = cat("-L", cat(cache, "/obj"));
 		argv[at++] = "-lally";
-		argv[at++] = cat("-Wl,-rpath,", cat(build, "/obj"));
+		argv[at++] = cat("-Wl,-rpath,", cat(cache, "/obj"));
 #ifndef __APPLE__
 		argv[at++] = "-lm";
 #endif
@@ -1014,12 +1068,12 @@ static int build_program (const char *file, const char *name, const char *argv0,
 
 	char *key = build_key(code, argv, root, object);
 	if (!rebuild && build_current(executable, key_path, key)) {
-		printf("%s\n", executable);
+		if (report) printf("%s\n", executable);
 		return 0;
 	}
 	unlink(key_path);
 	if (parts > 1) {
-		if (build_parts(file, build, stem, executable, include, level, object, parts) != 0) return 1;
+		if (build_parts(file, cache, stem, executable, include, level, object, parts, report) != 0) return 1;
 		write_key(key_path, key);
 		return 0;
 	}
@@ -1030,7 +1084,7 @@ static int build_program (const char *file, const char *name, const char *argv0,
 		return 1;
 	}
 	write_key(key_path, key);
-	printf("%s\n", executable);
+	if (report) printf("%s\n", executable);
 	return 0;
 }
 
@@ -1038,24 +1092,28 @@ static int build_program (const char *file, const char *name, const char *argv0,
 
 /* Print the command line usage. */
 static void usage (void) {
-	fprintf(stderr, "usage: ally [--emit] [--name <name>] [-O0|-O1|-O2|-O3|-Os] [--lto] [--tcc] [--parts <n>] [--rebuild] <file.ally>\n");
+	fprintf(stderr, "usage: ally [--emit] [--name <name>] [--out <path>] [-O0|-O1|-O2|-O3|-Os] [--lto] [--tcc] [--parts <n>] [--rebuild] <file.ally>\n");
 }
 
-/* Parse flags, compile the given file, and either emit C or build the executable. */
+/* Parse flags, compile the given file, and either emit C, build the executable, or build and run it. */
 int main (int argc, char **argv) {
 	int emit = 0;
 	int lto = 1;
 	int tcc = 0;
 	int rebuild = 0;
+	int run = argc == 2;
 	size_t parts = 0;
 	const char *file = NULL;
 	const char *name = NULL;
+	const char *out_path = NULL;
 	const char *level = "-O2";
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--emit") == 0) {
 			emit = 1;
 		} else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
 			name = argv[++i];
+		} else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
+			out_path = argv[++i];
 		} else if (strcmp(argv[i], "--lto") == 0) {
 			lto = 1;
 		} else if (strcmp(argv[i], "--tcc") == 0) {
@@ -1108,5 +1166,17 @@ int main (int argc, char **argv) {
 	}
 	if (!name) name = default_name(file);
 	if (tcc) lto = 0;
-	return build_program(file, name, argv[0], code, level, lto, parts, tcc, rebuild);
+	if (run) out_path = without_ally(file);
+	char *output = NULL;
+	if (out_path) {
+		output = resolve_path(cwd_path(), out_path);
+		if (is_dir(output) || (out_path[0] && out_path[strlen(out_path) - 1] == '/')) output = cat(output, cat("/", stem_of(name)));
+	}
+	if (run && output && strcmp(output, absolute) == 0) {
+		fprintf(stderr, "ally: cannot write the executable over %s\n", file);
+		return 1;
+	}
+	int built = build_program(file, name, output, argv[0], code, level, lto, parts, tcc, rebuild, !run);
+	if (built != 0 || !run) return built;
+	return run_program(output);
 }

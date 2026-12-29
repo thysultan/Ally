@@ -9,7 +9,8 @@ import {availableParallelism} from 'node:os'
 import {startUrlServers} from './url_harness.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const ally = join(here, '..', 'builds', 'ally')
+const ally = join(here, '..', 'ally')
+const cache = join(here, '..', 'builds', 'cache')
 
 function run (command, args, timeout, env) {
 	return new Promise(resolve => {
@@ -41,7 +42,7 @@ async function compile (program, env) {
 
 	// these programs check behavior, not speed: tcc builds them many times faster than cc, and
 	// without a tcc (make tcc) cc -O0 does
-	const build = await run(ally, ['--name', name, '--tcc', '-O0', program], undefined, env)
+	const build = await run(ally, ['--name', name, '--out', join(cache, name), '--tcc', '-O0', program], undefined, env)
 	if (build.error) return {short: 'did not compile', long: `cannot run ${ally} (run make): ${build.error.message}`}
 	if (build.status !== 0) return {short: 'did not compile', long: build.stderr.replace(/\n$/, '')}
 	return {binary: build.stdout.replace(/\n$/, ''), expected}

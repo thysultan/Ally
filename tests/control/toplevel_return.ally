@@ -1,0 +1,5 @@
+import sys as {console}
+
+console.print('before')
+return
+console.print('after')

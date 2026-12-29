@@ -1,0 +1,8 @@
+import sys as {console}
+
+for i of 0..3 {
+	console.print(i)
+	if i == 1 { return }
+}
+
+console.print('after')
