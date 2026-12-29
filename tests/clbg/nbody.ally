@@ -31,10 +31,9 @@ fun offsetMomentum {
 		py += b.vy * b.mass
 		pz += b.vz * b.mass
 	}
-	var sun = bodies[0]
-	sun.vx = 0 - px / SOLAR_MASS
-	sun.vy = 0 - py / SOLAR_MASS
-	sun.vz = 0 - pz / SOLAR_MASS
+	bodies[0].vx = 0 - px / SOLAR_MASS
+	bodies[0].vy = 0 - py / SOLAR_MASS
+	bodies[0].vz = 0 - pz / SOLAR_MASS
 }
 
 fun advance dec dt {
