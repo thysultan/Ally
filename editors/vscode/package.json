@@ -1,0 +1,35 @@
+{
+  "name": "ally-language",
+  "displayName": "Ally",
+  "description": "Syntax highlighting for the Ally programming language",
+  "version": "0.0.1",
+  "publisher": "ally",
+  "engines": {
+    "vscode": "^1.74.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "ally",
+        "aliases": [
+          "Ally",
+          "ally"
+        ],
+        "extensions": [
+          ".ally"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "ally",
+        "scopeName": "source.ally",
+        "path": "./syntaxes/ally.tmLanguage.json"
+      }
+    ]
+  }
+}

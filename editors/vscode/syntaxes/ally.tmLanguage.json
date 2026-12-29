@@ -1,0 +1,308 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Ally",
+  "scopeName": "source.ally",
+  "fileTypes": ["ally"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#regex" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#declarations" },
+    { "include": "#keywords" },
+    { "include": "#operators" },
+    { "include": "#punctuation" },
+    { "include": "#calls" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.ally",
+          "begin": "//",
+          "beginCaptures": {
+            "0": { "name": "punctuation.definition.comment.ally" }
+          },
+          "end": "$"
+        },
+        {
+          "name": "comment.block.ally",
+          "begin": "/\\*",
+          "beginCaptures": {
+            "0": { "name": "punctuation.definition.comment.begin.ally" }
+          },
+          "end": "\\*/",
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.comment.end.ally" }
+          }
+        }
+      ]
+    },
+    "regex": {
+      "name": "string.regexp.ally",
+      "begin": "#/",
+      "beginCaptures": {
+        "0": { "name": "punctuation.definition.regexp.begin.ally" }
+      },
+      "end": "/([A-Za-z]*)",
+      "endCaptures": {
+        "1": { "name": "keyword.other.regexp.flags.ally" }
+      },
+      "patterns": [
+        {
+          "name": "constant.character.escape.ally",
+          "match": "\\\\."
+        },
+        {
+          "name": "constant.other.character-class.regexp.ally",
+          "begin": "\\[",
+          "end": "\\]",
+          "patterns": [
+            {
+              "name": "constant.character.escape.ally",
+              "match": "\\\\."
+            }
+          ]
+        },
+        {
+          "name": "keyword.control.anchor.regexp.ally",
+          "match": "\\^|\\$"
+        },
+        {
+          "name": "keyword.operator.quantifier.regexp.ally",
+          "match": "[*+?]\\??|\\{\\d+(?:,\\d*)?\\}\\??"
+        },
+        {
+          "name": "keyword.operator.or.regexp.ally",
+          "match": "\\|"
+        },
+        {
+          "name": "punctuation.definition.group.regexp.ally",
+          "match": "[()]"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        { "include": "#string-double" },
+        { "include": "#string-single" }
+      ]
+    },
+    "string-double": {
+      "name": "string.quoted.double.ally",
+      "begin": "\"",
+      "beginCaptures": {
+        "0": { "name": "punctuation.definition.string.begin.ally" }
+      },
+      "end": "\"",
+      "endCaptures": {
+        "0": { "name": "punctuation.definition.string.end.ally" }
+      },
+      "patterns": [
+        { "include": "#string-escape" },
+        { "include": "#interpolation" }
+      ]
+    },
+    "string-single": {
+      "name": "string.quoted.single.ally",
+      "begin": "'",
+      "beginCaptures": {
+        "0": { "name": "punctuation.definition.string.begin.ally" }
+      },
+      "end": "'",
+      "endCaptures": {
+        "0": { "name": "punctuation.definition.string.end.ally" }
+      },
+      "patterns": [
+        { "include": "#string-escape" },
+        { "include": "#interpolation" }
+      ]
+    },
+    "string-escape": {
+      "name": "constant.character.escape.ally",
+      "match": "\\\\."
+    },
+    "interpolation": {
+      "name": "meta.interpolation.ally",
+      "begin": "@\\(",
+      "beginCaptures": {
+        "0": { "name": "punctuation.definition.interpolation.begin.ally" }
+      },
+      "end": "\\)",
+      "endCaptures": {
+        "0": { "name": "punctuation.definition.interpolation.end.ally" }
+      },
+      "patterns": [
+        { "include": "#interpolation-parens" },
+        { "include": "$self" }
+      ]
+    },
+    "interpolation-parens": {
+      "begin": "\\(",
+      "end": "\\)",
+      "patterns": [
+        { "include": "#interpolation-parens" },
+        { "include": "$self" }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.binary.ally",
+          "match": "\\b0[bB][01_]+[A-Za-z_]*"
+        },
+        {
+          "name": "constant.numeric.hex.ally",
+          "match": "\\b0[xX][0-9a-fA-F_]+[A-Za-z_]*"
+        },
+        {
+          "name": "constant.numeric.hex.ally",
+          "match": "#[0-9a-fA-F_]+"
+        },
+        {
+          "name": "constant.numeric.octal.ally",
+          "match": "\\b0[oO][0-7_]+[A-Za-z_]*"
+        },
+        {
+          "name": "constant.numeric.octal.ally",
+          "match": "\\b0[0-7][0-7_]*[A-Za-z_]*"
+        },
+        {
+          "name": "constant.numeric.decimal.ally",
+          "match": "\\b[0-9][0-9_]*(?:\\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?[A-Za-z_]*"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(import)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "keyword.control.import.ally" },
+            "2": { "name": "entity.name.namespace.ally" }
+          }
+        },
+        {
+          "match": "\\b(fun)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "storage.type.function.ally" },
+            "2": { "name": "entity.name.function.ally" }
+          }
+        },
+        {
+          "match": "\\b(def)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "storage.type.class.ally" },
+            "2": { "name": "entity.name.type.class.ally" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "constant.language.ally",
+          "match": "\\b(?:true|false|null)\\b"
+        },
+        {
+          "name": "storage.type.ally",
+          "match": "\\b(?:dec|int|flt|str|obj|nil|var)\\b"
+        },
+        {
+          "name": "storage.type.function.ally",
+          "match": "\\b(?:fun|def)\\b"
+        },
+        {
+          "name": "keyword.control.ally",
+          "match": "\\b(?:if|else|for|in|of|while|do|switch|case|try|catch|finally|continue|break|return|throw|import|export|as|from|extends|await|yield|async|asm)\\b"
+        },
+        {
+          "name": "keyword.operator.word.ally",
+          "match": "\\b(?:typeof|sizeof|keyof|instanceof|void|is|or|not|and)\\b"
+        },
+        {
+          "name": "variable.language.super.ally",
+          "match": "\\bsuper\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.assignment.ally",
+          "match": "\\*\\*=|<<<=|>>>="
+        },
+        {
+          "name": "keyword.operator.assignment.ally",
+          "match": "<<=|>>=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|\\?="
+        },
+        {
+          "name": "keyword.operator.comparison.ally",
+          "match": "===|!==|==|!=|<=|>="
+        },
+        {
+          "name": "keyword.operator.logical.ally",
+          "match": "&&|\\|\\||\\?\\?"
+        },
+        {
+          "name": "keyword.operator.arrow.ally",
+          "match": "=>"
+        },
+        {
+          "name": "keyword.operator.range.ally",
+          "match": "\\.\\.\\.|\\.\\."
+        },
+        {
+          "name": "keyword.operator.optional.ally",
+          "match": "\\?\\.|\\?"
+        },
+        {
+          "name": "keyword.operator.bitwise.ally",
+          "match": "<<<|>>>|<<|>>"
+        },
+        {
+          "name": "keyword.operator.arithmetic.ally",
+          "match": "\\*\\*|\\+\\+|--"
+        },
+        {
+          "name": "keyword.operator.ally",
+          "match": "[=+\\-*/%<>!&|^~]"
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "name": "punctuation.accessor.ally",
+          "match": "\\."
+        },
+        {
+          "name": "punctuation.separator.ally",
+          "match": "[,;:]"
+        },
+        {
+          "name": "punctuation.section.ally",
+          "match": "[(){}\\[\\]]"
+        },
+        {
+          "name": "punctuation.definition.interpolation.ally",
+          "match": "@"
+        }
+      ]
+    },
+    "calls": {
+      "patterns": [
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "captures": {
+            "1": { "name": "entity.name.function.ally" }
+          }
+        },
+        {
+          "name": "variable.other.ally",
+          "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
+        }
+      ]
+    }
+  }
+}
