@@ -2,7 +2,7 @@
   "name": "ally-language",
   "displayName": "Ally",
   "description": "Syntax highlighting for the Ally programming language",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "publisher": "ally",
   "engines": {
     "vscode": "^1.74.0"
