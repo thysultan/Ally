@@ -9,7 +9,7 @@
 #include <stdlib.h>   // malloc, realloc, free, exit, strtoll
 #include <string.h>   // memset, memcpy, memcmp
 #include <setjmp.h>   // jmp_buf
-#include <stdint.h>
+#include <stdint.h>   // uint_least32_t, uint64_t, int64_t
 #include <time.h>     // time, seeds math.random
 #include <errno.h>    // EEXIST
 #include <sys/stat.h> // mkdir
