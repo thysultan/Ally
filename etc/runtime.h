@@ -608,8 +608,24 @@ warm i64 ally_sqrt_pack (unsigned __int128 m, i64 e) {
 	return cof_to_dec((i64)q) | exp_to_dec(e);
 }
 
+// Exact integer square root of a 64-bit value, using 64-bit divides only.
+static inline u64 ally_isqrt64 (u64 x) {
+	u64 r, q, next;
+	if (x < 2) return x;
+	r = 1ULL << ((64 - __builtin_clzll(x) + 1) / 2);
+	for (;;) {
+		q = x / r;
+		next = (r + q) >> 1;
+		if (next >= r) break;
+		r = next;
+	}
+	while ((unsigned __int128)r * r > x) r--;
+	while ((unsigned __int128)(r + 1) * (r + 1) <= x) r++;
+	return r;
+}
+
 // Square-root a nonnegative dec64 with an integer root and a sticky digit, then pack once; a negative coefficient returns null.
-warm i64 ally_sqrt_dec (i64 v) {
+hot i64 ally_sqrt_dec (i64 v) {
 	i64 c = get_to_cof(v), e = any_to_exo(v);
 	if (c < 0) return IS_NIL;
 	if (c == 0) return 0;
@@ -623,14 +639,13 @@ warm i64 ally_sqrt_dec (i64 v) {
 	if (e & 1) { n *= 10; e--; }
 	u64 hi = (u64)(n >> 64);
 	int nbits = hi ? 128 - __builtin_clzll(hi) : 64 - __builtin_clzll((u64)n);
-	unsigned __int128 r = (unsigned __int128)1 << ((nbits + 1) / 2);
+	int shift = nbits > 64 ? nbits - 64 : 0;
+	unsigned __int128 r;
+	if (shift & 1) shift++;
+	r = (unsigned __int128)ally_isqrt64((u64)(n >> shift)) << (shift / 2);
 	if (!r) r = 1;
-	for (int step = 0; step < 8; step++) {
-		unsigned __int128 q = n / r;
-		unsigned __int128 next = (r + q) / 2;
-		if (next >= r) break;
-		r = next;
-	}
+	r = (r + n / r) / 2;
+	if (!r) r = 1;
 	while (r * r > n) r--;
 	while ((r + 1) * (r + 1) <= n) r++;
 	unsigned __int128 sticky = r * 10 + (r * r != n);
@@ -1133,7 +1148,7 @@ static inline __attribute__((always_inline)) unsigned __int128 dec_divmod_p10 (u
 
 // Round an unrounded fused sum once, half away from zero, matching the GitHub multiply-add value.
 // One division decides the kept digits. A second division runs only when that round no longer fits.
-static inline i64 dec_pack_fused_fast (__int128 c, i64 e) {
+hot i64 dec_pack_fused_fast (__int128 c, i64 e) {
 	if (!c) return 0;
 	if (e >= -127 && e <= 127 && c >= DEC_COF_MIN && c <= DEC_COF_MAX)
 		return cof_to_dec((i64)c) | exp_to_dec(e);
@@ -1145,6 +1160,30 @@ static inline i64 dec_pack_fused_fast (__int128 c, i64 e) {
 	if (k > 24) return dec_pack_fused(c, e);
 	unsigned __int128 mag = (unsigned __int128)m;
 	unsigned __int128 limit = (unsigned __int128)(DEC_COF_MAX + neg);
+	/* Rounding past the top coefficient needs one extra dropped digit. The
+	   threshold is tabulated through 19 digits and computed for 20 and 21. */
+	if (k < 20) {
+		if (mag >= (unsigned __int128)dec_round_at[neg][k]) k++;
+	} else if (k <= 21) {
+		unsigned __int128 pwr = (unsigned __int128)dec_p10_table[k];
+		if (mag >= limit * pwr + pwr / 2) k++;
+	}
+	{
+		unsigned __int128 rem, p = (unsigned __int128)dec_p10_table[k], q;
+		if (!(mag >> 64) && k <= 18) {
+			u64 d = (u64)p, v = (u64)mag, r;
+			q = v / d;
+			r = v - (u64)q * d;
+			rem = r;
+		} else q = dec_divmod_p10(mag, k, &rem);
+		q += rem >= p - rem;
+		if (q <= limit) {
+			e += k;
+			if (e > 127) return IS_NIL;
+			i64 s = (i64)q;
+			return s ? cof_to_dec(neg ? -s : s) | exp_to_dec(e) : 0;
+		}
+	}
 	for (;;) {
 		unsigned __int128 rem, p = (unsigned __int128)dec_p10_table[k], q;
 		if (!(mag >> 64) && k <= 18) {
