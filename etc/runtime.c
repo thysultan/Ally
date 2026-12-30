@@ -9000,7 +9000,8 @@ static int rex_try_at (RexMatch *m, i64 start) {
 }
 
 // Index of ch in [from, end), or -1 when it is absent. ASCII characters are one byte.
-static i64 rex_scan_one (const u08 *s, i64 from, i64 end, c32 ch) {
+// 8-byte alignment keeps this scan on the fast fetch path when earlier runtime code changes size.
+static i64 __attribute__((aligned(8))) rex_scan_one (const u08 *s, i64 from, i64 end, c32 ch) {
 	if (from < 0) from = 0;
 	if (from >= end) return -1;
 	if (ch < 0x80) {
