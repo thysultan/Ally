@@ -497,6 +497,21 @@ static i64 mkstr (const u08 *chars, i64 len) {
 	return str_to_any(obj);
 }
 
+// Empty string payload of len bytes. *chars is writable until the next allocation.
+static i64 mkstr_bytes (i64 len, s32 *chars) {
+	p64 mem;
+	p64 obj = boxed_new(len + 1, &mem, 0);
+	blk_kind_set(obj, KIND_STR);
+	s32 chars_at = (s32)mem;
+	if (__builtin_expect((p08)obj - 16 < heap_dirty, 0)) memset(chars_at, 0, (size_t)blk_size(mem));
+	else chars_at[len] = 0;
+	mem[-1] = len;
+	len_to_set(obj, len);
+	fun_to_set(obj, &fun_of_str);
+	*chars = chars_at;
+	return str_to_any(obj);
+}
+
 // String value copied from a C string of bytes.
 static i64 mkcstr (const char *s) {
 	i64 len = (i64)strlen(s);
@@ -4527,18 +4542,57 @@ static i64 mkutf8 (const unsigned char *bytes, size_t count) {
 	return r;
 }
 
-// Malloc'd UTF-8 of a string value, or NULL when v is not a string.
-static char *str_to_utf8 (i64 v, size_t *out_len) {
+// Bytes of a string value, with trailing NULs stripped. A character is copied into one.
+static s32 str_bytes (i64 v, u08 *one, i64 *len) {
+	s32 mem = str_chars(v, one, len);
+	while (*len > 0 && mem[*len - 1] == 0) (*len)--;
+	return mem;
+}
+
+// NUL-terminated C string for a syscall. Heap strings are already terminated, so the
+// common path returns those bytes. *copy is a malloc'd fallback and must be freed.
+static const char *str_cpath (i64 v, char stack[5], char **copy) {
+	*copy = NULL;
 	if (!any_is_str(v)) return NULL;
-	p64 obj = str_obj(v);
+	if (any_is_chr(v)) {
+		stack[0] = (char)chr_byte(v);
+		stack[1] = 0;
+		return stack;
+	}
+	p64 obj = any_to_val(v, p64);
 	i64 n = len_to_get(obj, i64);
 	s32 mem = mem_to_get(obj, s32);
 	while (n > 0 && mem[n - 1] == 0) n--;
+	if (mem[n] == 0) return (const char *)mem;
 	char *buf = malloc((size_t)n + 1);
+	if (!buf) ally_fail("out of memory");
 	if (n) memcpy(buf, mem, (size_t)n);
 	buf[n] = 0;
-	if (out_len) *out_len = (size_t)n;
+	*copy = buf;
 	return buf;
+}
+
+// File contents as an Ally string, or null when the path cannot be read.
+static i64 file_read_str (const char *path) {
+	FILE *f = fopen(path, "rb");
+	if (!f) return IS_NIL;
+	if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return IS_NIL; }
+	long size = ftell(f);
+	if (size < 0) { fclose(f); return IS_NIL; }
+	rewind(f);
+	if (size == 0) { fclose(f); return mkstr((const u08 *)"", 0); }
+	s32 chars;
+	i64 res = mkstr_bytes((i64)size, &chars);
+	size_t got = fread(chars, 1, (size_t)size, f);
+	fclose(f);
+	if ((i64)got != (i64)size) {
+		p64 obj = any_to_val(res, p64);
+		len_to_set(obj, (i64)got);
+		((p64)chars)[-1] = (i64)got;
+		chars[got] = 0;
+	}
+	if (!utf8_ok(chars, got)) return mkutf8(chars, got);
+	return res;
 }
 
 // Command-line arguments after the program name, as an array of strings.
@@ -4557,20 +4611,11 @@ static i64 sys_args (void) {
 static i64 sys_read (i64 arc, p64 arv, p64 self) {
 	(void)self;
 	if (arc < 1) return IS_NIL;
-	char *path = str_to_utf8(arv[0], NULL);
+	char stack[5], *copy = NULL;
+	const char *path = str_cpath(arv[0], stack, &copy);
 	if (!path) return IS_NIL;
-	FILE *f = fopen(path, "rb");
-	free(path);
-	if (!f) return IS_NIL;
-	fseek(f, 0, SEEK_END);
-	long size = ftell(f);
-	if (size < 0) { fclose(f); return IS_NIL; }
-	rewind(f);
-	unsigned char *buf = malloc((size_t)size + 1);
-	size_t got = size > 0 ? fread(buf, 1, (size_t)size, f) : 0;
-	fclose(f);
-	i64 res = mkutf8(buf, got);
-	free(buf);
+	i64 res = file_read_str(path);
+	free(copy);
 	return res;
 }
 
@@ -4578,18 +4623,19 @@ static i64 sys_read (i64 arc, p64 arv, p64 self) {
 static i64 sys_write (i64 arc, p64 arv, p64 self) {
 	(void)self;
 	if (arc < 2) return var_to_any(0);
-	char *path = str_to_utf8(arv[0], NULL);
+	char stack[5], *copy = NULL;
+	const char *path = str_cpath(arv[0], stack, &copy);
 	if (!path) return var_to_any(0);
-	size_t len = 0;
-	char *data = str_to_utf8(arv[1], &len);
-	if (!data) { free(path); return var_to_any(0); }
+	if (!any_is_str(arv[1])) { free(copy); return var_to_any(0); }
+	u08 one[4];
+	i64 n;
+	s32 data = str_bytes(arv[1], one, &n);
 	FILE *f = fopen(path, "wb");
-	free(path);
-	if (!f) { free(data); return var_to_any(0); }
-	size_t wrote = len > 0 ? fwrite(data, 1, len, f) : 0;
+	free(copy);
+	if (!f) return var_to_any(0);
+	size_t wrote = n > 0 ? fwrite(data, 1, (size_t)n, f) : 0;
 	fclose(f);
-	free(data);
-	return var_to_any(wrote == len);
+	return var_to_any(wrote == (size_t)n);
 }
 
 // sys.exit(code): ends the process; a missing or nan code is 0.
@@ -4603,10 +4649,11 @@ static i64 sys_exit (i64 arc, p64 arv, p64 self) {
 static i64 sys_exists (i64 arc, p64 arv, p64 self) {
 	(void)self;
 	if (arc < 1) return var_to_any(0);
-	char *path = str_to_utf8(arv[0], NULL);
+	char stack[5], *copy = NULL;
+	const char *path = str_cpath(arv[0], stack, &copy);
 	if (!path) return var_to_any(0);
 	int ok = access(path, F_OK) == 0;
-	free(path);
+	free(copy);
 	return var_to_any(ok);
 }
 
@@ -4614,10 +4661,11 @@ static i64 sys_exists (i64 arc, p64 arv, p64 self) {
 static i64 sys_mkdir (i64 arc, p64 arv, p64 self) {
 	(void)self;
 	if (arc < 1) return var_to_any(0);
-	char *path = str_to_utf8(arv[0], NULL);
+	char stack[5], *copy = NULL;
+	const char *path = str_cpath(arv[0], stack, &copy);
 	if (!path) return var_to_any(0);
 	int ok = mkdir(path, 0777) == 0 || errno == EEXIST;
-	free(path);
+	free(copy);
 	return var_to_any(ok);
 }
 
@@ -4625,10 +4673,11 @@ static i64 sys_mkdir (i64 arc, p64 arv, p64 self) {
 static i64 sys_run (i64 arc, p64 arv, p64 self) {
 	(void)self;
 	if (arc < 1) return any_to_dec(-1, 0);
-	char *cmd = str_to_utf8(arv[0], NULL);
+	char stack[5], *copy = NULL;
+	const char *cmd = str_cpath(arv[0], stack, &copy);
 	if (!cmd) return any_to_dec(-1, 0);
 	int status = system(cmd);
-	free(cmd);
+	free(copy);
 	if (status == -1) return any_to_dec(-1, 0);
 	return any_to_dec(WIFEXITED(status) ? WEXITSTATUS(status) : status, 0);
 }
@@ -5310,31 +5359,43 @@ static void json_push (p64 obj, i64 val) {
 // Parses one JSON value; throws on invalid input or nesting past 512.
 static i64 json_value (jparse *p, int depth);
 
+// Decode buffer for escaped JSON strings. It stays with the thread across parses.
+static __thread sbuf json_parse_buf;
+
 // Parses a JSON string, including escapes. Unescaped UTF-8 is copied as bytes.
 static i64 json_string (jparse *p) {
 	if (json_peek(p) != '"') json_fail();
 	p->i++;
-	sbuf b = {0};
+	i64 start = p->i;
 	while (p->i < p->n) {
-		i64 start = p->i;
-		while (p->i < p->n && p->s[p->i] != '"' && p->s[p->i] != '\\' && p->s[p->i] >= 0x20) p->i++;
-		if (p->i > start) sb_copy(&b, p->s + start, p->i - start);
-		if (p->i >= p->n) json_fail();
-		u08 c = p->s[p->i++];
+		u08 c = p->s[p->i];
 		if (c == '"') {
-			i64 s = mkstr(b.data, b.len);
-			free(b.data);
+			i64 s = mkstr(p->s + start, p->i - start);
+			p->i++;
 			return s;
 		}
+		if (c == '\\' || c < 0x20) break;
+		p->i++;
+	}
+	sbuf *b = &json_parse_buf;
+	b->len = 0;
+	if (p->i > start) sb_copy(b, p->s + start, p->i - start);
+	while (p->i < p->n) {
+		i64 run = p->i;
+		while (p->i < p->n && p->s[p->i] != '"' && p->s[p->i] != '\\' && p->s[p->i] >= 0x20) p->i++;
+		if (p->i > run) sb_copy(b, p->s + run, p->i - run);
+		if (p->i >= p->n) json_fail();
+		u08 c = p->s[p->i++];
+		if (c == '"') return mkstr(b->data, b->len);
 		if (c < 0x20) json_fail();
 		if (p->i >= p->n) json_fail();
 		u08 e = p->s[p->i++];
-		if (e == '"' || e == '\\' || e == '/') sb_push(&b, e);
-		else if (e == 'b') sb_push(&b, 0x08);
-		else if (e == 'f') sb_push(&b, 0x0C);
-		else if (e == 'n') sb_push(&b, 0x0A);
-		else if (e == 'r') sb_push(&b, 0x0D);
-		else if (e == 't') sb_push(&b, 0x09);
+		if (e == '"' || e == '\\' || e == '/') sb_push(b, e);
+		else if (e == 'b') sb_push(b, 0x08);
+		else if (e == 'f') sb_push(b, 0x0C);
+		else if (e == 'n') sb_push(b, 0x0A);
+		else if (e == 'r') sb_push(b, 0x0D);
+		else if (e == 't') sb_push(b, 0x09);
 		else if (e == 'u') {
 			int v = 0;
 			for (int k = 0; k < 4; k++) {
@@ -5355,7 +5416,7 @@ static i64 json_string (jparse *p) {
 					v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
 				} else v = 0xFFFD;
 			} else if (v >= 0xD800 && v <= 0xDFFF) v = 0xFFFD;
-			sb_push(&b, (c32)v);
+			sb_push(b, (c32)v);
 		} else json_fail();
 	}
 	json_fail();
@@ -6381,7 +6442,9 @@ static i64 fetch_headers (const unsigned char *raw, size_t length) {
 			const char *colon = memchr(line, ':', (size_t)(stop - line));
 			if (colon && colon > line) {
 				size_t nlen = (size_t)(colon - line);
-				char *name = malloc(nlen + 1);
+				char name_stack[128];
+				char *name = nlen < sizeof name_stack ? name_stack : malloc(nlen + 1);
+				if (!name) ally_fail("out of memory");
 				memcpy(name, line, nlen);
 				name[nlen] = 0;
 				fetch_header_name(name);
@@ -6390,19 +6453,9 @@ static i64 fetch_headers (const unsigned char *raw, size_t length) {
 				i64 key = mkcstr(name);
 				i64 prev = obj_field(sub_to_any(obj), name);
 				i64 value = mkutf8((const unsigned char *)val, (size_t)(stop - val));
-				if (any_is_str(prev)) {
-					char *left = str_to_utf8(prev, NULL);
-					char *right = str_to_utf8(value, NULL);
-					size_t joined_len = strlen(left) + 2 + strlen(right);
-					char *joined = malloc(joined_len + 1);
-					snprintf(joined, joined_len + 1, "%s, %s", left, right);
-					value = mkutf8((const unsigned char *)joined, joined_len);
-					free(left);
-					free(right);
-					free(joined);
-				}
+				if (any_is_str(prev)) value = str_cat(str_cat(prev, mkcstr(", ")), value);
 				obj_put(obj, key, value);
-				free(name);
+				if (name != name_stack) free(name);
 			}
 		}
 		line = next;
@@ -6455,8 +6508,9 @@ static void fetch_job_finish (fetch_job *job) {
 		job->exited = 1;
 		job->status = WIFEXITED(wait_status) ? WEXITSTATUS(wait_status) : 1;
 	}
-	size_t hdr_len = 0, out_len = 0;
-	unsigned char *hdr = NULL, *out = NULL;
+	size_t hdr_len = 0;
+	unsigned char *hdr = NULL;
+	i64 body = IS_NIL;
 	char *final_url = NULL;
 	int code = 0;
 	if (job->status == 0) {
@@ -6466,11 +6520,11 @@ static void fetch_job_finish (fetch_job *job) {
 			code = atoi(space + 1);
 			final_url = job->record;
 			hdr = fetch_read(job->hdr_tmp, &hdr_len);
-			out = fetch_read(job->out_tmp, &out_len);
+			body = file_read_str(job->out_tmp);
 		}
 	}
-	if (!final_url || !fetch_http_url(final_url) || !hdr || !out || code < 100) {
-		free(hdr); free(out);
+	if (!final_url || !fetch_http_url(final_url) || !hdr || body == IS_NIL || code < 100) {
+		free(hdr);
 		promise_settle(job->promise, PROMISE_REJECTED, mkcstr("fetch failed"));
 		fetch_job_drop(job);
 		return;
@@ -6479,9 +6533,9 @@ static void fetch_job_finish (fetch_job *job) {
 	obj_put(res, const_str("ok"), var_to_any(code >= 200 && code <= 299));
 	obj_put(res, const_str("status"), any_to_dec(code, 0));
 	obj_put(res, const_str("url"), mkutf8((const unsigned char *)final_url, strlen(final_url)));
-	obj_put(res, const_str("body"), mkutf8(out, out_len));
+	obj_put(res, const_str("body"), body);
 	obj_put(res, const_str("headers"), fetch_headers(hdr, hdr_len));
-	free(hdr); free(out);
+	free(hdr);
 	promise_settle(job->promise, PROMISE_FULFILLED, sub_to_any(res));
 	fetch_job_drop(job);
 }
@@ -6491,33 +6545,36 @@ static i64 net_fetch (i64 arc, p64 arv, p64 art) {
 	(void)art;
 	i64 reason = mkcstr("fetch failed");
 	if (arc < 1 || !any_is_str(arv[0])) return promise_reject_now(reason);
-	char *url = str_to_utf8(arv[0], NULL);
-	if (!url || !fetch_http_url(url)) { free(url); return promise_reject_now(reason); }
+	char url_stack[5], *url_copy = NULL;
+	const char *url = str_cpath(arv[0], url_stack, &url_copy);
+	if (!url || !fetch_http_url(url)) { free(url_copy); return promise_reject_now(reason); }
 
-	char *method = NULL;
-	char *body = NULL;
-	size_t body_len = 0;
+	char method_stack[5], *method_copy = NULL;
+	const char *method = NULL;
+	s32 body = NULL;
+	u08 body_one[4];
+	i64 body_len = 0;
 	i64 headers = IS_NIL;
 	if (arc > 1 && arv[1] != IS_NIL) {
-		if (!any_is_sub(arv[1])) { free(url); return promise_reject_now(reason); }
+		if (!any_is_sub(arv[1])) { free(url_copy); return promise_reject_now(reason); }
 		i64 method_v = obj_field(arv[1], "method");
 		if (method_v != IS_NIL) {
-			method = str_to_utf8(method_v, NULL);
-			if (!method || !method[0]) { free(url); free(method); return promise_reject_now(reason); }
+			method = str_cpath(method_v, method_stack, &method_copy);
+			if (!method || !method[0]) { free(url_copy); free(method_copy); return promise_reject_now(reason); }
 		}
 		i64 body_v = obj_field(arv[1], "body");
 		if (body_v != IS_NIL) {
-			body = str_to_utf8(body_v, &body_len);
-			if (!body) { free(url); free(method); return promise_reject_now(reason); }
+			if (!any_is_str(body_v)) { free(url_copy); free(method_copy); return promise_reject_now(reason); }
+			body = str_bytes(body_v, body_one, &body_len);
 		}
 		headers = obj_field(arv[1], "headers");
 		if (headers != IS_NIL && !any_is_sub(headers)) {
-			free(url); free(method); free(body); return promise_reject_now(reason);
+			free(url_copy); free(method_copy); return promise_reject_now(reason);
 		}
 	}
 
 	fetch_job *job = calloc(1, sizeof *job);
-	if (!job) { free(url); free(method); free(body); return promise_reject_now(reason); }
+	if (!job) { free(url_copy); free(method_copy); return promise_reject_now(reason); }
 	job->pipe_fd = -1;
 	snprintf(job->body_tmp, sizeof job->body_tmp, "/tmp/ally-fetch-body-XXXXXX");
 	snprintf(job->out_tmp, sizeof job->out_tmp, "/tmp/ally-fetch-out-XXXXXX");
@@ -6529,13 +6586,13 @@ static i64 net_fetch (i64 arc, p64 arv, p64 art) {
 		if (body_fd >= 0) { close(body_fd); unlink(job->body_tmp); }
 		if (out_fd >= 0) { close(out_fd); unlink(job->out_tmp); }
 		if (hdr_fd >= 0) { close(hdr_fd); unlink(job->hdr_tmp); }
-		free(job); free(url); free(method); free(body);
+		free(job); free(url_copy); free(method_copy);
 		return promise_reject_now(reason);
 	}
-	if (body && body_len && write(body_fd, body, body_len) != (ssize_t)body_len) {
+	if (body && body_len && write(body_fd, body, (size_t)body_len) != (ssize_t)body_len) {
 		close(body_fd); close(out_fd); close(hdr_fd);
 		unlink(job->body_tmp); unlink(job->out_tmp); unlink(job->hdr_tmp);
-		free(job); free(url); free(method); free(body);
+		free(job); free(url_copy); free(method_copy);
 		return promise_reject_now(reason);
 	}
 	close(body_fd); close(out_fd); close(hdr_fd);
@@ -6547,14 +6604,18 @@ static i64 net_fetch (i64 arc, p64 arv, p64 art) {
 		p64 mem = mem_to_get(hobj, p64), keys = sub_keys(mem);
 		for (i64 i = 0; i < n && job->header_count < 32; i++) {
 			if (!any_is_str(key_raw(keys[i])) || !any_is_str(mem[i])) continue;
-			char *k = str_to_utf8(key_raw(keys[i]), NULL);
-			char *v = str_to_utf8(mem[i], NULL);
-			if (!k || !v) { free(k); free(v); continue; }
-			size_t len = strlen(k) + 2 + strlen(v) + 1;
-			char *line = malloc(len);
-			snprintf(line, len, "%s: %s", k, v);
+			u08 kone[4], vone[4];
+			i64 kn, vn;
+			s32 kb = str_bytes(key_raw(keys[i]), kone, &kn);
+			s32 vb = str_bytes(mem[i], vone, &vn);
+			char *line = malloc((size_t)kn + 2 + (size_t)vn + 1);
+			if (!line) ally_fail("out of memory");
+			if (kn) memcpy(line, kb, (size_t)kn);
+			line[kn] = ':';
+			line[kn + 1] = ' ';
+			if (vn) memcpy(line + kn + 2, vb, (size_t)vn);
+			line[kn + 2 + vn] = 0;
 			job->header_args[job->header_count++] = line;
-			free(k); free(v);
 		}
 	}
 
@@ -6616,7 +6677,7 @@ static i64 net_fetch (i64 arc, p64 arv, p64 art) {
 	int spawned = ok && posix_spawn(&pid, argv[0], &actions, NULL, argv, environ) == 0;
 	posix_spawn_file_actions_destroy(&actions);
 	if (ok) close(outpipe[1]);
-	free(url); free(method); free(body);
+	free(url_copy); free(method_copy);
 	if (!spawned) {
 		if (ok) close(outpipe[0]);
 		for (int i = 0; i < job->header_count; i++) free(job->header_args[i]);
@@ -6837,13 +6898,14 @@ static int serve_parse_request (serve_conn *conn, i64 *req_out, size_t *used_out
 				memcpy(host, val, vlen);
 				host[vlen] = 0;
 			}
-			char *name = malloc(nlen + 1);
+			char name_stack[128];
+			char *name = nlen < sizeof name_stack ? name_stack : malloc(nlen + 1);
 			if (!name) { *status_out = 500; return -1; }
 			memcpy(name, cur, nlen);
 			name[nlen] = 0;
 			for (char *p = name; *p; p++) *p = (char)tolower((unsigned char)*p);
 			obj_put(headers, mkcstr(name), mkutf8((const unsigned char *)val, vlen));
-			free(name);
+			if (name != name_stack) free(name);
 		}
 		cur = nl + 1;
 	}
@@ -6882,14 +6944,14 @@ static int serve_write_response (serve_conn *conn, int status, i64 headers, cons
 		p64 mem = mem_to_get(hobj, p64), keys = sub_keys(mem);
 		for (i64 i = 0; i < count; i++) {
 			if (!any_is_str(key_raw(keys[i])) || !any_is_str(mem[i])) continue;
-			char *k = str_to_utf8(key_raw(keys[i]), NULL);
-			char *v = str_to_utf8(mem[i], NULL);
-			if (!k || !v) { free(k); free(v); continue; }
-			if (serve_header_eq(k, strlen(k), "content-type")) saw_type = 1;
-			if (serve_header_eq(k, strlen(k), "content-length")) saw_length = 1;
-			if (serve_header_eq(k, strlen(k), "connection")) saw_connection = 1;
-			int ok = serve_outs(conn, k) && serve_outs(conn, ": ") && serve_outs(conn, v) && serve_outs(conn, "\r\n");
-			free(k); free(v);
+			u08 kone[4], vone[4];
+			i64 kn, vn;
+			s32 kb = str_bytes(key_raw(keys[i]), kone, &kn);
+			s32 vb = str_bytes(mem[i], vone, &vn);
+			if (serve_header_eq((const char *)kb, (size_t)kn, "content-type")) saw_type = 1;
+			if (serve_header_eq((const char *)kb, (size_t)kn, "content-length")) saw_length = 1;
+			if (serve_header_eq((const char *)kb, (size_t)kn, "connection")) saw_connection = 1;
+			int ok = serve_out(conn, kb, (size_t)kn) && serve_outs(conn, ": ") && serve_out(conn, vb, (size_t)vn) && serve_outs(conn, "\r\n");
 			if (!ok) return 0;
 		}
 	}
@@ -6910,7 +6972,7 @@ static int serve_reply (serve_conn *conn, i64 result, int threw) {
 	i64 headers = IS_NIL;
 	unsigned char *body = NULL;
 	size_t body_len = 0;
-	int owned = 0;
+	u08 body_one[4];
 	if (threw) {
 		if (serve_on_error) {
 			i64 args[1] = {result};
@@ -6925,9 +6987,9 @@ static int serve_reply (serve_conn *conn, i64 result, int threw) {
 	}
 	if (!threw) {
 		if (any_is_str(result)) {
-			char *text = str_to_utf8(result, &body_len);
-			body = (unsigned char *)text;
-			owned = 1;
+			i64 n;
+			body = str_bytes(result, body_one, &n);
+			body_len = (size_t)n;
 		} else if (any_is_sub(result)) {
 			i64 status_v = obj_field(result, "status");
 			if (status_v != IS_NIL && !any_is_nan(status_v)) status = (int)any_to_f64(status_v);
@@ -6935,8 +6997,9 @@ static int serve_reply (serve_conn *conn, i64 result, int threw) {
 			headers = obj_field(result, "headers");
 			i64 body_v = obj_field(result, "body");
 			if (any_is_str(body_v)) {
-				body = (unsigned char *)str_to_utf8(body_v, &body_len);
-				owned = 1;
+				i64 n;
+				body = str_bytes(body_v, body_one, &n);
+				body_len = (size_t)n;
 			} else if (body_v != IS_NIL) {
 				status = 500;
 				body = (unsigned char *)"Internal Server Error";
@@ -6950,9 +7013,7 @@ static int serve_reply (serve_conn *conn, i64 result, int threw) {
 			body_len = 21;
 		}
 	}
-	int ok = serve_write_response(conn, status, headers, body ? body : (unsigned char *)"", body_len);
-	if (owned) free(body);
-	return ok;
+	return serve_write_response(conn, status, headers, body ? body : (unsigned char *)"", body_len);
 }
 
 // Sends pending output; false when the connection should close.
@@ -7152,10 +7213,11 @@ static i64 net_serve (i64 arc, p64 arv, p64 art) {
 	if (any_is_sub(options)) {
 		i64 host_v = obj_field(options, "hostname");
 		if (host_v != IS_NIL) {
-			char *host = str_to_utf8(host_v, NULL);
-			if (!host || !host[0] || strlen(host) >= sizeof serve_host) { free(host); serve_fail(); }
+			char host_stack[5], *host_copy = NULL;
+			const char *host = str_cpath(host_v, host_stack, &host_copy);
+			if (!host || !host[0] || strlen(host) >= sizeof serve_host) { free(host_copy); serve_fail(); }
 			snprintf(serve_host, sizeof serve_host, "%s", host);
-			free(host);
+			free(host_copy);
 		}
 		i64 port_v = obj_field(options, "port");
 		if (port_v != IS_NIL) {
