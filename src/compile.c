@@ -1207,13 +1207,17 @@ static Text *compile_literal_regex (Node *child) {
 	int64_t flags = regex_string_slot(state_regex_flags->items[slot]);
 	int64_t source_key = string_slot(text_ascii("source"));
 	int64_t flags_key = string_slot(text_ascii("flags"));
-	put(&buf, "rax=rex_lit(_r");
+	put(&buf, child->literal_exact ? "rax=rex_lit_hold(_r" : "rax=rex_lit(_r");
 	put_i64(&buf, slot);
 	int64_t strings[] = {source, flags, source_key, flags_key};
 	for (size_t i = 0; i < 4; i++) {
 		put(&buf, ",str_to_any(_s");
 		put_i64(&buf, strings[i]);
 		put(&buf, ")");
+	}
+	if (child->literal_exact) {
+		put(&buf, ",&_ri");
+		put_i64(&buf, slot);
 	}
 	put(&buf, ");");
 	return finish(&buf);
@@ -3081,8 +3085,14 @@ static int64_t hoist_counter, hoist_name[FAST_KEYS];
 static Text *hoist_guard[FAST_KEYS];
 /* Whether an expression is made of int pieces and includes an int variable or cast. */
 static int is_int_expr (Node *n);
+/* Whether a node is an identifier declared int. */
+static int is_int_id (Node *n);
 /* Whether a number literal is an integer that fits an i64, stored to *out. */
 static int int_literal (Node *n, int64_t *out);
+/* Whether a string name is uniquely owned, so += can grow its object in place. */
+static int str_acc_ok (Node *n);
+/* Whether a flt array index can be compiled as a raw i64. */
+static int flt_raw_index (Node *n);
 
 /* whether running n stays inside the loop's own locals and named fields */
 static int hoist_pure (Node *n) {
@@ -3897,6 +3907,13 @@ static int int_ok (Node *n, int *typed) {
 static int is_int_expr (Node *n) {
 	int typed = 0;
 	return int_ok(n, &typed) && typed;
+}
+
+/* Whether a flt array index is an int identifier, int expression, or integer literal. */
+static int flt_raw_index (Node *n) {
+	int64_t v;
+	n = bind_unwrap(n);
+	return n && (is_int_expr(n) || is_int_id(n) || int_literal(n, &v));
 }
 
 /* Mix a pointer, alone or with a slot, into a table index. */
@@ -5533,6 +5550,8 @@ static Text *lf_statement (Node *n, Node *frame) {
 			put_text(&buf, lf_call(n->props == token_increment ? "any_to_add" : "any_to_sub", var, text_ascii("any_to_dec(1,0)")));
 		} else if (n->props == token_initialize || n->props == token_assignment) {
 			put_text(&buf, lf_value(rhs, frame));
+		} else if (n->props == token_assignment_addition && str_acc_ok(lhs)) {
+			put_text(&buf, lf_call("any_to_add_owned", var, lf_value(rhs, frame)));
 		} else {
 			Text *fused = (n->props == token_assignment_addition || n->props == token_assignment_subtract)
 				? lf_fused_assign(var, n->props, rhs, frame, 0) : NULL;
@@ -6307,7 +6326,9 @@ static Text *lf_num_statement (Node *n, Node *frame) {
 		put(&buf, ";((i08)_na!=-128)?num_add(_na,any_to_dec(1,0),");
 		put(&buf, n->props == token_increment ? "1):any_to_add(_na,any_to_dec(1,0));})" : "-1):any_to_sub(_na,any_to_dec(1,0));})");
 	} else if (n->props == token_initialize || n->props == token_assignment) put_text(&buf, lf_num_value(rhs, frame));
-	else if (n->props == token_assignment_addition || n->props == token_assignment_subtract) {
+	else if (n->props == token_assignment_addition && str_acc_ok(lhs)) {
+		put_text(&buf, lf_call("any_to_add_owned", lf_local(lhs, frame, 2), lf_num_value(rhs, frame)));
+	} else if (n->props == token_assignment_addition || n->props == token_assignment_subtract) {
 		Text *fused = lf_fused_assign(lf_local(lhs, frame, 2), n->props, rhs, frame, 1);
 		if (fused) put_text(&buf, fused);
 		else {
@@ -7630,10 +7651,18 @@ static Text *compile_flt_expr (Node *n, Node *frame, int64_t stack, int64_t inde
 		put(&buf, "i64 _ao");
 		put_i64(&buf, k);
 		put(&buf, "=rax;");
-		{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(0, element, frame, stack, index);emit_sink=emit_inner;}
-		put(&buf, "idx_get_f64(rax,_ao");
-		put_i64(&buf, k);
-		put(&buf, ");})");
+		if (flt_raw_index(element)) {
+			put(&buf, "idx_get_f64_i(");
+			{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_int_expr(element, frame, stack, index);emit_sink=emit_inner;}
+			put(&buf, ",_ao");
+			put_i64(&buf, k);
+			put(&buf, ");})");
+		} else {
+			{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(0, element, frame, stack, index);emit_sink=emit_inner;}
+			put(&buf, "idx_get_f64(rax,_ao");
+			put_i64(&buf, k);
+			put(&buf, ");})");
+		}
 		return finish(&buf);
 	}
 	Node *field = flt_field_key(n);
@@ -7708,11 +7737,12 @@ static Node **bind_frame;
 static int64_t *bind_slot;
 static Node **bind_fn;
 static int *bind_stores, *bind_bad, *bind_stable;
-static unsigned char *prim_ready, *prim_global_ok;
+static unsigned char *prim_ready, *prim_global_ok, *rex_bad;
 static int *bind_held, *bind_moved, *bind_from, *bind_escape;
 static Node **bind_hold;
 static int *bind_init_at, *bind_enter_at;
 static Node **bind_shape, **bind_elem;
+static unsigned char *str_shared;
 static int bind_n, bind_cap;
 static int *bind_tab, bind_tab_cap;
 /* top-level calls remember the function a reassigned name still holds at that point */
@@ -7768,14 +7798,17 @@ static void bind_room (void) {
 	bind_enter_at = realloc(bind_enter_at, (size_t)bind_cap * sizeof(int));
 	bind_shape = realloc(bind_shape, (size_t)bind_cap * sizeof(Node *));
 	bind_elem = realloc(bind_elem, (size_t)bind_cap * sizeof(Node *));
+	str_shared = realloc(str_shared, (size_t)bind_cap);
+	rex_bad = realloc(rex_bad, (size_t)bind_cap);
 	if (!bind_slot || !bind_fn || !bind_stores || !bind_bad || !bind_stable || !prim_ready || !prim_global_ok
 			|| !bind_held || !bind_moved || !bind_from || !bind_escape || !bind_hold
-			|| !bind_init_at || !bind_enter_at || !bind_shape || !bind_elem) ally_fatal("ally: out of memory");
+			|| !bind_init_at || !bind_enter_at || !bind_shape || !bind_elem || !str_shared || !rex_bad) ally_fatal("ally: out of memory");
 	if (bind_cap > old) {
 		memset(bind_slot + old, 0, (size_t)(bind_cap - old) * sizeof(int64_t));
 		memset(bind_fn + old, 0, (size_t)(bind_cap - old) * sizeof(Node *));
 		memset(prim_ready + old, 0, (size_t)(bind_cap - old));
 		memset(prim_global_ok + old, 0, (size_t)(bind_cap - old));
+		memset(str_shared + old, 0, (size_t)(bind_cap - old));
 	}
 }
 static void bind_rehash (void) {
@@ -7838,6 +7871,7 @@ static int bind_of (Node *id, int create) {
 	bind_from[i] = -1;
 	bind_escape[i] = 0;
 	bind_hold[i] = NULL;
+	if (str_shared) str_shared[i] = 0;
 	if (bind_n * 2 > bind_tab_cap) bind_rehash();
 	else idx_tab_put(bind_tab, bind_tab_cap, idx_mix_slot(frame, slot), i);
 	return i;
@@ -8219,6 +8253,106 @@ static void hold_escape (Node *n, Node *parent, int64_t parent_props) {
 		for (size_t i = 0; i < n->child.nodes->length; i++) hold_escape(n->child.nodes->items[i], n, props);
 	}
 	if (n->superclass) hold_escape(n->superclass, n, 0);
+}
+
+/* Whether this call is console.print or console.write. */
+static int str_print_call (Node *n) {
+	n = bind_unwrap(n);
+	if (!n || n->token != token_expression || n->value != token_operator || n->props != token_expression
+			|| n->child_kind != CHILD_NODES || !n->child.nodes || !n->child.nodes->length) return 0;
+	Node *callee = bind_unwrap(n->child.nodes->items[0]);
+	if (!callee || callee->token != token_expression || callee->value != token_operator
+			|| callee->props != token_properties || !callee->child.nodes || callee->child.nodes->length != 2) return 0;
+	Node *obj = bind_unwrap(callee->child.nodes->items[0]), *key = callee->child.nodes->items[1];
+	return obj && obj->token == token_identifier && obj->child.str && text_eq(obj->child.str, "console")
+		&& key && key->token == token_identifier && key->child.str
+		&& (text_eq(key->child.str, "print") || text_eq(key->child.str, "write"));
+}
+
+/* Mark a name shared unless this use only reads it or writes the same unique string. */
+static void str_share_id (Node *n, int keep) {
+	n = bind_unwrap(n);
+	if (!n || n->token != token_identifier) return;
+	int b = bind_of(n, 0);
+	if (b >= 0 && !keep && str_shared) str_shared[b] = 1;
+}
+
+/* Walk a tree and mark every string name that is not uniquely owned. */
+static void str_share_walk (Node *n);
+
+/* Keep a direct identifier argument, and walk anything nested. */
+static void str_share_keep (Node *n) {
+	Node *u = bind_unwrap(n);
+	if (u && u->token == token_identifier) return;
+	str_share_walk(n);
+}
+
+static void str_share_walk (Node *n) {
+	if (!n) return;
+	if (n->token == token_identifier) {
+		str_share_id(n, 0);
+		return;
+	}
+	if (n->props == token_parameters && n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) {
+			Node *p = n->child.nodes->items[i];
+			if (p && p->token == token_expression && p->value == token_operator
+					&& (p->props == token_initialize || p->props == token_assignment)
+					&& p->child_kind == CHILD_NODES && p->child.nodes && p->child.nodes->length > 1)
+				str_share_walk(p->child.nodes->items[1]);
+			else if (p && p->child_kind == CHILD_NODES && p->child.nodes) {
+				for (size_t j = 1; j < p->child.nodes->length; j++) str_share_walk(p->child.nodes->items[j]);
+			}
+		}
+		return;
+	}
+	if (str_print_call(n)) {
+		Node *args = n->child.nodes->length > 1 ? n->child.nodes->items[1] : NULL;
+		if (args && args->child_kind == CHILD_NODES && args->child.nodes) {
+			for (size_t i = 0; i < args->child.nodes->length; i++) str_share_keep(args->child.nodes->items[i]);
+		} else str_share_keep(args);
+		return;
+	}
+	if (n->token == token_expression && n->value == token_operator && n->child_kind == CHILD_NODES && n->child.nodes) {
+		int64_t props = n->props;
+		if (props == token_initialize || props == token_assignment || props == token_assignment_addition) {
+			Node *lhs = n->child.nodes->length ? n->child.nodes->items[0] : NULL;
+			Node *lu = bind_unwrap(lhs);
+			if (lu && lu->token == token_identifier) str_share_id(lu, 1);
+			else str_share_walk(lhs);
+			if (n->child.nodes->length > 1) str_share_walk(n->child.nodes->items[1]);
+			return;
+		}
+		if (props == token_membership || props == token_assignment_membership) {
+			str_share_keep(n->child.nodes->length ? n->child.nodes->items[0] : NULL);
+			if (n->child.nodes->length > 1) str_share_walk(n->child.nodes->items[1]);
+			return;
+		}
+		if (props == token_sizeof || props == token_typeof) {
+			Node *arg = n->child.nodes->length > 1 ? n->child.nodes->items[1] : (n->child.nodes->length ? n->child.nodes->items[0] : NULL);
+			str_share_keep(arg);
+			return;
+		}
+		if (props == token_compare || props == token_uncompare || props == token_deep_compare || props == token_deep_uncompare
+				|| props == token_less_than || props == token_greater_than
+				|| props == token_equal_less_than || props == token_equal_greater_than) {
+			if (n->child.nodes->length) str_share_keep(n->child.nodes->items[0]);
+			if (n->child.nodes->length > 1) str_share_keep(n->child.nodes->items[1]);
+			return;
+		}
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) str_share_walk(n->child.nodes->items[i]);
+	}
+	if (n->superclass) str_share_walk(n->superclass);
+}
+
+/* Whether n names a string whose object no other live value holds. */
+static int str_acc_ok (Node *n) {
+	n = bind_unwrap(n);
+	if (!n || n->token != token_identifier || n->declared != token_string) return 0;
+	int b = bind_of(n, 0);
+	return b >= 0 && str_shared && !str_shared[b];
 }
 
 /* Record property writes, and treat a write through a non-name as escaping every object. */
@@ -8683,14 +8817,16 @@ static int inline_name_id (Node *id) {
 	return id && id->token == token_identifier && !id->self;
 }
 
-/* A pure body may use its own locals and other variables. It still makes no object, and it calls
-   only a stable name. Statement blocks are part of that body. Object and array literals are not. */
+/* A pure body may use its own locals and other variables, including array literals and index
+   reads. It still makes no ordinary object, and it calls only a stable name. Statement blocks
+   are part of that body. Memoization keeps the closed form, which still rejects a fresh array. */
 static int inline_pure (Node *n, Node *fn, int closed) {
 	if (!n) return 1;
 	if (n->token == token_literal && (n->value == token_function || n->props == token_function)) return 0;
 	if (n->token == token_identifier) return closed ? inline_owned_id(n, fn) : inline_name_id(n);
-	if (n->token == token_subroutine && (n->types == token_subroutine || n->types == token_membership)) return 0;
-	if (n->token == token_membership) return 0;
+	if (n->token == token_subroutine && n->types == token_subroutine) return 0;
+	if (closed && n->token == token_subroutine && n->types == token_membership) return 0;
+	if (closed && n->token == token_membership) return 0;
 	if (n->token == token_statement && (n->value == token_try || n->value == token_throw || n->value == token_break
 			|| n->value == token_continue || n->value == token_import || n->value == token_export)) return 0;
 	if (n->token == token_expression && n->value == token_operator) {
@@ -8840,6 +8976,142 @@ static void inline_classify (void) {
 	}
 }
 
+static void rex_id_walk (Node *n, int safe);
+
+/* Mark a regex literal or a name that holds one as identity-observed. */
+static void rex_observe (Node *n) {
+	n = bind_unwrap(n);
+	if (!n) return;
+	if (n->token == token_literal && n->value == token_regex) n->literal_exact = 0;
+	else if (n->token == token_identifier) {
+		int b = bind_of(n, 0);
+		if (b >= 0 && rex_bad) rex_bad[b] = 1;
+	} else rex_id_walk(n, 0);
+}
+
+/* Walk n. safe means this value's identity is not observed. */
+static void rex_id_walk (Node *n, int safe) {
+	if (!n) return;
+	if (n->token == token_literal && n->value == token_regex) {
+		if (!safe) n->literal_exact = 0;
+		return;
+	}
+	if (n->token == token_identifier) {
+		if (!safe) {
+			int b = bind_of(n, 0);
+			if (b >= 0 && rex_bad) rex_bad[b] = 1;
+		}
+		return;
+	}
+	if (str_print_call(n)) {
+		Node *args = n->child.nodes->length > 1 ? n->child.nodes->items[1] : NULL;
+		if (args && args->child_kind == CHILD_NODES && args->child.nodes) {
+			for (size_t i = 0; i < args->child.nodes->length; i++) rex_id_walk(args->child.nodes->items[i], 1);
+		} else rex_id_walk(args, 1);
+		return;
+	}
+	if (n->token == token_expression && n->value == token_operator && n->child_kind == CHILD_NODES && n->child.nodes) {
+		int64_t props = n->props;
+		Node *lhs = n->child.nodes->length ? n->child.nodes->items[0] : NULL;
+		Node *rhs = n->child.nodes->length > 1 ? n->child.nodes->items[1] : NULL;
+		if (props == token_initialize || props == token_assignment || props == token_assignment_optional) {
+			Node *lu = bind_unwrap(lhs);
+			Node *ru = bind_unwrap(rhs);
+			if (lu && lu->token == token_identifier && ru && ru->token == token_literal && ru->value == token_regex) {
+				int b = bind_of(lu, 0);
+				ru->literal_coef = b + 1;
+			} else {
+				rex_id_walk(lhs, 0);
+				rex_id_walk(rhs, 0);
+			}
+			return;
+		}
+		if (props == token_properties || props == token_membership) {
+			rex_id_walk(lhs, 1);
+			rex_id_walk(rhs, 0);
+			return;
+		}
+		if (props == token_assignment_properties || props == token_assignment_properties_optional
+				|| props == token_assignment_membership) {
+			rex_id_walk(lhs, 0);
+			rex_id_walk(rhs, 0);
+			return;
+		}
+		if (props == token_sizeof || props == token_typeof || props == token_keyof) {
+			Node *arg = rhs ? rhs : lhs;
+			rex_id_walk(arg, 1);
+			if (lhs && rhs) rex_id_walk(lhs, 0);
+			return;
+		}
+		if (props == token_in) {
+			rex_id_walk(lhs, 0);
+			rex_id_walk(rhs, 1);
+			return;
+		}
+		if (props == token_compare || props == token_uncompare || props == token_deep_compare || props == token_deep_uncompare) {
+			rex_observe(lhs);
+			rex_observe(rhs);
+			return;
+		}
+		if (props == token_expression) {
+			Node *callee = bind_unwrap(lhs);
+			if (callee && callee->token == token_expression && callee->value == token_operator
+					&& (callee->props == token_properties || callee->props == token_membership)
+					&& callee->child_kind == CHILD_NODES && callee->child.nodes) {
+				rex_id_walk(callee->child.nodes->items[0], 1);
+				if (callee->child.nodes->length > 1) rex_id_walk(callee->child.nodes->items[1], 0);
+			} else rex_id_walk(lhs, 0);
+			if (rhs && rhs->child_kind == CHILD_NODES && rhs->child.nodes) {
+				for (size_t i = 0; i < rhs->child.nodes->length; i++) rex_id_walk(rhs->child.nodes->items[i], 0);
+			} else rex_id_walk(rhs, 0);
+			return;
+		}
+	}
+	if (n->token == token_statement && (n->value == token_return || n->value == token_throw)
+			&& n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) rex_id_walk(n->child.nodes->items[i], 0);
+		return;
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) rex_id_walk(n->child.nodes->items[i], 0);
+	}
+	if (n->superclass) rex_id_walk(n->superclass, 0);
+}
+
+/* Clear intern on every regex literal stored in a binding whose identity was observed. */
+static void rex_id_clear (Node *n) {
+	if (!n) return;
+	if (n->token == token_literal && n->value == token_regex && n->literal_coef) {
+		int b = (int)n->literal_coef - 1;
+		if (b >= 0 && rex_bad && rex_bad[b]) n->literal_exact = 0;
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) rex_id_clear(n->child.nodes->items[i]);
+	}
+	if (n->superclass) rex_id_clear(n->superclass);
+}
+
+/* Start every regex literal as internable. */
+static void rex_id_seed (Node *n) {
+	if (!n) return;
+	if (n->token == token_literal && n->value == token_regex) {
+		n->literal_exact = 1;
+		n->literal_coef = 0;
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) rex_id_seed(n->child.nodes->items[i]);
+	}
+	if (n->superclass) rex_id_seed(n->superclass);
+}
+
+/* Intern a regex literal when no use observes identity, mutation, or aliasing. */
+static void rex_intern_analyze (Node *program) {
+	if (rex_bad) memset(rex_bad, 0, (size_t)(bind_n ? bind_n : 1));
+	rex_id_seed(program);
+	rex_id_walk(program, 0);
+	rex_id_clear(program);
+}
+
 /* Analyze bindings, shapes and which functions can be inlined. */
 static void bind_analyze (Node *program) {
 	bind_n = 0;
@@ -8865,6 +9137,8 @@ static void bind_analyze (Node *program) {
 		bind_init_at[i] = -1;
 	}
 	bind_resolve();
+	if (str_shared) memset(str_shared, 0, (size_t)(bind_n ? bind_n : 1));
+	str_share_walk(program);
 	hold_escape(program, NULL, 0);
 	hold_props(program);
 	bind_share_aliases();
@@ -8927,6 +9201,7 @@ static void bind_analyze (Node *program) {
 		inline_classify();
 		memo_classify(program);
 	}
+	rex_intern_analyze(program);
 	free(ready);
 }
 
@@ -10132,9 +10407,16 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 			put(&buf, "{");
 			{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(0, nodes_get(lhs->child.nodes, 0), frame, stack, index);emit_sink=emit_inner;}
 			put(&buf, "i64 _ao=rax;");
-			{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(0, element, frame, stack, index);emit_sink=emit_inner;}
-			put(&buf, "i64 _ai=rax;");
-			if (*aop) put(&buf, "f64 _fo=idx_get_f64(_ai,_ao);");
+			int raw = flt_raw_index(element);
+			if (raw) {
+				put(&buf, "i64 _ai=");
+				{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_int_expr(element, frame, stack, index);emit_sink=emit_inner;}
+				put(&buf, ";");
+			} else {
+				{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(0, element, frame, stack, index);emit_sink=emit_inner;}
+				put(&buf, "i64 _ai=rax;");
+			}
+			if (*aop) put(&buf, raw ? "f64 _fo=idx_get_f64_i(_ai,_ao);" : "f64 _fo=idx_get_f64(_ai,_ao);");
 			put(&buf, "f64 _fv=");
 			if (*aop) {
 				put(&buf, "_fo");
@@ -10143,7 +10425,7 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 			}
 			{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_flt_expr(rhs, frame, stack, index);emit_sink=emit_inner;}
 			if (*aop) put(&buf, ")");
-			put(&buf, ";idx_set_f64(_ai,_ao,_fv);");
+			put(&buf, raw ? ";idx_set_f64_i(_ai,_ao,_fv);" : ";idx_set_f64(_ai,_ao,_fv);");
 			if (used) put(&buf, "rax=flt_to_any(_fv);");
 			put(&buf, "}");
 			return emit_leave(emit_saved, finish(&buf));
@@ -10492,6 +10774,18 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 				return emit_leave(emit_saved, finish(&fused));
 			}
 		}
+	}
+	if (value == token_assignment_addition && lhs && rhs && str_acc_ok(lhs)) {
+		Buf buf = buf_new();
+		put(&buf, "{");
+		int saved_target = identifier_target;
+		identifier_target = 1;
+		{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, lhs, frame, stack, index);emit_sink=emit_inner;}
+		identifier_target = saved_target;
+		put(&buf, "i64 _sa=*pax;p64 _sp=pax;");
+		{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(0, rhs, frame, stack, index);emit_sink=emit_inner;}
+		put(&buf, "rax=*_sp=any_to_add_owned(_sa,rax);}");
+		return emit_leave(emit_saved, finish(&buf));
 	}
 	if (lhs && rhs && (value == token_assignment_addition || value == token_assignment_subtract)
 			&& lf_arith_op(rhs, token_multiply) && !is_flt_expr(rhs)) {
@@ -11699,6 +11993,10 @@ static void put_regexes (Buf *buf, const char *linkage) {
 		put(buf, ",(i64)_rm");
 		put_i64(buf, (int64_t)i);
 		put(buf, "};\n");
+		put(buf, linkage);
+		put(buf, "i64 _ri");
+		put_i64(buf, (int64_t)i);
+		put(buf, ";\n");
 	}
 }
 
@@ -11762,6 +12060,9 @@ Text *compile_part (size_t part, size_t parts) {
 			put(&buf, "extern i64 _r");
 			put_i64(&buf, (int64_t)i);
 			put(&buf, "[10];");
+			put(&buf, "extern i64 _ri");
+			put_i64(&buf, (int64_t)i);
+			put(&buf, ";");
 		}
 		put(&buf, "\n");
 		put_shape_decls(&buf, "extern ");

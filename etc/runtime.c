@@ -1133,17 +1133,101 @@ static u256 u256_mul (u128 a, u128 b) {
 // True when 256-bit a is at least b.
 static int u256_ge (u256 a, u256 b) { return a.hi != b.hi ? a.hi > b.hi : a.lo >= b.lo; }
 
-// n / d for d < 2^127 when the quotient fits in 128 bits
-static u128 u256_div (u256 n, u128 d, u128 *rem) {
-	u128 q = 0, r = 0;
-	for (int i = 255; i >= 0; i--) {
-		u128 bit = i >= 128 ? (n.hi >> (i - 128)) & 1 : (n.lo >> i) & 1;
-		r = (r << 1) | bit;
-		q <<= 1;
-		if (r >= d) { r -= d; q |= 1; }
+// Unsigned divide of m+n 64-bit limbs by n limbs. q has m limbs, r has n limbs.
+static void u64_divmnu (u64 q[], u64 r[], const u64 u[], const u64 v[], int m, int n) {
+	if (n == 1) {
+		u128 k = 0;
+		for (int j = m - 1; j >= 0; j--) {
+			u128 cur = (k << 64) | u[j];
+			q[j] = (u64)(cur / v[0]);
+			k = cur - (u128)q[j] * v[0];
+		}
+		r[0] = (u64)k;
+		return;
 	}
-	if (rem) *rem = r;
-	return q;
+	u64 vn[2], un[5];
+	int s = __builtin_clzll(v[n - 1]);
+	if (s) {
+		vn[1] = (v[1] << s) | (v[0] >> (64 - s));
+		vn[0] = v[0] << s;
+		un[m + n] = u[m + n - 1] >> (64 - s);
+		for (int i = m + n - 1; i > 0; i--) un[i] = (u[i] << s) | (u[i - 1] >> (64 - s));
+		un[0] = u[0] << s;
+	} else {
+		vn[0] = v[0];
+		vn[1] = v[1];
+		for (int i = 0; i < m + n; i++) un[i] = u[i];
+		un[m + n] = 0;
+	}
+	for (int j = m; j >= 0; j--) {
+		u128 num = ((u128)un[j + n] << 64) | un[j + n - 1];
+		u128 qhat = num / vn[n - 1];
+		u128 rhat = num - qhat * vn[n - 1];
+		for (;;) {
+			if (qhat < ((u128)1 << 64) && (rhat >> 64) == 0) {
+				u128 left = qhat * vn[n - 2];
+				u128 right = (rhat << 64) | un[j + n - 2];
+				if (left <= right) break;
+			} else if (qhat < ((u128)1 << 64) && (rhat >> 64)) {
+				break;
+			}
+			qhat--;
+			rhat += vn[n - 1];
+			if (rhat >> 64) break;
+		}
+		u64 borrow = 0;
+		for (int i = 0; i < n; i++) {
+			u128 p = qhat * vn[i];
+			u64 p0 = (u64)p, p1 = (u64)(p >> 64);
+			u64 t = un[i + j] - p0;
+			u64 b0 = t > un[i + j];
+			u64 t2 = t - borrow;
+			u64 b1 = t2 > t;
+			un[i + j] = t2;
+			borrow = p1 + b0 + b1;
+		}
+		u64 t = un[j + n] - borrow;
+		int neg = t > un[j + n];
+		un[j + n] = t;
+		q[j] = (u64)qhat;
+		if (neg) {
+			q[j]--;
+			u64 carry = 0;
+			for (int i = 0; i < n; i++) {
+				u128 sum = (u128)un[i + j] + vn[i] + carry;
+				un[i + j] = (u64)sum;
+				carry = (u64)(sum >> 64);
+			}
+			un[j + n] += carry;
+		}
+	}
+	if (s) {
+		r[0] = (un[0] >> s) | (un[1] << (64 - s));
+		r[1] = un[1] >> s;
+	} else {
+		r[0] = un[0];
+		r[1] = un[1];
+	}
+}
+
+// n / d when the quotient fits in 128 bits
+static u128 u256_div (u256 n, u128 d, u128 *rem) {
+	if (!n.hi) {
+		u128 q = n.lo / d, r = n.lo - q * d;
+		if (rem) *rem = r;
+		return q;
+	}
+	u64 u[4] = { (u64)n.lo, (u64)(n.lo >> 64), (u64)n.hi, (u64)(n.hi >> 64) };
+	u64 v[2] = { (u64)d, (u64)(d >> 64) };
+	u64 q[4] = {0, 0, 0, 0}, r[2] = {0, 0};
+	if (!v[1]) {
+		u64_divmnu(q, r, u, v, 3, 1);
+		if (rem) *rem = r[0];
+		return ((u128)q[1] << 64) | q[0];
+	}
+	u64_divmnu(q, r, u, v, 2, 2);
+	if (rem) *rem = ((u128)r[1] << 64) | r[0];
+	return ((u128)q[1] << 64) | q[0];
 }
 
 // normalize a magnitude to a coefficient in [10^33, 10^34), rounding half away from zero
@@ -1249,16 +1333,22 @@ static f64 wd_est (wd a) {
 	return e >= 0 ? c * pow(10.0, (f64)e) : c / pow(10.0, (f64)-e);
 }
 
-// Wide decimal from a double, used as a starting guess.
-static wd wd_guess (f64 d) {
-	char buf[64];
-	snprintf(buf, sizeof buf, "%.17e", d);
-	char *x = strchr(buf, 'e');
-	i64 e = x ? strtoll(x + 1, NULL, 10) : 0;
-	if (x) *x = 0;
-	wd w = wd_text(buf);
-	w.e += e;
-	return w;
+// Integer square root of a 128-bit magnitude, for a wide-decimal starting guess.
+static u128 u128_sqrt (u128 n) {
+	if (n <= 1) return n;
+	u64 hi = (u64)(n >> 64);
+	int bits = hi ? 128 - __builtin_clzll(hi) : 64 - __builtin_clzll((u64)n);
+	u128 r = (u128)1 << ((bits + 1) / 2);
+	if (!r) r = 1;
+	for (int i = 0; i < 8; i++) {
+		u128 q = n / r;
+		u128 next = (r + q) / 2;
+		if (next >= r) break;
+		r = next;
+	}
+	while (r * r > n) r--;
+	while ((r + 1) * (r + 1) <= n) r++;
+	return r;
 }
 
 // Wide decimal from a DEC64 value, initializing the wide constants first.
@@ -1362,8 +1452,7 @@ static wd wd_sqrt (wd x) {
 	__int128 c = x.c;
 	i64 e = x.e;
 	if (e & 1) { c *= 10; e--; }
-	wd y = wd_guess(sqrt((f64)c));
-	y.e += e / 2;
+	wd y = wd_small((__int128)u128_sqrt((u128)c), e / 2);
 	for (int i = 0; i < 4; i++) y = wd_mul(wd_add(y, wd_div(x, y)), W_HALF);
 	return y;
 }
@@ -1917,6 +2006,30 @@ static i64 str_cat (i64 a, i64 b) {
 	mem_to_set(obj, mem);
 	fun_to_set(obj, &fun_of_str);
 	return str_to_any(obj);
+}
+
+// Append b onto uniquely owned string a. When a is the newest string in its buffer, the bytes and the
+// object length grow in place and the same object is returned. A buffer that cannot grow takes str_cat.
+static i64 str_cat_owned (i64 a, i64 b) {
+	u08 ca[4], cb[4];
+	i64 an, bn;
+	s32 am = str_chars(a, ca, &an), bm = str_chars(b, cb, &bn);
+	i64 total = an + bn, size = am == ca ? 0 : heap_size(am);
+	if (any_is_chr(a) || !size || ((p64)am)[-1] != an || total + 1 > size) return str_cat(a, b);
+	s32 mem = am;
+	if (bn == 1) mem[an] = bm[0];
+	else if (bn) memmove(mem + an, bm, (size_t)bn);
+	mem[total] = 0;
+	((p64)mem)[-1] = total;
+	p64 obj = any_to_val(a, p64);
+	len_to_set(obj, total);
+	return a;
+}
+
+// Append onto a uniquely owned string, otherwise add the two values.
+i64 any_to_add_owned (i64 a, i64 b) {
+	if (any_is_str(a) && any_is_str(b)) return str_cat_owned(a, b);
+	return any_to_add(a, b);
 }
 
 // Concatenates two values as strings; two strings use the in-place join.
@@ -3766,6 +3879,66 @@ static int dec_add_pair_simd (const i64 *a, const i64 *b, i64 *r, i64 sign) {
 }
 #endif
 
+// Scale a and b to one exponent when the gap is at most 17 and both coefficients stay in 56 bits.
+static int dec_align_exps (i64 *a, i64 *b) {
+	if (__builtin_expect(any_is_nan(*a) || any_is_nan(*b), 0)) return 0;
+	i64 ea = (i08)*a, eb = (i08)*b;
+	if (ea == eb) return ea != -128;
+	if (ea == -128 || eb == -128) return 0;
+	i64 gap, c, scaled, e;
+	if (ea > eb) {
+		gap = ea - eb;
+		c = *a >> 8;
+		e = eb;
+	} else {
+		gap = eb - ea;
+		c = *b >> 8;
+		e = ea;
+	}
+	if (gap > 17) return 0;
+	if (!c) {
+		if (ea > eb) *a = 0;
+		else *b = 0;
+		return 1;
+	}
+	if (__builtin_mul_overflow(c, dec_ten[gap], &scaled)) return 0;
+	if (scaled > DEC_COF_MAX || scaled < DEC_COF_MIN) return 0;
+	if (ea > eb) *a = cof_to_dec(scaled) | exp_to_dec(e);
+	else *b = cof_to_dec(scaled) | exp_to_dec(e);
+	return 1;
+}
+
+// Align each lane, then add. 0 when any lane needs the ordinary path.
+static int dec_add_pair_mixed (i64 a0, i64 a1, i64 b0, i64 b1, i64 *r0, i64 *r1, i64 sign) {
+	if (!dec_align_exps(&a0, &b0) || !dec_align_exps(&a1, &b1)) return 0;
+#if defined(DEC_SIMD)
+	i64 aa[2] = {a0, a1}, bb[2] = {b0, b1}, rr[2];
+	if (dec_add_pair_simd(aa, bb, rr, sign)) {
+		*r0 = rr[0];
+		*r1 = rr[1];
+		return 1;
+	}
+#endif
+	return dec_add_pair(a0, a1, b0, b1, r0, r1, sign);
+}
+
+#if defined(DEC_SIMD)
+// Align four mixed-exponent lanes into SIMD, then add.
+static int dec_add_quad_mixed (const i64 *a, const i64 *b, i64 *r, i64 sign) {
+	i64 aa[4], bb[4];
+	for (int k = 0; k < 4; k++) {
+		aa[k] = a[k];
+		bb[k] = b[k];
+		if (!dec_align_exps(&aa[k], &bb[k])) return 0;
+	}
+#if defined(DEC_SIMD_AVX2)
+	return dec_add_quad_simd(aa, bb, r, sign);
+#else
+	return dec_add_pair_simd(aa, bb, r, sign) && dec_add_pair_simd(aa + 2, bb + 2, r + 2, sign);
+#endif
+}
+#endif
+
 // Clamps [from, to) to the shortest of the three array lengths.
 static i64 dec_map_limit (u64 nx, u64 ny, u64 nz, i64 from, i64 to) {
 	if (from < 0 || to < from) return from;
@@ -3783,13 +3956,20 @@ i64 num_add_map (p64 x, u64 nx, p64 y, u64 ny, p64 z, u64 nz, i64 from, i64 to, 
 	if (!x || !y || !z) return from;
 #if defined(DEC_SIMD_AVX2)
 	while (i + 4 <= end) {
-		if (!dec_add_quad_simd(x + i, y + i, z + i, sign)) break;
-		i += 4;
+		if (dec_add_quad_simd(x + i, y + i, z + i, sign) || dec_add_quad_mixed(x + i, y + i, z + i, sign)) {
+			i += 4;
+			continue;
+		}
+		break;
 	}
 #elif defined(DEC_SIMD)
 	while (i + 4 <= end) {
-		if (!dec_add_pair_simd(x + i, y + i, z + i, sign) || !dec_add_pair_simd(x + i + 2, y + i + 2, z + i + 2, sign)) break;
-		i += 4;
+		if ((dec_add_pair_simd(x + i, y + i, z + i, sign) && dec_add_pair_simd(x + i + 2, y + i + 2, z + i + 2, sign))
+				|| dec_add_quad_mixed(x + i, y + i, z + i, sign)) {
+			i += 4;
+			continue;
+		}
+		break;
 	}
 #endif
 	while (i + 2 <= end) {
@@ -3809,6 +3989,12 @@ i64 num_add_map (p64 x, u64 nx, p64 y, u64 ny, p64 z, u64 nz, i64 from, i64 to, 
 				i += 2;
 				continue;
 			}
+		}
+		if (dec_add_pair_mixed(a0, a1, b0, b1, &r0, &r1, sign)) {
+			z[i] = r0;
+			z[i + 1] = r1;
+			i += 2;
+			continue;
 		}
 		z[i] = dec_add_one(a0, b0, sign);
 		z[i + 1] = dec_add_one(a1, b1, sign);
@@ -3833,11 +4019,19 @@ i64 num_add_map_scalar (p64 x, u64 nx, i64 y, p64 z, u64 nz, i64 from, i64 to, i
 		i64 b1[2] = {scalar_left ? x[i + 2] : y, scalar_left ? x[i + 3] : y};
 #if defined(DEC_SIMD_AVX2)
 		i64 aa[4] = {a0[0], a0[1], a1[0], a1[1]}, bb[4] = {b0[0], b0[1], b1[0], b1[1]};
-		if (!dec_add_quad_simd(aa, bb, z + i, sign)) break;
+		if (dec_add_quad_simd(aa, bb, z + i, sign) || dec_add_quad_mixed(aa, bb, z + i, sign)) {
+			i += 4;
+			continue;
+		}
+		break;
 #else
-		if (!dec_add_pair_simd(a0, b0, z + i, sign) || !dec_add_pair_simd(a1, b1, z + i + 2, sign)) break;
+		if ((dec_add_pair_simd(a0, b0, z + i, sign) && dec_add_pair_simd(a1, b1, z + i + 2, sign))
+				|| dec_add_quad_mixed((i64[]){a0[0], a0[1], a1[0], a1[1]}, (i64[]){b0[0], b0[1], b1[0], b1[1]}, z + i, sign)) {
+			i += 4;
+			continue;
+		}
+		break;
 #endif
-		i += 4;
 	}
 #endif
 	while (i + 2 <= end) {
@@ -3859,6 +4053,12 @@ i64 num_add_map_scalar (p64 x, u64 nx, i64 y, p64 z, u64 nz, i64 from, i64 to, i
 				i += 2;
 				continue;
 			}
+		}
+		if (dec_add_pair_mixed(a0, a1, b0, b1, &r0, &r1, sign)) {
+			z[i] = r0;
+			z[i + 1] = r1;
+			i += 2;
+			continue;
 		}
 		z[i] = dec_add_one(a0, b0, sign);
 		z[i + 1] = dec_add_one(a1, b1, sign);

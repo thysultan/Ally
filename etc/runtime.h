@@ -305,11 +305,11 @@ static inline p64 sub_cap_new (i64 n, i64 cap, p64 *mem) {
 	return obj;
 }
 
-// an array of n slots in the same block as its object. Runtime arrays start with
-// room for at least 8 slots; length stays n. Unused slots start at zero because
-// GC traces the whole inline block.
+// an array of n slots in the same block as its object. Length stays n. The
+// allocator rounds a short literal up to four slots; a later write grows the
+// array. Unused slots start at zero because GC traces the whole inline block.
 static inline p64 arr_lit_new (i64 n, p64 *mem) {
-	i64 slots = n < 8 ? 8 : n;
+	i64 slots = n < 1 ? 1 : n;
 	p64 obj = boxed_new(slots * (i64)sizeof(i64), mem, 0);
 	i64 cap = (i64)(blk_size(*mem) / sizeof(i64));
 	if (cap > n) memset(*mem + n, 0, (size_t)(cap - n) * sizeof(i64));
@@ -504,6 +504,8 @@ static inline __attribute__((always_inline)) u64 dec_divlu (u64 u1, u64 u0, u64 
 int str_order (i64 a, i64 b);
 // Concatenate two strings, or convert both values to text and join them.
 i64 any_to_seq (i64 a, i64 b);
+// Append onto a string whose object is uniquely owned, growing that object in place when the buffer allows it.
+i64 any_to_add_owned (i64 a, i64 b);
 // Convert a dec64 number to the nearest double.
 f64 dec_to_f64 (i64 v);
 // Convert a finite double to a dec64 through 17 significant digits; NaN and infinities become null.
@@ -619,9 +621,16 @@ warm i64 ally_sqrt_dec (i64 v) {
 	if (digits < 36) { n *= (unsigned __int128)dec_p10_table[36 - digits]; e -= 36 - digits; }
 	while (n < low) { n *= 10; e--; }
 	if (e & 1) { n *= 10; e--; }
-	u64 rem;
-	u64 r0 = (u64)sqrt((f64)(u64)(n >> 64) * 18446744073709551616.0 + (f64)(u64)n);
-	unsigned __int128 r = ((unsigned __int128)r0 + dec_divlu((u64)(n >> 64), (u64)n, r0, &rem)) / 2;
+	u64 hi = (u64)(n >> 64);
+	int nbits = hi ? 128 - __builtin_clzll(hi) : 64 - __builtin_clzll((u64)n);
+	unsigned __int128 r = (unsigned __int128)1 << ((nbits + 1) / 2);
+	if (!r) r = 1;
+	for (int step = 0; step < 8; step++) {
+		unsigned __int128 q = n / r;
+		unsigned __int128 next = (r + q) / 2;
+		if (next >= r) break;
+		r = next;
+	}
 	while (r * r > n) r--;
 	while ((r + 1) * (r + 1) <= n) r++;
 	unsigned __int128 sticky = r * 10 + (r * r != n);
@@ -884,6 +893,10 @@ warm i64 num_div_fast (i64 a, i64 b) {
 	int neg = (xa < 0) != (xb < 0);
 	u64 ca = xa < 0 ? 0 - (u64)xa : (u64)xa;
 	u64 cb = xb < 0 ? 0 - (u64)xb : (u64)xb;
+	if (cb == 1) {
+		i64 c = neg ? -(i64)ca : (i64)ca;
+		return num_pack64(c, (i64)(i08)a - (i64)(i08)b);
+	}
 	i64 s = dec_udigits64(cb) + 18 - dec_udigits64(ca);
 	i64 e = (i64)(i08)a - (i64)(i08)b - s;
 	if (s >= 1 && s <= 18) {
@@ -1127,14 +1140,19 @@ static inline i64 dec_pack_fused_fast (__int128 c, i64 e) {
 	if (e < -127) return dec_pack_fused(c, e);
 	int neg = c < 0;
 	__int128 m = neg ? -c : c;
-	i64 k = dec_digits128(m) - 17;
+	i64 k = ((unsigned __int128)m >> 64) ? dec_digits128(m) - 17 : dec_udigits64((u64)m) - 17;
 	if (k <= 0) return num_pack128(c, e);
 	if (k > 24) return dec_pack_fused(c, e);
 	unsigned __int128 mag = (unsigned __int128)m;
 	unsigned __int128 limit = (unsigned __int128)(DEC_COF_MAX + neg);
 	for (;;) {
-		unsigned __int128 rem, p = (unsigned __int128)dec_p10_table[k];
-		unsigned __int128 q = dec_divmod_p10(mag, k, &rem);
+		unsigned __int128 rem, p = (unsigned __int128)dec_p10_table[k], q;
+		if (!(mag >> 64) && k <= 18) {
+			u64 d = (u64)p, v = (u64)mag, r;
+			q = v / d;
+			r = v - (u64)q * d;
+			rem = r;
+		} else q = dec_divmod_p10(mag, k, &rem);
 		q += rem >= p - rem;
 		if (q <= limit) {
 			e += k;
@@ -1179,6 +1197,11 @@ fused_wide dec_mul_div (i64 a, i64 b, i64 d) {
 	}
 	if (!ca || !cb) return 0;
 	if (ed == -128 || !cd) return IS_NIL;
+	if (ea == 0 && eb == 0 && ed == 0) {
+		i64 prod;
+		if (!__builtin_mul_overflow(ca, cb, &prod) && prod >= DEC_COF_MIN && prod <= DEC_COF_MAX)
+			return any_to_div(prod ? cof_to_dec(prod) : 0, d);
+	}
 	i64 e = ea + eb - ed;
 	int neg = (ca < 0) ^ (cb < 0) ^ (cd < 0);
 	u64 xa = ca < 0 ? 0 - (u64)ca : (u64)ca;
@@ -1733,7 +1756,7 @@ hot int idx_put_raw_i (i64 container, i64 i, i64 v) {
 	return idx_put_raw_i_slow(container, i, v);
 }
 // element-wise decimal add or subtract of two arrays, or of one array and a scalar.
-// SIMD handles equal-exponent number pairs; every other pair falls back to the ordinary operators.
+// Equal-exponent pairs use SIMD; a mixed pair is aligned first when the scale fits, then the same add runs.
 // Returns the first index it did not write, so a fast loop can resume when an array is short.
 i64 num_add_map (p64 x, u64 nx, p64 y, u64 ny, p64 z, u64 nz, i64 from, i64 to, i64 sign);
 // Add or subtract a scalar and an array element-wise into z, returning the first index it did not write.
@@ -1775,6 +1798,36 @@ hot void idx_set_f64 (i64 index, i64 container, f64 v) {
 	}
 	idx_set_f64_wide(index, container, v);
 }
+// Read a raw f64 array element at a proven integer index.
+hot f64 idx_get_f64_i (i64 at, i64 container) {
+	if (any_is_mem(container) && at >= 0) {
+		p64 obj = any_to_val(container, p64), mem = mem_to_get(obj, p64);
+		u64 i = (u64)at;
+		if (arr_is_f64(obj) && i < (u64)arr_raw_len(obj)) return bits_to_f64(mem[i]);
+		if (i < (u64)len_to_get(obj, i64)) return any_to_f64(mem[i]);
+	}
+	return idx_get_f64_wide(int_to_any(at), container);
+}
+// Write a raw f64 array element at a proven integer index.
+hot void idx_set_f64_i (i64 at, i64 container, f64 v) {
+	if (any_is_mem(container) && at >= 0) {
+		p64 obj = any_to_val(container, p64), mem = mem_to_get(obj, p64);
+		i64 h = obj[0];
+		u64 i = (u64)at, n = (u64)(h >> 2);
+		if ((h & 3) == 1) {
+			if (i < n) {
+				mem[i] = f64_to_bits(v);
+				return;
+			}
+			if (i == n && mem && n < (u64)blk_size(mem) / sizeof(i64)) {
+				mem[n] = f64_to_bits(v);
+				obj[0] = h + 4;
+				return;
+			}
+		}
+	}
+	idx_set_f64_wide(int_to_any(at), container, v);
+}
 
 // the runtime functions generated code calls
 // Copy a stack frame onto the heap if it is not already there, and mark its memory as position-addressed.
@@ -1811,10 +1864,18 @@ hot i64 rex_lit (p64 rex, i64 source, i64 flags, i64 source_key, i64 flags_key) 
 	fun_to_set(obj, (i64)&fun_of_sub);
 	return sub_to_any(obj);
 }
+// Reuse one regex object when the program never observes identity or mutation.
+hot i64 rex_lit_hold (p64 rex, i64 source, i64 flags, i64 source_key, i64 flags_key, p64 slot) {
+	if (*slot) return *slot;
+	*slot = rex_lit(rex, source, flags, source_key, flags_key);
+	return *slot;
+}
 // Convert a value to a string; a string is returned as itself, and a character becomes a one-character string.
 i64 any_to_str (i64 v);
 // Concatenate two strings, or convert both values to text and join them.
 i64 any_to_seq (i64 a, i64 b);
+// Append onto a string whose object is uniquely owned, growing that object in place when the buffer allows it.
+i64 any_to_add_owned (i64 a, i64 b);
 // Convert v to the type named by kind: 9 int, 3 number, 4 float, 5 string, 8 boolean, 6 array.
 i64 any_to_cast (i64 v, i64 kind);
 // Box v in a one-slot object tagged as a number or a string according to kind.
