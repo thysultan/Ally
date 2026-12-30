@@ -187,6 +187,14 @@ static void heap_bits_clear (u64 *bits, u64 from, u64 to) {
 	for (; from < to; from++) bits[from >> 6] &= ~(1ULL << (from & 63));
 }
 
+// True when any bit in from..to is set.
+static int heap_bits_any (u64 *bits, u64 from, u64 to) {
+	for (; from < to && (from & 63); from++) if (bits[from >> 6] & (1ULL << (from & 63))) return 1;
+	for (; from + 64 <= to; from += 64) if (bits[from >> 6]) return 1;
+	for (; from < to; from++) if (bits[from >> 6] & (1ULL << (from & 63))) return 1;
+	return 0;
+}
+
 // makes at..end of chunk c, a run of whole blocks, one free block
 static void heap_free_run (heap_chunk_t *c, p08 at, p08 end) {
 	// a free block needs two 8-byte header words; a 16-byte remainder is merged by a later sweep
@@ -3124,10 +3132,13 @@ static void gc_add_span (p08 start, p08 end, i64 chunk) {
 
 // makes at..end of chunk c a free block and a span: the starts of the blocks it held go
 static void gc_free (heap_chunk_t *c, p08 at, p08 end, i64 chunk) {
-	heap_bits_clear(c->starts, heap_bit(c, at + 16), heap_bit(c, end));
-	if (c->olds) heap_bits_clear(c->olds, heap_bit(c, at + 16), heap_bit(c, end));
-	if (c->ages) heap_bits_clear(c->ages, heap_bit(c, at + 16), heap_bit(c, end));
-	if (c->tally && end > at + 16) memset(c->tally + heap_bit(c, at + 16), 0, (size_t)((end - at - 16) >> 4));
+	u64 from = heap_bit(c, at + 16), to = heap_bit(c, end);
+	// tally is zero unless a young block survived a collection, which also sets its ages bit
+	int aged = c->ages && heap_bits_any(c->ages, from, to);
+	heap_bits_clear(c->starts, from, to);
+	if (c->olds) heap_bits_clear(c->olds, from, to);
+	if (c->ages) heap_bits_clear(c->ages, from, to);
+	if (aged && c->tally && end > at + 16) memset(c->tally + from, 0, (size_t)(to - from));
 	heap_free_run(c, at, end);
 	gc_add_span(at, end, chunk);
 }
@@ -3635,8 +3646,13 @@ static void gc_collect (void) {
 		if (c->end > gc_hi) gc_hi = c->end;
 		if (c->large) continue;
 		u64 words = (u64)(c->fresh - c->start + 1023) >> 10;
-		memset(c->summary, 0, (size_t)((words + 63) / 64) * sizeof(u64));
-		for (u64 w = 0; w < words; w++) if (c->starts[w]) c->summary[w >> 6] |= 1ULL << (w & 63);
+		u64 sums = (words + 63) / 64;
+		for (u64 s = 0; s < sums; s++) {
+			u64 acc = 0, base = s << 6, lim = base + 64;
+			if (lim > words) lim = words;
+			for (u64 w = base; w < lim; w++) acc |= (u64)(c->starts[w] != 0) << (w - base);
+			c->summary[s] = acc;
+		}
 		memset(c->marks, 0, (size_t)words * sizeof(u64));
 	}
 	qsort(gc_sorted, (size_t)heap_count, sizeof *gc_sorted, gc_by_start);
