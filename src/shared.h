@@ -215,6 +215,8 @@ size_t text_to_utf8 (Arena *arena, Text text, unsigned char **out);
 Text *text_make (const uint16_t *units, size_t length);
 /* Same units share one Text for the rest of the compile. */
 Text *text_intern (const uint16_t *units, size_t length);
+/* Same ASCII bytes share one Text, widening only on the first sighting. */
+Text *text_intern_ascii (const unsigned char *bytes, size_t length);
 /* ASCII C string as Text. */
 Text *text_ascii (const char *s);
 /* Concatenate two texts. */
@@ -467,6 +469,8 @@ double lexer_identity (double value, long index, double props);
 double lexer_operator (double value, long index, double props);
 /* Exact DEC64 fields and the integer value of the number just scanned, when the spelling allows. */
 void lexer_number_info (long start, long end, int64_t *coef, int64_t *exponent, int64_t *integer, int *exact, int *whole);
+/* Fields recorded by the last lexer_number call. */
+void lexer_number_cached (int64_t *coef, int64_t *exponent, int64_t *integer, int *exact, int *whole);
 
 /* Token classification functions. */
 /* Binding strength of a token. */

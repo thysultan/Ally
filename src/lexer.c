@@ -42,10 +42,9 @@ Loaded (*state_loader) (Text *spec, Text *from) = NULL;
 
 /* charCodeAt(i): -1 past either end. Callers that need a unit treat that as absent. */
 static long raw_char (long i) {
-	if (i < 0 || (size_t)i >= state_value.length) return -1;
+	if ((unsigned long)i >= state_value.length) return -1;
 	if (state_value.bytes) return state_value.bytes[i];
-	if (!state_value.units) return -1;
-	return state_value.units[i];
+	return state_value.units ? state_value.units[i] : -1;
 }
 
 /* Source unit at i, or 0 when the cursor is past the end. */
@@ -156,7 +155,11 @@ long lexer_back (long value) {
 /* Read the unit at value into state_token. Once a read passes the end, state_token stays 0. */
 long lexer_code (long value) {
 	if (state_token) {
-		state_token = code_or_zero(value);
+		if (state_value.bytes) {
+			state_token = ((unsigned long)value < state_value.length) ? state_value.bytes[value] : 0;
+		} else {
+			state_token = code_or_zero(value);
+		}
 	}
 	return state_token;
 }
@@ -177,15 +180,27 @@ long lexer_look (long value) {
 	return lexer_code(state_index + value);
 }
 
-/* lexer_hash: the hash step, with ToInt32 for the << operands (KTD3). */
+/* lexer_hash: the hash step, with ToInt32 for the << operands (KTD3).
+   Integer shifts, then the same double sum the token table compares against. */
 double lexer_hash (double value, double index) {
 	if (!(value != 0 && !isnan(value))) {
 		value = 2166136261.0;
 	}
 	int32_t low = to_int32(value);
 	double shifted6 = (double)(int32_t)((uint32_t)low << 6);
-	double shifted16 = (double)(int32_t)((uint32_t)to_int32(value) << 16);
-	return lexer_scan() + shifted6 + shifted16 - value + index;
+	double shifted16 = (double)(int32_t)((uint32_t)low << 16);
+	return (double)lexer_scan() + shifted6 + shifted16 - value + index;
+}
+
+/* Hash step using the unit just read, without a second scan. */
+static double lex_hash_unit (double value, long unit, double index) {
+	if (!(value != 0 && !isnan(value))) {
+		value = 2166136261.0;
+	}
+	int32_t low = to_int32(value);
+	double shifted6 = (double)(int32_t)((uint32_t)low << 6);
+	double shifted16 = (double)(int32_t)((uint32_t)low << 16);
+	return (double)unit + shifted6 + shifted16 - value + index;
 }
 
 /* Source slice from value to index, swapping the ends if needed. */
@@ -204,9 +219,7 @@ Text *lexer_subs (long value, long index) {
 	}
 	if (state_value.bytes) {
 		size_t count = (size_t)(end - start);
-		uint16_t *units = arena_alloc(ally_arena, (count + 1) * sizeof(uint16_t));
-		for (size_t i = 0; i < count; i++) units[i] = state_value.bytes[start + (long)i];
-		return text_intern(units, count);
+		return text_intern_ascii(state_value.bytes + start, count);
 	}
 	return text_intern(state_value.units + start, (size_t)(end - start));
 }
@@ -320,6 +333,25 @@ static void lex_step (void) {
 /* Skip units at or below space. Returns 10 when a newline was skipped. */
 long lexer_whitespace (long value) {
 	size_t n = state_value.length;
+	if (state_value.bytes) {
+		const unsigned char *src = state_value.bytes;
+		while ((size_t)state_index < n) {
+			unsigned scanned = src[state_index];
+			if (!scanned || scanned > 32) break;
+			if (scanned == 10) {
+				value = 10;
+				state_index++;
+				state_line++;
+				state_column = 1;
+				state_line_start = state_index;
+			} else {
+				state_index++;
+				state_column++;
+			}
+		}
+		state_token = (size_t)state_index < n ? src[state_index] : 0;
+		return value;
+	}
 	while ((size_t)state_index < n) {
 		long scanned = src_unit(state_index);
 		if (!scanned || scanned > 32) break;
@@ -370,30 +402,44 @@ long lexer_comment (long value) {
 	return 0;
 }
 
-/* Number literal: decimal, hex, binary, or octal. */
+static int64_t lex_num_coef, lex_num_exp, lex_num_int;
+static int lex_num_exact, lex_num_whole;
+
+/* Record exact fields for the number spelling that ends at the cursor. */
+static void lex_note_number (long start) {
+	lexer_number_info(start, state_index, &lex_num_coef, &lex_num_exp, &lex_num_int, &lex_num_exact, &lex_num_whole);
+}
+
+/* Number literal: decimal, hex, binary, or octal.
+   Lookahead through lexer_char is part of the exponent path: a signed exponent
+   such as e-03 leaves state_token on the digit, and the octal branch then consumes the sign. */
 double lexer_number (double value) {
+	long start = state_index;
+	double got;
 	if (lexer_scan() > 48) {
-		return lexer_decimal(0, 0);
+		got = lexer_decimal(0, 0);
 	} else if (lexer_scan() == 48 && (raw_char(state_index + 1) == 46 || raw_char(state_index + 1) == 101 || raw_char(state_index + 1) == 69)) {
 		/* 0.4 and 0e-2 are decimals, not an octal prefix */
-		return lexer_decimal(0, 0);
+		got = lexer_decimal(0, 0);
 	} else if (lexer_scan() == 35) {
-		return lexer_hexadecimal(lexer_move(0));
+		got = lexer_hexadecimal(lexer_move(0));
 	} else if (lexer_char(1) == 120) {
-		return lexer_hexadecimal(lexer_move(lexer_move(0)));
+		got = lexer_hexadecimal(lexer_move(lexer_move(0)));
 	} else if (lexer_char(1) == 98) {
-		return lexer_binary(lexer_move(lexer_move(0)), 1);
+		got = lexer_binary(lexer_move(lexer_move(0)), 1);
 	} else if (lexer_char(1) == 111) {
 		lexer_move(lexer_move(0));
 		/* lexer_scan reads the last lexer_char, so refresh it past the prefix. JavaScript's `& 0` is always 0. */
 		lexer_char(0);
-		return lexer_octal(0);
+		got = lexer_octal(0);
 	} else if (lexer_numb(lexer_scan())) {
-		return lexer_octal(lexer_move(0));
+		got = lexer_octal(lexer_move(0));
 	} else {
 		lexer_move(0);
-		return value;
+		got = value;
 	}
+	lex_note_number(start);
+	return got;
 }
 
 /* Octal digits, skipping identifier letters the way the JavaScript lexer did. */
@@ -626,6 +672,23 @@ double lexer_template (long value, long index_start, TextList *props) {
 
 /* Hash an identifier or keyword as it is scanned. */
 double lexer_identity (double value, long index, double props) {
+	if (!state_token) return value;
+	if (state_value.bytes) {
+		const unsigned char *src = state_value.bytes;
+		size_t n = state_value.length;
+		while ((size_t)state_index < n) {
+			unsigned scanned = src[state_index];
+			state_token = scanned;
+			if (!scanned || !((scanned < 128 && (lex_class[scanned] & 3)) || scanned > 127)) break;
+			props = value;
+			value = lex_hash_unit(props, (long)scanned, (double)(state_index - index));
+			state_index++;
+			state_column++;
+		}
+		if ((size_t)state_index >= n) state_token = 0;
+		else state_token = src[state_index];
+		return value;
+	}
 	do {
 		if (lexer_word(lexer_scan()) || lexer_numb(lexer_scan())) {
 			props = value;
@@ -635,12 +698,36 @@ double lexer_identity (double value, long index, double props) {
 			break;
 		}
 	} while (lexer_char(0));
-
 	return value;
 }
 
 /* Hash an operator, stopping at the longest token the table knows. */
 double lexer_operator (double value, long index, double props) {
+	if (!state_token) return value;
+	if (state_value.bytes) {
+		const unsigned char *src = state_value.bytes;
+		size_t n = state_value.length;
+		for (;;) {
+			if ((size_t)state_index >= n) { state_token = 0; break; }
+			unsigned scanned = src[state_index];
+			state_token = scanned;
+			if (value && scanned == 44) break;
+			if (!(scanned < 128 && (lex_class[scanned] & 4))) break;
+			props = value;
+			value = lex_hash_unit(props, (long)scanned, (double)(state_index - index));
+			state_index++;
+			state_column++;
+			if (token_argument(value) < 2) {
+				long next = (size_t)state_index < n ? src[state_index] : 0;
+				if (value != token_logical_not || next != 61) {
+					state_token = next;
+					return value;
+				}
+			}
+		}
+		if ((size_t)state_index < n) state_token = src[state_index];
+		return value;
+	}
 	do {
 		if (value && lexer_scan() == 44) break;
 		if (lexer_sign(lexer_scan())) {
@@ -656,7 +743,6 @@ double lexer_operator (double value, long index, double props) {
 			break;
 		}
 	} while (lexer_char(0));
-
 	return value;
 }
 
@@ -1044,14 +1130,26 @@ static int is_space (uint16_t unit) {
 Text text_trim (Text text) {
 	size_t start = 0;
 	size_t end = text.length;
+	if (text.bytes && !text.units) {
+		while (start < end && is_space(text.bytes[start])) start++;
+		while (end > start && is_space(text.bytes[end - 1])) end--;
+		Text trimmed = {NULL, end - start, text.bytes + start};
+		return trimmed;
+	}
 	while (start < end && is_space(text.units[start])) start++;
 	while (end > start && is_space(text.units[end - 1])) end--;
-	Text trimmed = {text.units + start, end - start};
+	Text trimmed = {text.units + start, end - start, text.bytes ? text.bytes + start : NULL};
 	return trimmed;
 }
 
 /* Encode UTF-16 as UTF-8, combining a surrogate pair into one scalar. An unpaired surrogate is written as its own 3-byte sequence. */
 size_t text_to_utf8 (Arena *arena, Text text, unsigned char **out) {
+	if (text.bytes) {
+		unsigned char *bytes = arena_alloc(arena, text.length + 1);
+		if (text.length) memcpy(bytes, text.bytes, text.length);
+		*out = bytes;
+		return text.length;
+	}
 	unsigned char *bytes = arena_alloc(arena, text.length * 3 + 1);
 	size_t length = 0;
 	for (size_t i = 0; i < text.length; i++) {
@@ -1083,6 +1181,8 @@ size_t text_to_utf8 (Arena *arena, Text text, unsigned char **out) {
 static Text **intern_tab;
 static int intern_cap, intern_n;
 
+static void intern_fit (void);
+
 static uint32_t intern_hash (const uint16_t *units, size_t length) {
 	uint32_t h = 2166136261u ^ (uint32_t)length;
 	for (size_t i = 0; i < length; i++) {
@@ -1094,24 +1194,7 @@ static uint32_t intern_hash (const uint16_t *units, size_t length) {
 
 /* Same units share one Text for the rest of the compile. */
 Text *text_intern (const uint16_t *units, size_t length) {
-	if (!intern_cap || (intern_n + 1) * 2 > intern_cap) {
-		int next = intern_cap ? intern_cap * 2 : 1024;
-		Text **grown = calloc((size_t)next, sizeof(Text *));
-		if (!grown) ally_fatal("ally: out of memory");
-		if (intern_tab) {
-			for (int i = 0; i < intern_cap; i++) {
-				Text *text = intern_tab[i];
-				if (!text) continue;
-				uint32_t mask = (uint32_t)next - 1;
-				for (uint32_t s = intern_hash(text->units, text->length) & mask;; s = (s + 1) & mask) {
-					if (!grown[s]) { grown[s] = text; break; }
-				}
-			}
-			free(intern_tab);
-		}
-		intern_tab = grown;
-		intern_cap = next;
-	}
+	intern_fit();
 	uint32_t mask = (uint32_t)intern_cap - 1;
 	for (uint32_t s = intern_hash(units, length) & mask;; s = (s + 1) & mask) {
 		Text *text = intern_tab[s];
@@ -1120,6 +1203,70 @@ Text *text_intern (const uint16_t *units, size_t length) {
 	}
 	Text *text = text_make(units, length);
 	for (uint32_t s = intern_hash(units, length) & mask;; s = (s + 1) & mask) {
+		if (!intern_tab[s]) {
+			intern_tab[s] = text;
+			intern_n++;
+			return text;
+		}
+	}
+}
+
+static uint32_t intern_hash_bytes (const unsigned char *bytes, size_t length) {
+	uint32_t h = 2166136261u ^ (uint32_t)length;
+	for (size_t i = 0; i < length; i++) {
+		h ^= bytes[i];
+		h *= 16777619u;
+	}
+	return h;
+}
+
+static int intern_same_ascii (Text *text, const unsigned char *bytes, size_t length) {
+	if (!text || text->length != length) return 0;
+	if (!length) return 1;
+	if (text->bytes) return memcmp(text->bytes, bytes, length) == 0;
+	if (!text->units) return 0;
+	for (size_t i = 0; i < length; i++) if (text->units[i] != bytes[i]) return 0;
+	return 1;
+}
+
+static void intern_fit (void) {
+	if (intern_cap && (intern_n + 1) * 2 <= intern_cap) return;
+	int next = intern_cap ? intern_cap * 2 : 1024;
+	Text **grown = calloc((size_t)next, sizeof(Text *));
+	if (!grown) ally_fatal("ally: out of memory");
+	if (intern_tab) {
+		for (int i = 0; i < intern_cap; i++) {
+			Text *text = intern_tab[i];
+			if (!text) continue;
+			uint32_t mask = (uint32_t)next - 1;
+			uint32_t h = text->bytes ? intern_hash_bytes(text->bytes, text->length) : intern_hash(text->units, text->length);
+			for (uint32_t s = h & mask;; s = (s + 1) & mask) {
+				if (!grown[s]) { grown[s] = text; break; }
+			}
+		}
+		free(intern_tab);
+	}
+	intern_tab = grown;
+	intern_cap = next;
+}
+
+/* Same ASCII bytes share one Text, widening only on the first sighting. */
+Text *text_intern_ascii (const unsigned char *bytes, size_t length) {
+	intern_fit();
+	uint32_t mask = (uint32_t)intern_cap - 1;
+	uint32_t h = intern_hash_bytes(bytes, length);
+	for (uint32_t s = h & mask;; s = (s + 1) & mask) {
+		Text *text = intern_tab[s];
+		if (!text) break;
+		if (intern_same_ascii(text, bytes, length)) return text;
+	}
+	Text *text = arena_alloc(ally_arena, sizeof(Text));
+	uint16_t *units = arena_alloc(ally_arena, (length ? length : 1) * sizeof(uint16_t));
+	for (size_t i = 0; i < length; i++) units[i] = bytes[i];
+	text->bytes = (unsigned char *)bytes;
+	text->units = units;
+	text->length = length;
+	for (uint32_t s = h & mask;; s = (s + 1) & mask) {
 		if (!intern_tab[s]) {
 			intern_tab[s] = text;
 			intern_n++;
@@ -1153,29 +1300,45 @@ Text *text_ascii (const char *s) {
 Text *text_concat (Text *a, Text *b) {
 	size_t length = a->length + b->length;
 	uint16_t *units = arena_alloc(ally_arena, (length ? length : 1) * sizeof(uint16_t));
-	if (a->length) memcpy(units, a->units, a->length * sizeof(uint16_t));
-	if (b->length) memcpy(units + a->length, b->units, b->length * sizeof(uint16_t));
+	if (a->length) {
+		if (a->units) memcpy(units, a->units, a->length * sizeof(uint16_t));
+		else if (a->bytes) for (size_t i = 0; i < a->length; i++) units[i] = a->bytes[i];
+	}
+	if (b->length) {
+		if (b->units) memcpy(units + a->length, b->units, b->length * sizeof(uint16_t));
+		else if (b->bytes) for (size_t i = 0; i < b->length; i++) units[a->length + i] = b->bytes[i];
+	}
 	Text *text = arena_alloc(ally_arena, sizeof(Text));
 	text->units = units;
 	text->length = length;
 	return text;
 }
 
+/* Unit or byte at i. Generated C keeps bytes; source keeps UTF-16. */
+static unsigned text_at (Text *s, size_t i) {
+	if (s->bytes) return s->bytes[i];
+	return s->units ? s->units[i] : 0;
+}
+
 /* Whether text equals an ASCII C string. */
 int text_eq (Text *s, const char *ascii) {
 	size_t length = strlen(ascii);
-	if (s->length != length) return 0;
+	if (!s || s->length != length) return 0;
 	for (size_t i = 0; i < length; i++) {
-		if (s->units[i] != (unsigned char)ascii[i]) return 0;
+		if (text_at(s, i) != (unsigned char)ascii[i]) return 0;
 	}
 	return 1;
 }
 
-/* Whether two texts have the same units. */
+/* Whether two texts have the same units or bytes. */
 int text_equal (Text *a, Text *b) {
-	if (a->length != b->length) return 0;
+	if (!a || !b || a->length != b->length) return 0;
 	if (!a->length) return 1;
-	return memcmp(a->units, b->units, a->length * sizeof(uint16_t)) == 0;
+	if (a->bytes && b->bytes) return memcmp(a->bytes, b->bytes, a->length) == 0;
+	if (!a->bytes && !b->bytes && a->units && b->units)
+		return memcmp(a->units, b->units, a->length * sizeof(uint16_t)) == 0;
+	for (size_t i = 0; i < a->length; i++) if (text_at(a, i) != text_at(b, i)) return 0;
+	return 1;
 }
 
 /* JavaScript ToInt32. */
@@ -1330,6 +1493,15 @@ void lexer_number_info (long start, long end, int64_t *coef, int64_t *exponent, 
 		*whole = 1;
 	}
 	(void)digits_seen;
+}
+
+/* Fields recorded by the last lexer_number call. */
+void lexer_number_cached (int64_t *coef, int64_t *exponent, int64_t *integer, int *exact, int *whole) {
+	*coef = lex_num_coef;
+	*exponent = lex_num_exp;
+	*integer = lex_num_int;
+	*exact = lex_num_exact;
+	*whole = lex_num_whole;
 }
 
 /* Packs a non-negative coefficient and exponent into DEC64 with one rounding, half away from zero.
@@ -1525,10 +1697,13 @@ Text *texts_join (TextList *list) {
 	uint16_t *units = arena_alloc(ally_arena, (total ? total : 1) * sizeof(uint16_t));
 	size_t at = 0;
 	for (size_t i = 0; i < list->length; i++) {
-		if (list->items[i] && list->items[i]->length) {
-			memcpy(units + at, list->items[i]->units, list->items[i]->length * sizeof(uint16_t));
-			at += list->items[i]->length;
+		Text *item = list->items[i];
+		if (!item || !item->length) continue;
+		if (item->units) memcpy(units + at, item->units, item->length * sizeof(uint16_t));
+		else if (item->bytes) {
+			for (size_t k = 0; k < item->length; k++) units[at + k] = item->bytes[k];
 		}
+		at += item->length;
 	}
 	Text *text = arena_alloc(ally_arena, sizeof(Text));
 	text->units = units;

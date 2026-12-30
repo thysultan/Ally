@@ -107,7 +107,8 @@ static int starts_with (Text *text, const char *prefix) {
 	size_t len = strlen(prefix);
 	if (text->length < len) return 0;
 	for (size_t i = 0; i < len; i++) {
-		if (text->units[i] != (unsigned char)prefix[i]) return 0;
+		unsigned unit = text->bytes ? text->bytes[i] : (text->units ? text->units[i] : 0);
+		if (unit != (unsigned char)prefix[i]) return 0;
 	}
 	return 1;
 }
@@ -250,7 +251,7 @@ static Node *parse_scan (long value) {
 			return parse_node();
 		case 9: case 10: case 32:
 			lexer_whitespace(lexer_move(value));
-			return parse_node();
+			return parse_scan(lexer_char(0));
 		case 34: case 39: case -34: case -39: {
 			long delim = value < 0 ? -value : lexer_move(value);
 			long start = state_index;
@@ -294,10 +295,14 @@ static Node *parse_scan (long value) {
 /* Number literal, with exact DEC64 coefficient and exponent when the spelling allows. */
 static Node *parse_number (double value, long start) {
 	Node *node = lexer_node_num(token_literal, token_number, (int64_t)state_caret, value);
-	int64_t coef = 0, exponent = 0;
+	int64_t coef = 0, exponent = 0, integer = 0;
+	int exact = 0, whole = 0;
 	node->literal_exact = 0;
 	node->literal_integer = 0;
-	if (start >= 0) lexer_number_info(start, state_index, &coef, &exponent, &node->literal_int, &node->literal_exact, &node->literal_integer);
+	if (start >= 0) lexer_number_cached(&coef, &exponent, &integer, &exact, &whole);
+	node->literal_exact = exact;
+	node->literal_integer = whole;
+	node->literal_int = integer;
 	if (node->literal_exact) {
 		node->literal_coef = coef;
 		node->props = exponent;

@@ -1,0 +1,13 @@
+---
+description: Compile-time --emit measurements live in docs/compile-perf.md.
+alwaysApply: true
+---
+
+# Compile performance record
+
+`docs/compile-perf.md` is the current Ally frontend compile-time record. Keep `--emit` wall times and the remaining compile-time list there.
+
+- After a full unfiltered compile-time measurement of the programs in that file, rewrite the current tables from that run. Update the date, machine, and compiler flags.
+- A filtered run of one program does not replace the current tables.
+- Generated-program runtime belongs in `docs/runtime-perf.md`.
+- Example: after remeasuring tiny, bench, nbody, and the 20k/40k synthetic files, replace the current wall-time tables in `docs/compile-perf.md`.

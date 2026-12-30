@@ -801,25 +801,29 @@ static void cp_aux_prepare (Node *program) {
 	}
 	if (!console) cp_aux_bad = 1;
 
-	for (size_t i = 0; i < list->length; i++) {
-		Node *n = cf_unwrap_expr(list->items[i]);
-		int owner = -1;
-		if (n && n->token == token_expression && n->props == token_assignment && n->child_kind == CHILD_NODES && n->child.nodes) {
-			Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
-			if (cp_aux_id(lhs) && rhs && rhs->token == token_literal && rhs->value == token_function)
-				owner = cp_fun_of(lhs);
+	/* Clock names are the only source of auxiliary bindings. With none imported, discovery
+	   cannot record a name, so the two full-program walks below have nothing to find. */
+	if (!cp_aux_bad && cp_clock_count) {
+		for (size_t i = 0; i < list->length; i++) {
+			Node *n = cf_unwrap_expr(list->items[i]);
+			int owner = -1;
+			if (n && n->token == token_expression && n->props == token_assignment && n->child_kind == CHILD_NODES && n->child.nodes) {
+				Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
+				if (cp_aux_id(lhs) && rhs && rhs->token == token_literal && rhs->value == token_function)
+					owner = cp_fun_of(lhs);
+			}
+			cp_aux_discover(list->items[i], owner);
 		}
-		cp_aux_discover(list->items[i], owner);
-	}
-	for (size_t i = 0; i < list->length; i++) {
-		Node *n = cf_unwrap_expr(list->items[i]);
-		int owner = -1;
-		if (n && n->token == token_expression && n->props == token_assignment && n->child_kind == CHILD_NODES && n->child.nodes) {
-			Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
-			if (cp_aux_id(lhs) && rhs && rhs->token == token_literal && rhs->value == token_function)
-				owner = cp_fun_of(lhs);
+		for (size_t i = 0; i < list->length; i++) {
+			Node *n = cf_unwrap_expr(list->items[i]);
+			int owner = -1;
+			if (n && n->token == token_expression && n->props == token_assignment && n->child_kind == CHILD_NODES && n->child.nodes) {
+				Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
+				if (cp_aux_id(lhs) && rhs && rhs->token == token_literal && rhs->value == token_function)
+					owner = cp_fun_of(lhs);
+			}
+			cp_aux_validate(list->items[i], owner);
 		}
-		cp_aux_validate(list->items[i], owner);
 	}
 	for (int i = 0; i < cp_aux_count; i++) {
 		if (cp_aux_find(cp_clock_binding, cp_clock_count, cp_aux_name[i]) >= 0) cp_aux_bad = 1;
@@ -1338,14 +1342,14 @@ static void cp_emit_stmt (Buf *buf, Node *n) {
 		}
 		put(buf, "for(");
 		cp_emit_stmt(buf, head->items[0]);
-		if (buf->length && buf->units[buf->length - 1] == ';') buf->length--;
+		if (buf->length && buf->bytes[buf->length - 1] == ';') buf->length--;
 		put(buf, ";cp_cmp(");
 		cp_emit_expr(buf, cond->child.nodes->items[0]);
 		put(buf, ",");
 		cp_emit_expr(buf, cond->child.nodes->items[1]);
 		put(buf, ",0);");
 		cp_emit_stmt(buf, head->items[2]);
-		if (buf->length && buf->units[buf->length - 1] == ';') buf->length--;
+		if (buf->length && buf->bytes[buf->length - 1] == ';') buf->length--;
 		put(buf, "){");
 		cp_emit_body(buf, core->child.nodes->items[1]);
 		put(buf, "}");
@@ -1968,6 +1972,9 @@ static int cp_calls_printing_function (Node *n, CpNames *printers) {
 static int cf_program_ready (Node *program) {
 	cp_partial_program = NULL;
 	cp_aux_enabled = 0;
+	/* Whole-program and region paths both observe one toFixed print. Without that print
+	   the two program tries and the region search cannot accept. */
+	if (!cp_has_fixed_print(program)) return 0;
 	if (cf_program_try(program)) return 1;
 	cp_aux_enabled = 1;
 	if (cf_program_try(program)) return 1;

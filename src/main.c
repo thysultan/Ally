@@ -955,6 +955,15 @@ static uint64_t hash_units (uint64_t hash, const uint16_t *units, size_t count) 
 	return hash;
 }
 
+/* FNV-1a over bytes. ASCII generated C hashes the same as its old UTF-16 units. */
+static uint64_t hash_bytes (uint64_t hash, const unsigned char *bytes, size_t count) {
+	for (size_t i = 0; i < count; i++) {
+		hash ^= bytes[i];
+		hash *= 1099511628211ULL;
+	}
+	return hash;
+}
+
 /* FNV-1a over the bytes of a C string, continuing hash. */
 static uint64_t hash_string (uint64_t hash, const char *s) {
 	for (; *s; s++) {
@@ -967,7 +976,9 @@ static uint64_t hash_string (uint64_t hash, const char *s) {
 /* What a build of code depends on: the C, the compiler command, and the runtime and headers it
  * builds against, which the generated C names but does not contain. */
 static char *build_key (Text *code, char **argv, const char *root, const char *runtime) {
-	uint64_t hash = hash_units(14695981039346656037ULL, code->units, code->length);
+	uint64_t hash = 14695981039346656037ULL;
+	if (code->bytes) hash = hash_bytes(hash, code->bytes, code->length);
+	else hash = hash_units(hash, code->units, code->length);
 	for (size_t i = 0; argv[i]; i++) {
 		hash = hash_string(hash, argv[i]);
 		hash = hash_string(hash, " ");

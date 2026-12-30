@@ -20,10 +20,28 @@ static void idx_tab_put (int *tab, int cap, uint32_t hash, int at);
 /* ------------------------------------------------------------------ text builder */
 
 typedef struct Buf {
-	uint16_t *units;
+	unsigned char *bytes;
 	size_t length;
 	size_t capacity;
 } Buf;
+
+/* Byte at i of generated C or source text. Generated fragments keep bytes; source keeps UTF-16. */
+static unsigned text_ch (Text *t, size_t i) {
+	if (!t || i >= t->length) return 0;
+	if (t->bytes) return t->bytes[i];
+	return t->units ? t->units[i] : 0;
+}
+
+/* Slice of generated C or source text, sharing the parent's storage. */
+static Text text_slice (Text *t, size_t at, size_t len) {
+	Text piece = {0};
+	if (!t || at > t->length) return piece;
+	if (at + len > t->length) len = t->length - at;
+	piece.length = len;
+	if (t->bytes) piece.bytes = t->bytes + at;
+	else if (t->units) piece.units = t->units + at;
+	return piece;
+}
 
 /* Empty growable text buffer. */
 static Buf buf_new (void) {
@@ -37,25 +55,69 @@ static void put_room (Buf *buf, size_t extra) {
 	if (buf->length + extra <= buf->capacity) return;
 	size_t next = buf->capacity ? buf->capacity : 64;
 	while (next < buf->length + extra) next *= 2;
-	uint16_t *units = realloc(buf->units, next * sizeof(uint16_t));
-	if (!units) ally_fatal("ally: out of memory");
-	buf->units = units;
+	unsigned char *bytes = realloc(buf->bytes, next);
+	if (!bytes) ally_fatal("ally: out of memory");
+	buf->bytes = bytes;
 	buf->capacity = next;
 }
 
-/* Append ASCII C source to a buffer, widening each byte to a UTF-16 unit. */
+/* Append ASCII C source to a buffer. */
 static void put (Buf *buf, const char *s) {
 	size_t count = strlen(s);
 	put_room(buf, count);
-	for (size_t i = 0; i < count; i++) buf->units[buf->length++] = (unsigned char)s[i];
+	memcpy(buf->bytes + buf->length, s, count);
+	buf->length += count;
 }
 
-/* Append UTF-16 text to a buffer. */
+/* Append one Unicode scalar as UTF-8. */
+static void put_utf8_bytes (Buf *buf, uint32_t code) {
+	if (code >= 0xD800 && code <= 0xDFFF) code = 0xFFFD;
+	if (code > 0x10FFFF) code = 0xFFFD;
+	if (code < 0x80) {
+		put_room(buf, 1);
+		buf->bytes[buf->length++] = (unsigned char)code;
+	} else if (code < 0x800) {
+		put_room(buf, 2);
+		buf->bytes[buf->length++] = (unsigned char)(0xC0 | (code >> 6));
+		buf->bytes[buf->length++] = (unsigned char)(0x80 | (code & 0x3F));
+	} else if (code < 0x10000) {
+		put_room(buf, 3);
+		buf->bytes[buf->length++] = (unsigned char)(0xE0 | (code >> 12));
+		buf->bytes[buf->length++] = (unsigned char)(0x80 | ((code >> 6) & 0x3F));
+		buf->bytes[buf->length++] = (unsigned char)(0x80 | (code & 0x3F));
+	} else {
+		put_room(buf, 4);
+		buf->bytes[buf->length++] = (unsigned char)(0xF0 | (code >> 18));
+		buf->bytes[buf->length++] = (unsigned char)(0x80 | ((code >> 12) & 0x3F));
+		buf->bytes[buf->length++] = (unsigned char)(0x80 | ((code >> 6) & 0x3F));
+		buf->bytes[buf->length++] = (unsigned char)(0x80 | (code & 0x3F));
+	}
+}
+
+/* Append generated C bytes, or source text encoded as UTF-8. */
 static void put_text (Buf *buf, Text *text) {
 	if (!text || !text->length) return;
-	put_room(buf, text->length);
-	memcpy(buf->units + buf->length, text->units, text->length * sizeof(uint16_t));
-	buf->length += text->length;
+	if (text->bytes) {
+		put_room(buf, text->length);
+		memcpy(buf->bytes + buf->length, text->bytes, text->length);
+		buf->length += text->length;
+		return;
+	}
+	if (!text->units) return;
+	int ascii = 1;
+	for (size_t i = 0; i < text->length; i++) if (text->units[i] > 127) { ascii = 0; break; }
+	if (ascii) {
+		put_room(buf, text->length);
+		for (size_t i = 0; i < text->length; i++) buf->bytes[buf->length++] = (unsigned char)text->units[i];
+		return;
+	}
+	for (size_t i = 0; i < text->length; i++) {
+		uint32_t code = text->units[i];
+		if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text->length && text->units[i + 1] >= 0xDC00 && text->units[i + 1] <= 0xDFFF) {
+			code = 0x10000 + ((code - 0xD800) << 10) + (text->units[++i] - 0xDC00);
+		}
+		put_utf8_bytes(buf, code);
+	}
 }
 
 /* Append a signed 64-bit integer in decimal. */
@@ -69,7 +131,8 @@ static void put_i64 (Buf *buf, int64_t n) {
 	} while (v);
 	if (n < 0) *--p = '-';
 	put_room(buf, (size_t)(s + sizeof s - p));
-	while (p < s + sizeof s) buf->units[buf->length++] = (unsigned char)*p++;
+	memcpy(buf->bytes + buf->length, p, (size_t)(s + sizeof s - p));
+	buf->length += (size_t)(s + sizeof s - p);
 }
 
 /* Buffer that nested compiles append to, or NULL when the caller needs the finished Text. */
@@ -88,22 +151,25 @@ static Text *emit_leave (Buf *saved, Text *text) {
 	return emit_done(text);
 }
 
-/* Turn a finished buffer into a Text. A collecting parent receives the units directly. */
+/* Turn a finished buffer into a Text. A collecting parent receives the bytes directly. */
 static Text *finish (Buf *buf) {
 	if (emit_sink && emit_sink != buf) {
-		Text piece = {buf->units, buf->length};
-		if (buf->units && buf->length) put_text(emit_sink, &piece);
-		free(buf->units);
-		buf->units = NULL;
+		if (buf->bytes && buf->length) {
+			put_room(emit_sink, buf->length);
+			memcpy(emit_sink->bytes + emit_sink->length, buf->bytes, buf->length);
+			emit_sink->length += buf->length;
+		}
+		free(buf->bytes);
+		buf->bytes = NULL;
 		buf->length = 0;
 		buf->capacity = 0;
 		return &emit_empty;
 	}
 	Text *text = arena_alloc(ally_arena, sizeof(Text));
-	if (!buf->units) {
-		text->units = arena_alloc(ally_arena, sizeof(uint16_t));
+	if (!buf->bytes) {
+		text->bytes = arena_alloc(ally_arena, 1);
 	} else {
-		text->units = buf->units;
+		text->bytes = buf->bytes;
 	}
 	text->length = buf->length;
 	return text;
@@ -1258,9 +1324,9 @@ static Text *compile_function_iterator (int64_t value, Node *child, Node *frame,
 		put(&wrap, yields ? "_g" : "_a");
 		Text *inner = finish(&head);
 		size_t i = 0;
-		while (i < inner->length && inner->units[i] != '(') i++;
+		while (i < inner->length && text_ch(inner, i) != '(') i++;
 		for (; i < inner->length; i++) {
-			char one[2] = {(char)inner->units[i], 0};
+			char one[2] = {(char)text_ch(inner, i), 0};
 			put(&wrap, one);
 		}
 		head = wrap;
@@ -1548,6 +1614,56 @@ static int cap_same_var (Node *a, Node *b) {
 	return (a->global || b->global) && a->value == b->value;
 }
 
+/* Live object and empty-array hash used when a block still has many of them. */
+static int *cap_obj_head, *cap_obj_next, cap_obj_mask;
+static int *cap_arr_head, *cap_arr_next, cap_arr_mask;
+
+static uint32_t cap_var_mix (Node *v) {
+	/* cap_same_var requires equal indexes, so the index is enough to bucket a lookup. */
+	return v ? (uint32_t)v->index * 16777619u : 0;
+}
+
+static void cap_hash_clear (void) {
+	free(cap_obj_head);
+	free(cap_obj_next);
+	free(cap_arr_head);
+	free(cap_arr_next);
+	cap_obj_head = cap_obj_next = cap_arr_head = cap_arr_next = NULL;
+	cap_obj_mask = cap_arr_mask = 0;
+}
+
+static void cap_hash_build (CapScan *objs, size_t cap, Node **arr_vars, size_t arr_n) {
+	cap_hash_clear();
+	if (cap + arr_n < 8) return;
+	int ot = 16, at = 16;
+	while ((size_t)ot < cap * 2) ot *= 2;
+	while ((size_t)at < arr_n * 2) at *= 2;
+	if (cap) {
+		cap_obj_head = malloc((size_t)ot * sizeof(int));
+		cap_obj_next = malloc((cap ? cap : 1) * sizeof(int));
+		if (!cap_obj_head || !cap_obj_next) ally_fatal("ally: out of memory");
+		for (int i = 0; i < ot; i++) cap_obj_head[i] = -1;
+		cap_obj_mask = ot - 1;
+		for (size_t t = 0; t < cap; t++) {
+			uint32_t slot = cap_var_mix(objs[t].var) & (uint32_t)cap_obj_mask;
+			cap_obj_next[t] = cap_obj_head[slot];
+			cap_obj_head[slot] = (int)t;
+		}
+	}
+	if (arr_n) {
+		cap_arr_head = malloc((size_t)at * sizeof(int));
+		cap_arr_next = malloc((arr_n ? arr_n : 1) * sizeof(int));
+		if (!cap_arr_head || !cap_arr_next) ally_fatal("ally: out of memory");
+		for (int i = 0; i < at; i++) cap_arr_head[i] = -1;
+		cap_arr_mask = at - 1;
+		for (size_t t = 0; t < arr_n; t++) {
+			uint32_t slot = cap_var_mix(arr_vars[t]) & (uint32_t)cap_arr_mask;
+			cap_arr_next[t] = cap_arr_head[slot];
+			cap_arr_head[slot] = (int)t;
+		}
+	}
+}
+
 /* The text of a string-literal key, or NULL. */
 static Text *cap_literal_key (Node *k) {
 	if (!k) return NULL;
@@ -1665,20 +1781,97 @@ static void arr_write_scan (Node *var, Node *n, int *found, int *stopped) {
 	}
 }
 
+/* Apply later writes in one statement to every live object and empty array. */
+static void cap_apply (Node *n, CapScan *objs, size_t cap, Node **arr_vars, int *arr_found, int *arr_stopped, size_t arr_n) {
+	if (!n) return;
+	if (cap_is_op(n)) {
+		Node *lhs = n->child.nodes->items[0];
+		if ((n->props == token_initialize || n->props == token_assignment || n->props == token_assignment_optional) && lhs && lhs->token == token_identifier) {
+			if (cap_obj_mask) {
+				for (int t = cap_obj_head[cap_var_mix(lhs) & (uint32_t)cap_obj_mask]; t >= 0; t = cap_obj_next[t]) {
+					if (!objs[t].stopped && cap_same_var(lhs, objs[t].var)) objs[t].stopped = 1;
+				}
+			} else {
+				for (size_t t = 0; t < cap; t++) {
+					if (!objs[t].stopped && cap_same_var(lhs, objs[t].var)) objs[t].stopped = 1;
+				}
+			}
+			if (cap_arr_mask) {
+				for (int t = cap_arr_head[cap_var_mix(lhs) & (uint32_t)cap_arr_mask]; t >= 0; t = cap_arr_next[t]) {
+					if (!arr_found[t] && !arr_stopped[t] && cap_same_var(lhs, arr_vars[t])) arr_stopped[t] = 1;
+				}
+			} else {
+				for (size_t t = 0; t < arr_n; t++) {
+					if (!arr_found[t] && !arr_stopped[t] && cap_same_var(lhs, arr_vars[t])) arr_stopped[t] = 1;
+				}
+			}
+		}
+		if (arr_write_op(n->props) && lhs && lhs->token == token_expression
+				&& (lhs->props == token_membership || lhs->props == token_assignment_membership)
+				&& lhs->child_kind == CHILD_NODES && lhs->child.nodes && lhs->child.nodes->length) {
+			Node *base = bind_unwrap(lhs->child.nodes->items[0]);
+			if (base && cap_arr_mask) {
+				for (int t = cap_arr_head[cap_var_mix(base) & (uint32_t)cap_arr_mask]; t >= 0; t = cap_arr_next[t]) {
+					if (!arr_found[t] && !arr_stopped[t] && cap_same_var(base, arr_vars[t])) arr_found[t] = 1;
+				}
+			} else {
+				for (size_t t = 0; t < arr_n; t++) {
+					if (!arr_found[t] && !arr_stopped[t] && cap_same_var(base, arr_vars[t])) arr_found[t] = 1;
+				}
+			}
+		}
+		if ((n->props == token_initialize || n->props == token_assignment || n->props == token_assignment_optional)
+				&& lhs && lhs->token == token_expression && lhs->child_kind == CHILD_NODES && lhs->child.nodes && lhs->child.nodes->length == 2
+				&& (lhs->props == token_assignment_properties || lhs->props == token_assignment_properties_optional || lhs->props == token_assignment_membership)) {
+			Node *base = lhs->child.nodes->items[0];
+			Node *k = lhs->child.nodes->items[1];
+			Text *key = NULL;
+			if (lhs->props == token_assignment_membership) key = cap_literal_key(k);
+			else if (k && k->token == token_identifier && k->child_kind == CHILD_STR) key = k->child.str;
+			if (base && cap_obj_mask) {
+				for (int t = cap_obj_head[cap_var_mix(base) & (uint32_t)cap_obj_mask]; t >= 0; t = cap_obj_next[t]) {
+					if (objs[t].stopped || objs[t].count >= CAP_KEYS || !objs[t].var) continue;
+					int match = objs[t].var == objs[t].obj ? base && base->self && base->target == objs[t].obj : cap_same_var(base, objs[t].var);
+					if (match && !cap_existing(objs[t].obj, key)) cap_add(&objs[t], key);
+				}
+				/* self.x = writes key off the object node, which may not share the variable's hash */
+				for (size_t t = 0; t < cap; t++) {
+					if (objs[t].var != objs[t].obj || objs[t].stopped || objs[t].count >= CAP_KEYS) continue;
+					if (base && base->self && base->target == objs[t].obj && !cap_existing(objs[t].obj, key)) cap_add(&objs[t], key);
+				}
+			} else {
+				for (size_t t = 0; t < cap; t++) {
+					if (objs[t].stopped || objs[t].count >= CAP_KEYS || !objs[t].var) continue;
+					int match = objs[t].var == objs[t].obj ? base && base->self && base->target == objs[t].obj : cap_same_var(base, objs[t].var);
+					if (match && !cap_existing(objs[t].obj, key)) cap_add(&objs[t], key);
+				}
+			}
+		}
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++)
+			cap_apply(n->child.nodes->items[i], objs, cap, arr_vars, arr_found, arr_stopped, arr_n);
+	}
+}
+
 /* One forward pass sizes object capacity and empty-array preallocation for the whole block. */
 static void block_cap_analyze (NodeList *entries) {
-	size_t cap = 0, arr_n = 0, arr_cap = 0;
+	size_t cap = 0, arr_n = 0, arr_cap = 0, hashed_cap = 0, hashed_arr = 0;
 	CapScan *objs = NULL;
 	Node **obj_nodes = NULL;
 	Node **arr_vars = NULL;
 	Node **arr_nodes = NULL;
 	int *arr_found = NULL, *arr_stopped = NULL;
 	for (size_t i = 0; i < entries->length; i++) {
-		for (size_t t = 0; t < cap; t++) {
-			if (!objs[t].stopped && objs[t].count < CAP_KEYS) cap_scan(&objs[t], entries->items[i]);
-		}
-		for (size_t t = 0; t < arr_n; t++) {
-			if (!arr_found[t] && !arr_stopped[t]) arr_write_scan(arr_vars[t], entries->items[i], &arr_found[t], &arr_stopped[t]);
+		if (cap || arr_n) {
+			if (cap + arr_n >= 8 && (cap != hashed_cap || arr_n != hashed_arr)) {
+				cap_hash_build(objs, cap, arr_vars, arr_n);
+				hashed_cap = cap;
+				hashed_arr = arr_n;
+			} else if (cap + arr_n < 8) {
+				cap_hash_clear();
+			}
+			cap_apply(entries->items[i], objs, cap, arr_vars, arr_found, arr_stopped, arr_n);
 		}
 		Node *e = entries->items[i];
 		if (!cap_is_op(e) || (e->props != token_initialize && e->props != token_assignment)) continue;
@@ -1719,6 +1912,7 @@ static void block_cap_analyze (NodeList *entries) {
 	free(arr_nodes);
 	free(arr_found);
 	free(arr_stopped);
+	cap_hash_clear();
 }
 
 /* Emit an empty array, with a separate slot block when extra_cap was proven. */
@@ -1782,6 +1976,27 @@ typedef struct {
 
 static DeadRef *dead_refs;
 static size_t dead_ref_n, dead_ref_cap;
+static int *dead_ref_tab, dead_ref_tab_cap;
+static int *dead_ref_next;
+static unsigned char *dead_gone;
+
+/* Hash identifier uses by name so a dead-literal check does not scan every ref. */
+static void dead_ref_rehash (void) {
+	int need = (int)dead_ref_n + 1;
+	int next = 16;
+	while (next < need * 2) next *= 2;
+	free(dead_ref_tab);
+	dead_ref_tab = malloc((size_t)next * sizeof(int));
+	dead_ref_next = realloc(dead_ref_next, (dead_ref_n > 64 ? dead_ref_n : 64) * sizeof(int));
+	if (!dead_ref_tab || !dead_ref_next) ally_fatal("ally: out of memory");
+	dead_ref_tab_cap = next;
+	for (int i = 0; i < next; i++) dead_ref_tab[i] = -1;
+	for (size_t i = 0; i < dead_ref_n; i++) {
+		uint32_t slot = (uint32_t)dead_refs[i].props * 16777619u & (uint32_t)(next - 1);
+		dead_ref_next[i] = dead_ref_tab[slot];
+		dead_ref_tab[slot] = (int)i;
+	}
+}
 
 static void dead_ref_add (DeadRef ref) {
 	if (dead_ref_n == dead_ref_cap) {
@@ -1827,9 +2042,12 @@ static void dead_gather (Node *n, Node *frame, Node *block, size_t stmt, int in_
 
 /* Whether anything but a sizeof after the declaration can see the variable. */
 static int dead_used (DeadLit *d) {
-	for (size_t i = 0; i < dead_ref_n; i++) {
+	if (!dead_ref_tab || !dead_ref_tab_cap) return 0;
+	uint32_t slot = (uint32_t)d->var->props * 16777619u & (uint32_t)(dead_ref_tab_cap - 1);
+	for (int i = dead_ref_tab[slot]; i >= 0; i = dead_ref_next[i]) {
 		DeadRef *r = &dead_refs[i];
 		if (r->node == d->var || r->props != d->var->props) continue;
+		if (dead_gone && r->stmt != SIZE_MAX && dead_gone[r->stmt]) continue;
 		if (d->length >= 0 && r->sizeof_stmt != SIZE_MAX && !r->sizeof_in_fn && r->sizeof_stmt > d->at) continue;
 		return 1;
 	}
@@ -1868,9 +2086,16 @@ static void dead_block (Node *frame, Node *block) {
 	NodeList *entries = block->child.nodes;
 	dead_ref_n = 0;
 	dead_gather(frame, frame, block, SIZE_MAX, 0, SIZE_MAX, 0);
+	dead_ref_rehash();
+	free(dead_gone);
+	dead_gone = calloc(entries->length ? entries->length : 1, 1);
+	if (!dead_gone) ally_fatal("ally: out of memory");
+	int dropped = 0;
 	for (size_t i = entries->length; i-- > 0; ) {
 		Node *e = entries->items[i];
-		if (i + 1 == entries->length || dead_passes(entries->items[i + 1])) continue;
+		size_t next = i + 1;
+		while (next < entries->length && dead_gone[next]) next++;
+		if (next == entries->length || dead_passes(entries->items[next])) continue;
 		if (!cap_is_op(e) || (e->props != token_initialize && e->props != token_assignment)) continue;
 		Node *var = e->child.nodes->items[0], *lit = bind_unwrap(e->child.nodes->items[1]);
 		if (!var || var->token != token_identifier || var->types != TYPE_DECLARED || var->frame != frame) continue;
@@ -1879,12 +2104,17 @@ static void dead_block (Node *frame, Node *block) {
 		if (!lit || (lit->token != token_membership && lit->token != token_subroutine) || !dead_literal(lit)) continue;
 		DeadLit d = {var, block, i, dead_length(lit)};
 		if (dead_used(&d)) continue;
-		for (size_t j = i + 1; j < entries->length; j++) dead_fold(entries->items[j], &d);
-		memmove(entries->items + i, entries->items + i + 1, (entries->length - i - 1) * sizeof(Node *));
-		entries->length--;
-		dead_ref_n = 0;
-		dead_gather(frame, frame, block, SIZE_MAX, 0, SIZE_MAX, 0);
+		for (size_t j = i + 1; j < entries->length; j++) if (!dead_gone[j]) dead_fold(entries->items[j], &d);
+		dead_gone[i] = 1;
+		dropped = 1;
 	}
+	if (dropped) {
+		size_t kept = 0;
+		for (size_t i = 0; i < entries->length; i++) if (!dead_gone[i]) entries->items[kept++] = entries->items[i];
+		entries->length = kept;
+	}
+	free(dead_gone);
+	dead_gone = NULL;
 }
 
 /* Remove array and object literals nothing uses, innermost block first and last statement first, so a
@@ -3130,11 +3360,10 @@ static int fast_stmt (Node *n, Node *frame) {
 /* the first of the trailing statements a fast block takes, or the count when there are none worth it */
 static size_t fast_suffix (NodeList *entries, Node *frame) {
 	size_t start = entries->length;
-	while (start > 0 && fast_stmt(entries->items[start - 1], frame)) start--;
 	int fields = 0;
-	for (size_t i = start; i < entries->length; i++) {
-		Node *n = entries->items[i];
-		fields += frame_has_property(n);
+	while (start > 0 && fast_stmt(entries->items[start - 1], frame)) {
+		start--;
+		fields += frame_has_property(entries->items[start]);
 	}
 	return fields ? start : entries->length;
 }
@@ -3170,7 +3399,7 @@ static void fast_add_guard (Text *code) {
 static int text_prefix (Text *t, const char *prefix) {
 	size_t n = strlen(prefix);
 	if (t->length < n) return 0;
-	for (size_t i = 0; i < n; i++) if (t->units[i] != (unsigned char)prefix[i]) return 0;
+	for (size_t i = 0; i < n; i++) if (text_ch(t, i) != (unsigned char)prefix[i]) return 0;
 	return 1;
 }
 
@@ -3692,7 +3921,7 @@ static uint32_t idx_mix_text (Text *text) {
 	h ^= (uint32_t)text->length;
 	h *= 16777619u;
 	for (size_t i = 0; i < text->length; i++) {
-		h ^= text->units[i];
+		h ^= text_ch(text, i);
 		h *= 16777619u;
 	}
 	return h;
@@ -4294,13 +4523,13 @@ static void lf_declare_inner_frames (Buf *buf, Node *n) {
 		if (seen) continue;
 		for (int k = 0; k < lf_n; k++) {
 			Text *place = lf_place[k];
-			if (!lf_inner[k] || !place || place->length < 4 || place->units[0] != 'f') continue;
+			if (!lf_inner[k] || !place || place->length < 4 || text_ch(place, 0) != 'f') continue;
 			int64_t got = 0;
 			size_t i = 1;
-			while (i < place->length && place->units[i] >= '0' && place->units[i] <= '9') got = got * 10 + (place->units[i++] - '0');
-			if (got != name || i >= place->length || place->units[i] != '[') continue;
+			while (i < place->length && text_ch(place, i) >= '0' && text_ch(place, i) <= '9') got = got * 10 + (text_ch(place, i++) - '0');
+			if (got != name || i >= place->length || text_ch(place, i) != '[') continue;
 			int64_t slot = 0;
-			for (i++; i < place->length && place->units[i] >= '0' && place->units[i] <= '9'; i++) slot = slot * 10 + (place->units[i] - '0');
+			for (i++; i < place->length && text_ch(place, i) >= '0' && text_ch(place, i) <= '9'; i++) slot = slot * 10 + (text_ch(place, i) - '0');
 			if (slot > top) top = slot;
 		}
 		if (top < 0) continue;
@@ -4351,7 +4580,7 @@ static Text *lf_slot (Node *n, Node *frame, int64_t *frame_name) {
 	Text *p = compile_identifier_prologue(0, n, frame, 0, n->index);
 	char s[64];
 	if (p->length < 9 || p->length >= sizeof(s)) {emit_sink = emit_saved; return NULL;}
-	for (size_t i = 0; i < p->length; i++) s[i] = (char)p->units[i];
+	for (size_t i = 0; i < p->length; i++) s[i] = (char)text_ch(p, i);
 	s[p->length] = 0;
 	if (strncmp(s, "pax=&", 5) || s[p->length - 1] != ';' || s[p->length - 2] != ']') {emit_sink = emit_saved; return NULL;}
 	for (size_t i = 5; i < p->length - 1; i++) if (s[i] == ';' || s[i] == '(' || s[i] == '>') {emit_sink = emit_saved; return NULL;}
@@ -6013,7 +6242,7 @@ static Text *lf_fused_assign (Text *place, int64_t op, Node *rhs, Node *frame, i
 static Text *lf_num_condition (Node *n, Node *frame) {
 	while (n->token == token_expression && n->value != token_operator && n->child.nodes->length == 1) n = n->child.nodes->items[0];
 	Text *folded_cmp = const_cmp_text(n);
-	if (folded_cmp) return emit_done(text_ascii(folded_cmp->units && folded_cmp->units[0] == 't' ? "1" : "0"));
+	if (folded_cmp) return emit_done(text_ascii(text_ch(folded_cmp, 0) == 't' ? "1" : "0"));
 	Buf buf = buf_new();
 	if (n->props == token_compare || n->props == token_uncompare) {
 		put(&buf, n->props == token_uncompare ? "(!val_eq(" : "(val_eq(");
@@ -7719,7 +7948,7 @@ static void fun_cycle_analyze (void) {
 		if (!fn || !fn->child.nodes || fn->child.nodes->length < 2) continue;
 		fun_edge_walk(fn->child.nodes->items[1], i);
 	}
-	for (int i = 0; i < fun_n; i++) fun_reach_walk(i, i);
+	if (fun_n) for (int i = 0; i < fun_n; i++) fun_reach_walk(i, i);
 }
 
 /* A tail call is recursive when the callee can call back into the caller, including a self call. */
@@ -8166,18 +8395,35 @@ static void flow_walk (Node *n) {
 
 /* Copy stability from an alias onto the name it was stored from. */
 static void bind_resolve (void) {
-	for (int pass = 0; pass < bind_n; pass++) {
-		int changed = 0;
-		for (int i = 0; i < bind_n; i++) {
-			if (bind_stable[i] || bind_from[i] < 0 || bind_stores[i] != 1 || bind_bad[i] || bind_moved[i]) continue;
-			int src = bind_from[i];
-			if (src < 0 || src >= bind_n || !bind_stable[src] || !bind_fn[src]) continue;
+	int aliases = 0;
+	for (int i = 0; i < bind_n; i++) if (bind_from[i] >= 0) { aliases = 1; break; }
+	if (!aliases) return;
+	int *dep_head = malloc((size_t)bind_n * sizeof(int));
+	int *dep_next = malloc((size_t)bind_n * sizeof(int));
+	int *queue = malloc((size_t)bind_n * sizeof(int));
+	if (!dep_head || !dep_next || !queue) ally_fatal("ally: out of memory");
+	for (int i = 0; i < bind_n; i++) dep_head[i] = -1;
+	for (int i = 0; i < bind_n; i++) {
+		int src = bind_from[i];
+		if (src < 0 || src >= bind_n) continue;
+		dep_next[i] = dep_head[src];
+		dep_head[src] = i;
+	}
+	int qn = 0;
+	for (int i = 0; i < bind_n; i++) if (bind_stable[i] && bind_fn[i]) queue[qn++] = i;
+	for (int qi = 0; qi < qn; qi++) {
+		int src = queue[qi];
+		for (int i = dep_head[src]; i >= 0; i = dep_next[i]) {
+			if (bind_stable[i] || bind_from[i] != src || bind_stores[i] != 1 || bind_bad[i] || bind_moved[i]) continue;
+			if (!bind_fn[src]) continue;
 			bind_fn[i] = bind_fn[src];
 			bind_stable[i] = 1;
-			changed = 1;
+			queue[qn++] = i;
 		}
-		if (!changed) break;
 	}
+	free(dep_head);
+	free(dep_next);
+	free(queue);
 }
 
 /* Record the first top-level statement that stores each binding. */
@@ -8196,9 +8442,24 @@ static void bind_note_init (Node *n, int at) {
 	}
 }
 
+static int *enter_queue, enter_qn, enter_qcap;
+static unsigned char *enter_queued;
+
 /* Remember the earliest top-level statement that can enter this function. */
 static void bind_enter_note (int b, int at) {
-	if (b >= 0 && b < bind_n && bind_fn[b] && at < bind_enter_at[b]) bind_enter_at[b] = at;
+	if (b >= 0 && b < bind_n && bind_fn[b] && at < bind_enter_at[b]) {
+		bind_enter_at[b] = at;
+		if (enter_queued && !enter_queued[b]) {
+			if (enter_qn == enter_qcap) {
+				enter_qcap *= 2;
+				int *grown = realloc(enter_queue, (size_t)enter_qcap * sizeof(int));
+				if (!grown) ally_fatal("ally: out of memory");
+				enter_queue = grown;
+			}
+			enter_queue[enter_qn++] = b;
+			enter_queued[b] = 1;
+		}
+	}
 }
 
 /* Record reads of function names. A store's left side is not a read. bodies=0 skips function literals. */
@@ -8262,28 +8523,58 @@ static void bind_late_ready (Node *n, int owner) {
 
 /* Share escape and property writes between a name and the binding it aliases. */
 static void bind_share_aliases (void) {
-	for (;;) {
+	int qcap = bind_n ? bind_n : 1;
+	int *queue = malloc((size_t)qcap * sizeof(int));
+	unsigned char *queued = calloc((size_t)qcap, 1);
+	if (!queue || !queued) ally_fatal("ally: out of memory");
+	int qn = 0;
+	for (int i = 0; i < bind_n; i++) {
+		Node *init = bind_unwrap(bind_hold[i]);
+		if (!init || init->token != token_identifier) continue;
+		queue[qn++] = i;
+		queued[i] = 1;
+	}
+	if (!qn) {
+		free(queue);
+		free(queued);
+		return;
+	}
+	for (int qi = 0; qi < qn; qi++) {
+		int i = queue[qi];
+		queued[i] = 0;
+		Node *init = bind_unwrap(bind_hold[i]);
+		if (!init || init->token != token_identifier) continue;
+		int src = bind_of(init, 0);
+		if (src < 0) continue;
 		int changed = 0;
-		int props = prop_n;
-		for (int i = 0; i < bind_n; i++) {
-			Node *init = bind_unwrap(bind_hold[i]);
-			if (!init || init->token != token_identifier) continue;
-			int src = bind_of(init, 0);
-			if (src < 0) continue;
-			if ((bind_escape[i] || bind_moved[i]) && !bind_escape[src]) {
-				bind_escape[src] = 1;
+		if ((bind_escape[i] || bind_moved[i]) && !bind_escape[src]) {
+			bind_escape[src] = 1;
+			changed = 1;
+		}
+		if (i < prop_head_cap) {
+			int props = prop_n;
+			for (int p = prop_head[i]; p >= 0 && p < props; p = prop_next[p]) {
+				if (prop_written(src, prop_key[p])) continue;
+				prop_mark(src, prop_key[p]);
 				changed = 1;
 			}
-			if (i < prop_head_cap) {
-				for (int p = prop_head[i]; p >= 0 && p < props; p = prop_next[p]) {
-					if (prop_written(src, prop_key[p])) continue;
-					prop_mark(src, prop_key[p]);
-					changed = 1;
+		}
+		if (changed && src < bind_n && !queued[src]) {
+			Node *hold = bind_unwrap(bind_hold[src]);
+			if (hold && hold->token == token_identifier) {
+				if (qn == qcap) {
+					qcap *= 2;
+					int *grown = realloc(queue, (size_t)qcap * sizeof(int));
+					if (!grown) ally_fatal("ally: out of memory");
+					queue = grown;
 				}
+				queue[qn++] = src;
+				queued[src] = 1;
 			}
 		}
-		if (!changed) break;
 	}
+	free(queue);
+	free(queued);
 }
 
 /* Mark a binding as stored in the ready set. */
@@ -8598,18 +8889,27 @@ static void bind_analyze (Node *program) {
 			if (first < 0 && hold_has_call(program->child.nodes->items[i])) first = (int)i;
 		}
 		/* a function entered from another function can run no earlier than its caller */
-		for (int pass = 0; pass < bind_n; pass++) {
-			int changed = 0;
-			int *before = malloc((size_t)(bind_n ? bind_n : 1) * sizeof(int));
-			if (!before) ally_fatal("ally: out of memory");
+		if (fun_n) {
+			enter_qcap = bind_n ? bind_n : 1;
+			enter_queue = malloc((size_t)enter_qcap * sizeof(int));
+			enter_queued = calloc((size_t)enter_qcap, 1);
+			if (!enter_queue || !enter_queued) ally_fatal("ally: out of memory");
+			enter_qn = 0;
 			for (int b = 0; b < bind_n; b++) {
 				if (!bind_fn[b] || bind_enter_at[b] >= 1000000000) continue;
-				memcpy(before, bind_enter_at, (size_t)bind_n * sizeof(int));
-				bind_use_walk(bind_fn[b], bind_enter_at[b], 1);
-				if (memcmp(before, bind_enter_at, (size_t)bind_n * sizeof(int))) changed = 1;
+				enter_queue[enter_qn++] = b;
+				enter_queued[b] = 1;
 			}
-			free(before);
-			if (!changed) break;
+			for (int qi = 0; qi < enter_qn; qi++) {
+				int b = enter_queue[qi];
+				enter_queued[b] = 0;
+				bind_use_walk(bind_fn[b], bind_enter_at[b], 1);
+			}
+			free(enter_queue);
+			free(enter_queued);
+			enter_queue = NULL;
+			enter_queued = NULL;
+			enter_qn = enter_qcap = 0;
 		}
 		bind_late_ready(program, -1);
 		/* a global that is never reassigned, and is set before any call can run, is the same
@@ -8626,20 +8926,21 @@ static void bind_analyze (Node *program) {
 	flow_walk(program);
 	fun_cycle_analyze();
 	shape_analyze(program);
-	{
-		int side = fun_n > 0 ? fun_n : 1;
+	if (fun_n) {
+		int side = fun_n;
 		inline_ok_fn = realloc(inline_ok_fn, (size_t)side * sizeof(int));
 		inline_pure_fn = realloc(inline_pure_fn, (size_t)side * sizeof(int));
 		memo_pure_fn = realloc(memo_pure_fn, (size_t)side * sizeof(int));
 		memo_need_fn = realloc(memo_need_fn, (size_t)side * sizeof(int));
 		if (!inline_ok_fn || !inline_pure_fn || !memo_pure_fn || !memo_need_fn) ally_fatal("ally: out of memory");
+		inline_classify();
+		memo_classify(program);
 	}
-	inline_classify();
-	memo_classify(program);
 	free(ready);
 }
 
 static Node shape_bad;
+static int shape_changed;
 static int shape_depth;
 static int prim_depth;
 
@@ -8727,7 +9028,13 @@ static void shape_scan (Node *n) {
 			int b = bind_of(lhs, 0);
 			if (b >= 0) {
 				Node *got = shape_of(rhs);
-				if (got) bind_shape[b] = shape_merge(bind_shape[b], got);
+				if (got) {
+					Node *merged = shape_merge(bind_shape[b], got);
+					if (merged != bind_shape[b]) {
+						bind_shape[b] = merged;
+						shape_changed = 1;
+					}
+				}
 				/* a later read of a known shape still checks the key, so a store of null or another
 				   shapeless value does not have to erase the shape this binding held */
 				if (rhs && rhs->token == token_membership && rhs->child.nodes) {
@@ -8738,8 +9045,16 @@ static void shape_scan (Node *n) {
 						if (!one) ok = 0;
 						elem = e ? shape_merge(elem, one) : one;
 					}
-					if (ok) bind_elem[b] = shape_merge(bind_elem[b], elem);
-					else if (bind_elem[b]) bind_elem[b] = &shape_bad;
+					if (ok) {
+						Node *merged = shape_merge(bind_elem[b], elem);
+						if (merged != bind_elem[b]) {
+							bind_elem[b] = merged;
+							shape_changed = 1;
+						}
+					} else if (bind_elem[b] && bind_elem[b] != &shape_bad) {
+						bind_elem[b] = &shape_bad;
+						shape_changed = 1;
+					}
 				}
 			}
 		} else if (lhs && lhs->token == token_expression && lhs->props == token_membership && lhs->child_kind == CHILD_NODES && lhs->child.nodes) {
@@ -8747,8 +9062,16 @@ static void shape_scan (Node *n) {
 			int b = arr && arr->token == token_identifier ? bind_of(arr, 0) : -1;
 			if (b >= 0) {
 				Node *got = shape_of(rhs);
-				if (got) bind_elem[b] = shape_merge(bind_elem[b], got);
-				else if (bind_elem[b]) bind_elem[b] = &shape_bad;
+				if (got) {
+					Node *merged = shape_merge(bind_elem[b], got);
+					if (merged != bind_elem[b]) {
+						bind_elem[b] = merged;
+						shape_changed = 1;
+					}
+				} else if (bind_elem[b] && bind_elem[b] != &shape_bad) {
+					bind_elem[b] = &shape_bad;
+					shape_changed = 1;
+				}
 			}
 		}
 	}
@@ -8763,7 +9086,12 @@ static void shape_analyze (Node *program) {
 	if (bind_shape) memset(bind_shape, 0, (size_t)bind_n * sizeof(Node *));
 	if (bind_elem) memset(bind_elem, 0, (size_t)bind_n * sizeof(Node *));
 	shape_depth = 0;
-	for (int pass = 0; pass < 4; pass++) shape_scan(program);
+	if (!bind_n) return;
+	for (int pass = 0; pass < 4; pass++) {
+		shape_changed = 0;
+		shape_scan(program);
+		if (!shape_changed) break;
+	}
 }
 
 /* The field index of a key on an object of known shape, or -1. */
@@ -9457,7 +9785,20 @@ static int memo_cycle_calls (Node *n, int self, unsigned char *cycle) {
 	return sum;
 }
 
-static unsigned char *memo_edge, *memo_reach;
+static int **memo_succ, *memo_succ_n, *memo_succ_cap, memo_succ_side;
+static unsigned char *memo_reach;
+
+static void memo_succ_add (int from, int to) {
+	for (int i = 0; i < memo_succ_n[from]; i++) if (memo_succ[from][i] == to) return;
+	if (memo_succ_n[from] == memo_succ_cap[from]) {
+		int next = memo_succ_cap[from] ? memo_succ_cap[from] * 2 : 4;
+		int *grown = realloc(memo_succ[from], (size_t)next * sizeof(int));
+		if (!grown) ally_fatal("ally: out of memory");
+		memo_succ[from] = grown;
+		memo_succ_cap[from] = next;
+	}
+	memo_succ[from][memo_succ_n[from]++] = to;
+}
 
 static void memo_walk_edges (Node *n, int from) {
 	if (!n) return;
@@ -9465,7 +9806,7 @@ static void memo_walk_edges (Node *n, int from) {
 	if (n->token == token_expression && n->value == token_operator && n->props == token_expression
 			&& n->child_kind == CHILD_NODES && n->child.nodes) {
 		int64_t to = fun_lookup(known_callee(n->child.nodes->items[0]));
-		if (to >= 0 && to < fun_n) memo_edge[(size_t)from * (size_t)fun_side + (size_t)to] = 1;
+		if (to >= 0 && to < fun_n) memo_succ_add(from, (int)to);
 	}
 	if (n->child_kind == CHILD_NODES && n->child.nodes) {
 		for (size_t i = 0; i < n->child.nodes->length; i++) memo_walk_edges(n->child.nodes->items[i], from);
@@ -9473,8 +9814,9 @@ static void memo_walk_edges (Node *n, int from) {
 }
 
 static void memo_dfs (int at) {
-	for (int to = 0; to < fun_n; to++) {
-		if (!memo_edge[(size_t)at * (size_t)fun_side + (size_t)to] || memo_reach[to]) continue;
+	for (int i = 0; i < memo_succ_n[at]; i++) {
+		int to = memo_succ[at][i];
+		if (memo_reach[to]) continue;
 		memo_reach[to] = 1;
 		memo_dfs(to);
 	}
@@ -9506,13 +9848,24 @@ static void memo_classify (Node *program) {
 	inline_ok_fn = realloc(inline_ok_fn, (size_t)side * sizeof(int));
 	inline_pure_fn = realloc(inline_pure_fn, (size_t)side * sizeof(int));
 	memo_pure_fn = realloc(memo_pure_fn, (size_t)side * sizeof(int));
-	free(memo_edge);
 	free(memo_reach);
-	memo_edge = calloc((size_t)side * (size_t)side, 1);
+	if (memo_succ_side < side) {
+		for (int i = 0; i < memo_succ_side; i++) free(memo_succ[i]);
+		free(memo_succ);
+		free(memo_succ_n);
+		free(memo_succ_cap);
+		memo_succ = calloc((size_t)side, sizeof(int *));
+		memo_succ_n = calloc((size_t)side, sizeof(int));
+		memo_succ_cap = calloc((size_t)side, sizeof(int));
+		if (!memo_succ || !memo_succ_n || !memo_succ_cap) ally_fatal("ally: out of memory");
+		memo_succ_side = side;
+	} else {
+		for (int i = 0; i < memo_succ_side; i++) memo_succ_n[i] = 0;
+	}
 	memo_reach = calloc((size_t)side, 1);
 	unsigned char *cycle = calloc((size_t)side, 1);
 	unsigned char *overlap = calloc((size_t)side, 1);
-	if (!memo_need_fn || !inline_ok_fn || !inline_pure_fn || !memo_pure_fn || !memo_edge || !memo_reach || !cycle || !overlap)
+	if (!memo_need_fn || !inline_ok_fn || !inline_pure_fn || !memo_pure_fn || !memo_reach || !cycle || !overlap)
 		ally_fatal("ally: out of memory");
 	for (int i = 0; i < fun_n; i++) memo_need_fn[i] = 0;
 	for (int i = 0; i < fun_n; i++) {
@@ -9539,7 +9892,7 @@ static void memo_classify (Node *program) {
 		for (int j = 0; j < fun_n; j++) if (memo_reach[j] && overlap[j]) hot = 1;
 		if (hot) memo_need_fn[i] |= 1;
 	}
-	memo_scan_loops(program, bind_n);
+	if (fun_n) memo_scan_loops(program, bind_n);
 	free(cycle);
 	free(overlap);
 	for (int i = 0; i < fun_n; i++) {
@@ -10645,7 +10998,7 @@ static int text_find (Text *t, size_t from, const char *s) {
 	size_t n = strlen(s);
 	for (size_t i = from; i + n <= t->length; i++) {
 		size_t j = 0;
-		while (j < n && t->units[i + j] == (unsigned char)s[j]) j++;
+		while (j < n && text_ch(t, i + j) == (unsigned char)s[j]) j++;
 		if (j == n) return (int)i;
 	}
 	return -1;
@@ -10663,12 +11016,12 @@ static Text *text_replace (Text *t, const char *s, Text *r) {
 	Buf buf = buf_new();
 	size_t n = strlen(s), at = 0;
 	for (int i = text_find(t, 0, s); i >= 0; i = text_find(t, at, s)) {
-		Text piece = {t->units + at, (size_t)i - at};
+		Text piece = text_slice(t, at, (size_t)i - at);
 		put_text(&buf, &piece);
 		put_text(&buf, r);
 		at = (size_t)i + n;
 	}
-	Text rest = {t->units + at, t->length - at};
+	Text rest = text_slice(t, at, t->length - at);
 	put_text(&buf, &rest);
 	return finish(&buf);
 }
@@ -10683,15 +11036,15 @@ static int vl_plain_calls (Text *fast) {
 		"f64_to_bits", "if", "len_to_get", "mem_to_get", "sqrt", "var_to_any", "while", "for", "switch", "int_to_any", "any_to_int",
 		"any_is_int", "fun_to_get", "ally_math_sqrt", "poly_match", "poly_any", "poly_pick", "poly_none", NULL};
 	for (size_t i = 0; i < fast->length; i++) {
-		if (fast->units[i] != '(') continue;
+		if (text_ch(fast, i) != '(') continue;
 		size_t b = i;
-		while (b > 0 && fast->units[b - 1] < 128 && (isalnum(fast->units[b - 1]) || fast->units[b - 1] == '_')) b--;
+		while (b > 0 && text_ch(fast, b - 1) < 128 && (isalnum(text_ch(fast, b - 1)) || text_ch(fast, b - 1) == '_')) b--;
 		if (b == i) continue;
 		size_t n = i - b;
 		int ok = 0;
 		for (int k = 0; plain[k] && !ok; k++) {
 			ok = strlen(plain[k]) == n;
-			for (size_t c = 0; c < n && ok; c++) ok = fast->units[b + c] == (unsigned char)plain[k][c];
+			for (size_t c = 0; c < n && ok; c++) ok = text_ch(fast, b + c) == (unsigned char)plain[k][c];
 		}
 		if (!ok) return 0;
 	}
@@ -10710,7 +11063,7 @@ static Text *vl_locals (Text *fast, int64_t exit) {
 	for (int i = text_find(fast, 0, "pax=&"); i >= 0 && n < VL_SLOTS; i = text_find(fast, (size_t)i + 1, "pax=&")) {
 		size_t j = (size_t)i + 5, len = 0;
 		char name[32];
-		while (j < fast->length && fast->units[j] != ';' && len + 1 < sizeof(name)) name[len++] = (char)fast->units[j++];
+		while (j < fast->length && text_ch(fast, j) != ';' && len + 1 < sizeof(name)) name[len++] = (char)text_ch(fast, j++);
 		name[len] = 0;
 		if (j >= fast->length || len < 4 || name[len - 1] != ']') continue;
 		if (strncmp(name, "ars[", 4) && strncmp(name, "arv[", 4) && !(name[0] == 'f' && name[1] >= '0' && name[1] <= '9')) continue;
@@ -10768,9 +11121,9 @@ static void vl_cold (Buf *buf, Text *t, const char *prefix) {
 		char name[32];
 		snprintf(name, sizeof(name), "%s", prefix);
 		len = strlen(name);
-		while (j < t->length && len + 1 < sizeof(name) && t->units[j] < 128 && (isdigit(t->units[j]) || t->units[j] == '_')) name[len++] = (char)t->units[j++];
+		while (j < t->length && len + 1 < sizeof(name) && text_ch(t, j) < 128 && (isdigit(text_ch(t, j)) || text_ch(t, j) == '_')) name[len++] = (char)text_ch(t, j++);
 		name[len] = 0;
-		if (len == strlen(prefix) || j + 3 > t->length || t->units[j] != '[' || t->units[j + 1] != '0' || t->units[j + 2] != ']') continue;
+		if (len == strlen(prefix) || j + 3 > t->length || text_ch(t, j) != '[' || text_ch(t, j + 1) != '0' || text_ch(t, j + 2) != ']') continue;
 		int dup = 0;
 		for (int k = 0; k < n && !dup; k++) dup = !strcmp(seen[k], name);
 		if (dup) continue;
@@ -10944,7 +11297,7 @@ static Text *vl_versions (int64_t exit, LoopCopy copy, int64_t value, NodeList *
 			snprintf(back, sizeof(back), ")goto _vt%lld;", (long long)exit);
 			put(&buf, back);
 		}
-		Text rest = {general->units + strlen(top), general->length - strlen(top)};
+		Text rest = text_slice(general, strlen(top), general->length - strlen(top));
 		put_text(&buf, &rest);
 	} else {
 		put_text(&buf, general);
@@ -11366,7 +11719,7 @@ static void put_main (Buf *buf, Text *body) {
 	put(buf, "_argc=argc;_argv=argv;art=(p64)_re;ars=(p64)_rs;ars_end=ars+sizeof(_rs)/sizeof(i64);are=(p64)_re;arv=ars+");
 	put_i64(buf, state_count);
 	put(buf, ";");
-	put_text(buf, &(Text){shape_setup.units, shape_setup.length});
+	put_text(buf, &(Text){.length = shape_setup.length, .bytes = shape_setup.bytes});
 	put(buf, "do{");
 	put_text(buf, body);
 	put(buf, "}while(0);");
@@ -11441,12 +11794,12 @@ Text *compile_part (size_t part, size_t parts) {
 		/* "static i64 funN" entries become external so other parts can call the wrapper and the tail body */
 		Buf exported = buf_new();
 		for (size_t k = 0; k < body->length; k++) {
-			if (k + 14 <= body->length && body->units[k] == 's' && body->units[k + 1] == 't' && body->units[k + 2] == 'a'
-					&& body->units[k + 3] == 't' && body->units[k + 4] == 'i' && body->units[k + 5] == 'c'
-					&& body->units[k + 6] == ' ' && body->units[k + 7] == 'i' && body->units[k + 8] == '6'
-					&& body->units[k + 9] == '4' && body->units[k + 10] == ' ' && body->units[k + 11] == 'f'
-					&& body->units[k + 12] == 'u' && body->units[k + 13] == 'n') k += 7;
-			char one[2] = {(char)body->units[k], 0};
+			if (k + 14 <= body->length && text_ch(body, k) == 's' && text_ch(body, k + 1) == 't' && text_ch(body, k + 2) == 'a'
+					&& text_ch(body, k + 3) == 't' && text_ch(body, k + 4) == 'i' && text_ch(body, k + 5) == 'c'
+					&& text_ch(body, k + 6) == ' ' && text_ch(body, k + 7) == 'i' && text_ch(body, k + 8) == '6'
+					&& text_ch(body, k + 9) == '4' && text_ch(body, k + 10) == ' ' && text_ch(body, k + 11) == 'f'
+					&& text_ch(body, k + 12) == 'u' && text_ch(body, k + 13) == 'n') k += 7;
+			char one[2] = {(char)text_ch(body, k), 0};
 			put(&exported, one);
 		}
 		put_text(&buf, finish(&exported));
