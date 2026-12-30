@@ -2106,6 +2106,24 @@ hot cfv cf_dec (i64 d) {
 	return cf_make(v, fabs(v) * cf_unit() + cf_derr(v));
 }
 
+// Convert a decimal to a certified float. A whole number that is exact in f64 keeps a zero bound.
+hot cfv cf_num (i64 d) {
+	if ((d & 0xFF) == 0) {
+		i64 c = d >> 8;
+		f64 v = (f64)c;
+		if ((i64)v == c) return cf_make(v, 0);
+	}
+	return cf_dec(d);
+}
+
+// Convert a proven integer index or counter to a certified float, exact when f64 can hold it.
+hot cfv cf_from_i (i64 k) {
+	f64 v = (f64)k;
+	if ((i64)v == k) return cf_make(v, 0);
+	if (k >= DEC_COF_MIN && k <= DEC_COF_MAX) return cf_dec(cof_to_dec(k));
+	return cf_make(v, fabs(v) * cf_unit() + cf_derr(v));
+}
+
 // Add two certified floats and grow the error bound by the operand bounds and the rounding of the sum.
 hot cfv cf_add (cfv a, cfv b) {
 	f64 v = a.v + b.v;

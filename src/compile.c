@@ -6644,35 +6644,36 @@ static void put_lf_num_path (Buf *buf, Node *n) {
 			}
 		}
 		if (acc >= 0 && acc != lf_ix && lf_array[acc] == 2 && (add < 0 || (add != acc && add != lf_ix && lf_array[add] == 2))) {
-			put(buf, "if(");
+			/* Keep the accumulator on one decimal scale. A whole-number step such as
+			   x -= 1 on 10000000.3 scales the step into the accumulator exponent and
+			   adds coefficients. Zero adopts the step scale. Mixed scales that cannot
+			   align without dropping digits fall through to the decimal copy. */
+			put(buf, "if((i08)");
+			put_lf_name(buf, "_lv", acc);
+			put(buf, "!=-128");
 			if (add >= 0) {
-				put(buf, "(i08)");
+				put(buf, "&&(i08)");
 				put_lf_name(buf, "_lv", add);
-				put(buf, "!=-128&&(");
+				put(buf, "!=-128");
 			}
+			put(buf, "){i64 _av=");
 			put_lf_name(buf, "_lv", acc);
-			put(buf, "==0||(i08)");
-			put_lf_name(buf, "_lv", acc);
-			put(buf, "==");
-			if (add >= 0) {
-				put(buf, "(i08)");
-				put_lf_name(buf, "_lv", add);
+			put(buf, ",_bv=");
+			if (add >= 0) put_lf_name(buf, "_lv", add);
+			else {
+				put(buf, "any_to_dec(");
+				put_i64(buf, coef);
+				put(buf, ",");
+				put_i64(buf, exp);
 				put(buf, ")");
-			} else put_i64(buf, exp);
-			put(buf, "){i64 _sc=");
-			put_lf_name(buf, "_lv", acc);
-			put(buf, "?");
-			put_lf_name(buf, "_lv", acc);
-			put(buf, ">>8:0,_sd=");
-			if (add >= 0) {
-				if (sign < 0) put(buf, "-");
-				put(buf, "(");
-				put_lf_name(buf, "_lv", add);
-				put(buf, ">>8)");
-			} else {
-				put_i64(buf, sign < 0 ? -coef : coef);
-				put(buf, "LL");
 			}
+			put(buf, ";i08 _ae=_av?(i08)_av:(_bv?(i08)_bv:0),_be=_bv?(i08)_bv:0;i64 _ac=_av?_av>>8:0,_bc=_bv?_bv>>8:0;"
+				"i08 _se=_ae<_be?_ae:_be;int _ka=_ae-_se,_kb=_be-_se,_sok=_ka<=18&&_kb<=18;"
+				"if(_sok&&_ka){i64 _sx;_sok=!__builtin_mul_overflow(_ac,dec_ten[_ka],&_sx)&&_sx<=36028797018963967LL&&_sx>=-36028797018963968LL;_ac=_sx;}"
+				"if(_sok&&_kb){i64 _sy;_sok=!__builtin_mul_overflow(_bc,dec_ten[_kb],&_sy)&&_sy<=36028797018963967LL&&_sy>=-36028797018963968LL;_bc=_sy;}"
+				"if(_sok){i64 _sc=_ac,_sd=");
+			if (sign < 0) put(buf, "-_bc");
+			else put(buf, "_bc");
 			int straight = n->child.nodes->items[0]->child.nodes->items[2]->props == token_increment && lf_ix_cmp == token_less_than;
 			if (straight) {
 				put(buf, ";{i64 _ln=_ll-_li,_sp,_hi,_lo;if(_ln>0&&!__builtin_mul_overflow(_ln,_sd<0?-_sd:_sd,&_sp)&&!__builtin_add_overflow(_sc,_sp,&_hi)&&!__builtin_sub_overflow(_sc,_sp,&_lo)&&_hi<=36028797018963967LL&&_lo>=-36028797018963968LL){while(_ln--){_sc+=_sd;_li++;}}else while((_li<");
@@ -6685,12 +6686,7 @@ static void put_lf_num_path (Buf *buf, Node *n) {
 			put(buf, n->child.nodes->items[0]->child.nodes->items[2]->props == token_decrement ? "<=-36028797018963968LL" : ">=36028797018963967LL");
 			put(buf, "){");
 			put_lf_name(buf, "_lv", acc);
-			put(buf, "=_sc?any_to_dec(_sc,");
-			if (add >= 0) {
-				put(buf, "(i08)");
-				put_lf_name(buf, "_lv", add);
-			} else put_i64(buf, exp);
-			put(buf, "):0;");
+			put(buf, "=_sc?any_to_dec(_sc,_se):0;");
 			put_lf_name(buf, "_lv", lf_ix);
 			put(buf, "=cof_to_dec(_li);goto _ln");
 			put_i64(buf, lf_id);
@@ -6698,16 +6694,11 @@ static void put_lf_num_path (Buf *buf, Node *n) {
 			put(buf, n->child.nodes->items[0]->child.nodes->items[2]->props == token_decrement ? "--;" : "++;");
 			put(buf, straight ? "}}" : "}");
 			put_lf_name(buf, "_lv", acc);
-			put(buf, "=_sc?any_to_dec(_sc,");
-			if (add >= 0) {
-				put(buf, "(i08)");
-				put_lf_name(buf, "_lv", add);
-			} else put_i64(buf, exp);
-			put(buf, "):0;");
+			put(buf, "=_sc?any_to_dec(_sc,_se):0;");
 			put_lf_name(buf, "_lv", lf_ix);
 			put(buf, "=cof_to_dec(_li);goto _ld");
 			put_i64(buf, lf_id);
-			put(buf, ";}");
+			put(buf, ";}}");
 		}
 	}
 	put_text(buf, lf_num_loop(n));
