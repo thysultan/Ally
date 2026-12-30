@@ -224,6 +224,12 @@ static Text *compile_literal_number (int64_t value, double child);
 static Text *compile_literal_string (Text *child);
 /* Load an interned regex object into rax, with its source and flags. */
 static Text *compile_literal_regex (Node *child);
+/* Remember the compiled slots of a static regex site. */
+static void static_note_regex (Node *child, int64_t slot, int64_t source, int64_t flags, int64_t source_key, int64_t flags_key);
+/* Remember the field count of a static object site. */
+static void static_note_object (Node *child, int64_t n);
+/* Drop static-site tables from the previous compile. */
+static void static_reset (void);
 /* Emit a property-key string into rax. */
 static Text *compile_key (Text *name);
 /* Build a function object for a compiled body and leave it in rax. */
@@ -423,6 +429,32 @@ static int direct_ok (Node *fn);
 static Text *direct_arg (int64_t value, Node *arg, int64_t kind, Node *frame, int64_t stack, int64_t index);
 /* Analyze bindings, shapes and which functions can be inlined. */
 static void bind_analyze (Node *program);
+/* Prove which regex and object literal sites can live in static memory. */
+static void static_analyze (Node *program);
+/* Prove which object literals can live as scalar field slots. */
+static void scalar_analyze (Node *program);
+/* Site index of a scalar-replaced object, or -1. */
+static int scar_site (Node *n);
+/* Field index of a constant key on a scalar site, or -1. */
+static int scar_field (int s, Node *key);
+/* Fill a scalar literal's slots and leave null in rax. */
+static Text *scar_fill (Node *lit, Node *frame, int64_t stack, int64_t index);
+/* Fill scalar slots from a literal, leaving each field value in its slot. */
+static void scar_fill_into (Buf *buf, Node *lit, Node *frame, int64_t stack, int64_t index);
+/* Write one scalar slot name. */
+static void put_scar_slot (Buf *buf, int s, int f);
+/* The C expression of a scalar slot, or null. */
+static Text *scar_slot (int s, int f);
+/* Constant property key, or NULL. */
+static Node *scar_key_node (Node *key);
+/* Read a scalar field into rax. */
+static Text *scar_read (Node *obj, Node *key, Node *frame, int64_t stack, int64_t index);
+/* Leave a scalar field address in pax, or NULL. */
+static Text *scar_place (Node *obj, Node *key, Node *frame, int64_t stack, int64_t index);
+/* Declare scalar field slots. */
+static void put_scalars (Buf *buf, const char *linkage);
+/* Declare scalar field slots in a part that does not define them. */
+static void put_scalar_externs (Buf *buf);
 /* Remove array and object literals nothing uses. */
 static void dead_analyze (Node *n);
 /* The reserved index of a function literal, or -1 when it has none. */
@@ -1207,6 +1239,28 @@ static Text *compile_literal_regex (Node *child) {
 	int64_t flags = regex_string_slot(state_regex_flags->items[slot]);
 	int64_t source_key = string_slot(text_ascii("source"));
 	int64_t flags_key = string_slot(text_ascii("flags"));
+	if (child->scalar) return scar_fill(child, NULL, 0, 0);
+	if (child->statik) {
+		static_note_regex(child, slot, source, flags, source_key, flags_key);
+		put(&buf, "rax=sub_to_any(_st");
+		put_i64(&buf, child->static_id);
+		put(&buf, "+2);");
+		return finish(&buf);
+	}
+	if (child->extra_cap) {
+		put(&buf, "rax=rex_new(_r");
+		put_i64(&buf, slot);
+		int64_t strings[] = {source, flags, source_key, flags_key};
+		for (size_t i = 0; i < 4; i++) {
+			put(&buf, ",str_to_any(_s");
+			put_i64(&buf, strings[i]);
+			put(&buf, ")");
+		}
+		put(&buf, ",");
+		put_i64(&buf, 3 + child->extra_cap);
+		put(&buf, ");");
+		return finish(&buf);
+	}
 	put(&buf, child->literal_exact ? "rax=rex_lit_hold(_r" : "rax=rex_lit(_r");
 	put_i64(&buf, slot);
 	int64_t strings[] = {source, flags, source_key, flags_key};
@@ -1398,7 +1452,15 @@ static Text *compile_children (int64_t value, Node *child, Node *frame, int64_t 
 	Buf buf = buf_new();
 	Node *outer_seal = lit_seal;
 	Node *seal = value == token_subroutine && lit_sealable(child) ? child : NULL;
-	if (seal) {
+	if (child->scalar && child->token == token_subroutine) return scar_fill(child, child, stack, index);
+	if (seal && child->statik && !child->extra_cap) {
+		static_note_object(child, index);
+		put(&buf, "i64 rsi=0;i64 rdi=");
+		put_i64(&buf, index);
+		put(&buf, ";p64 rbp=_st");
+		put_i64(&buf, child->static_id);
+		put(&buf, "+2;p64 rsp=rbp+6;len_to_set(rbp,rdi);env_to_set(rbp,art);p64 art=rbp;");
+	} else if (seal) {
 		put(&buf, "i64 rsi=0;i64 rdi=");
 		put_i64(&buf, index);
 		if (child->extra_cap) {
@@ -1688,6 +1750,8 @@ static void cap_add (CapScan *c, Text *key) {
 
 /* Whether an object literal already has this key. */
 static int cap_existing (Node *obj, Text *key) {
+	if (obj && key && obj->token == token_literal && obj->value == token_regex)
+		return text_eq(key, "source") || text_eq(key, "flags") || text_eq(key, "test");
 	if (!obj || !key || obj->child_kind != CHILD_NODES || !obj->child.nodes) return 0;
 	for (size_t i = 0; i < obj->child.nodes->length; i++) {
 		Node *e = obj->child.nodes->items[i];
@@ -1880,15 +1944,17 @@ static void block_cap_analyze (NodeList *entries) {
 		Node *e = entries->items[i];
 		if (!cap_is_op(e) || (e->props != token_initialize && e->props != token_assignment)) continue;
 		Node *var = e->child.nodes->items[0], *rhs = e->child.nodes->items[1];
-		if (var && var->token == token_identifier && rhs && rhs->token == token_subroutine && rhs->types == token_subroutine) {
+		Node *held = bind_unwrap(rhs);
+		if (var && var->token == token_identifier && held && ((held->token == token_subroutine && held->types == token_subroutine)
+				|| (held->token == token_literal && held->value == token_regex))) {
 			objs = realloc(objs, (cap + 1) * sizeof(CapScan));
 			obj_nodes = realloc(obj_nodes, (cap + 1) * sizeof(Node *));
 			if (!objs || !obj_nodes) ally_fatal("ally: out of memory");
 			/* cap grows by one object at a time; the arrays are released at the end of the block */
 			objs[cap] = (CapScan){0};
 			objs[cap].var = var;
-			objs[cap].obj = rhs;
-			obj_nodes[cap] = rhs;
+			objs[cap].obj = held;
+			obj_nodes[cap] = held;
 			cap++;
 		}
 		Node *avar = bind_unwrap(var), *arr = bind_unwrap(rhs);
@@ -4747,12 +4813,22 @@ static Node *lf_method_of (Node *n, Node **args) {
 static int lf_value_ok (Node *n, Node *frame) {
 	if (!n) return 0;
 	if (lf_constant(n)) return 1;
+	if (n->scalar && n->token == token_literal && n->value == token_regex) return 1;
 	if (n->token == token_literal) return n->value == token_number && n->literal_exact == 1;
+	if (n->scalar && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) {
+			Node *e = n->child.nodes->items[i];
+			Node *val = e && e->child.nodes && e->child.nodes->length > 1 ? e->child.nodes->items[1] : e;
+			if (!lf_value_ok(val, frame)) return 0;
+		}
+		return 1;
+	}
 	if (n->token == token_identifier) return is_int_id(n) ? lf_int_var(n, frame) : lf_value_var(n, frame);
 	if (n->token != token_expression || n->child_kind != CHILD_NODES || !n->child.nodes) return 0;
 	if (n->value != token_operator) return n->child.nodes->length == 1 && lf_value_ok(n->child.nodes->items[0], frame);
 	if (lf_typed(n)) return lf_int_ok(nodes_get(n->child.nodes, 0), frame) && lf_int_ok(nodes_get(n->child.nodes, 1), frame);
 	if (lf_element_ok(n, frame)) return 1;
+	if (flt_field_key(n) && scar_site(nodes_get(n->child.nodes, 0)) >= 0) return 1;
 	if (flt_field_key(n)) return lf_value_ok(nodes_get(n->child.nodes, 0), frame);
 	if (n->props == token_expression) {
 		Node *sq = flt_sqrt_arg(n);
@@ -4832,6 +4908,7 @@ static int lf_statement_ok (Node *n, Node *frame) {
 	Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
 	int plain = n->props == token_initialize || n->props == token_assignment;
 	if (lhs && lhs->token == token_identifier && !is_int_id(lhs)) {
+		if (plain && bind_unwrap(rhs) && bind_unwrap(rhs)->scalar) return lf_value_ok(rhs, frame);
 		if (!lf_value_var(lhs, frame)) return 0;
 		if (n->props == token_increment || n->props == token_decrement) return 1;
 		return (plain || lf_compound(n->props)) && lf_value_ok(rhs, frame);
@@ -4844,6 +4921,8 @@ static int lf_statement_ok (Node *n, Node *frame) {
 	if (flt_field_key(lhs)) {
 		/* when the fields hold floats, the loop runs the float fast block in place of this copy, which boxes them */
 		if (lf_exclude_float && fast_stmt(n, frame)) return 0;
+		if (scar_site(nodes_get(lhs->child.nodes, 0)) >= 0 && scar_field(scar_site(nodes_get(lhs->child.nodes, 0)), flt_field_key(lhs)) >= 0)
+			return (plain || lf_compound(n->props)) && lf_value_ok(rhs, frame);
 		return (plain || lf_compound(n->props)) && lf_value_ok(nodes_get(lhs->child.nodes, 0), frame) && lf_value_ok(rhs, frame);
 	}
 	if ((!plain && !lf_compound(n->props)) || !lf_element_ok(lhs, frame)) return 0;
@@ -5133,6 +5212,27 @@ static Text *lf_value (Node *n, Node *frame) {
 	if (n && n->token != token_identifier) {
 		Text *folded = prim_fold(n);
 		if (folded) return folded;
+	}
+	if (n && n->scalar) {
+		Buf buf = buf_new();
+		put(&buf, "({");
+		scar_fill_into(&buf, n, frame, 0, 0);
+		put(&buf, "null;})");
+		return finish(&buf);
+	}
+	if (n && flt_field_key(n) && scar_site(nodes_get(n->child.nodes, 0)) >= 0) {
+		int s = scar_site(nodes_get(n->child.nodes, 0));
+		int f = scar_field(s, flt_field_key(n));
+		Node *lit = bind_unwrap(nodes_get(n->child.nodes, 0));
+		if (lit && lit->scalar) {
+			Buf buf = buf_new();
+			put(&buf, "({");
+			scar_fill_into(&buf, lit, frame, 0, 0);
+			put_text(&buf, scar_slot(s, f));
+			put(&buf, ";})");
+			return finish(&buf);
+		}
+		return scar_slot(s, f);
 	}
 	if (n->token == token_literal) {
 		Buf buf = buf_new();
@@ -5542,6 +5642,30 @@ static Text *lf_statement (Node *n, Node *frame) {
 	if (n->value != token_operator) return emit_leave(emit_saved, lf_statement(n->child.nodes->items[0], frame));
 	Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
 	Buf buf = buf_new();
+	if (lhs->token == token_identifier && (n->props == token_initialize || n->props == token_assignment)
+			&& bind_unwrap(rhs) && bind_unwrap(rhs)->scalar) {
+		scar_fill_into(&buf, bind_unwrap(rhs), frame, 0, 0);
+		emit_sink = emit_saved;
+		return emit_leave(emit_saved, finish(&buf));
+	}
+	if (flt_field_key(lhs) && scar_site(nodes_get(lhs->child.nodes, 0)) >= 0
+			&& scar_field(scar_site(nodes_get(lhs->child.nodes, 0)), flt_field_key(lhs)) >= 0) {
+		int s = scar_site(nodes_get(lhs->child.nodes, 0));
+		int f = scar_field(s, flt_field_key(lhs));
+		int plain = n->props == token_initialize || n->props == token_assignment;
+		put_scar_slot(&buf, s, f);
+		put(&buf, "=");
+		if (plain) put_text(&buf, lf_value(rhs, frame));
+		else {
+			Text *place = scar_slot(s, f);
+			Text *fused = (n->props == token_assignment_addition || n->props == token_assignment_subtract)
+				? lf_fused_assign(place, n->props, rhs, frame, 0) : NULL;
+			put_text(&buf, fused ? fused : lf_call(lf_compound(n->props), place, lf_value(rhs, frame)));
+		}
+		put(&buf, ";");
+		emit_sink = emit_saved;
+		return emit_leave(emit_saved, finish(&buf));
+	}
 	if (lhs->token == token_identifier && !is_int_id(lhs)) {
 		Text *var = lf_local(lhs, frame, 2);
 		put_text(&buf, var);
@@ -7553,6 +7677,13 @@ static Text *compile_flt_expr (Node *n, Node *frame, int64_t stack, int64_t inde
 		put(&buf, ")");
 		return finish(&buf);
 	}
+	if (flt_field_key(n) && scar_site(nodes_get(n->child.nodes, 0)) >= 0) {
+		Buf buf = buf_new();
+		put(&buf, "any_to_f64(");
+		put_text(&buf, scar_slot(scar_site(nodes_get(n->child.nodes, 0)), scar_field(scar_site(nodes_get(n->child.nodes, 0)), flt_field_key(n))));
+		put(&buf, ")");
+		return finish(&buf);
+	}
 	if (fast_on && fast_field(n)) return fast_field_read(n, frame, stack, index);
 	int local = fast_on ? fast_find_local(n, frame, stack, 0) : -1;
 	if (local >= 0) {
@@ -9112,6 +9243,985 @@ static void rex_intern_analyze (Node *program) {
 	rex_id_clear(program);
 }
 
+/* Static regex and object sites. A failed proof leaves the site on the heap path
+   and emits no static object for it. */
+static Node **stat_node;
+static int64_t *stat_nfields, *stat_rex, *stat_src, *stat_flg, *stat_sk, *stat_fk;
+static unsigned char *stat_ok, *stat_regex, *stat_runtime, *stat_reentry;
+static Node **stat_fn;
+static int *stat_bind;
+static int stat_n, stat_cap, stat_emit;
+static Buf static_setup;
+
+static void static_reset (void) {
+	stat_n = 0;
+	stat_emit = 0;
+	static_setup = buf_new();
+}
+
+static void static_room (int need) {
+	if (need <= stat_cap) return;
+	int next = stat_cap ? stat_cap * 2 : 8;
+	while (next < need) next *= 2;
+	stat_node = realloc(stat_node, (size_t)next * sizeof(Node *));
+	stat_nfields = realloc(stat_nfields, (size_t)next * sizeof(int64_t));
+	stat_rex = realloc(stat_rex, (size_t)next * sizeof(int64_t));
+	stat_src = realloc(stat_src, (size_t)next * sizeof(int64_t));
+	stat_flg = realloc(stat_flg, (size_t)next * sizeof(int64_t));
+	stat_sk = realloc(stat_sk, (size_t)next * sizeof(int64_t));
+	stat_fk = realloc(stat_fk, (size_t)next * sizeof(int64_t));
+	stat_ok = realloc(stat_ok, (size_t)next);
+	stat_regex = realloc(stat_regex, (size_t)next);
+	stat_runtime = realloc(stat_runtime, (size_t)next);
+	stat_reentry = realloc(stat_reentry, (size_t)next);
+	stat_fn = realloc(stat_fn, (size_t)next * sizeof(Node *));
+	if (!stat_node || !stat_nfields || !stat_rex || !stat_src || !stat_flg || !stat_sk || !stat_fk
+			|| !stat_ok || !stat_regex || !stat_runtime || !stat_reentry || !stat_fn)
+		ally_fatal("ally: out of memory");
+	stat_cap = next;
+}
+
+static int stat_index (Node *n) {
+	if (!n || n->static_id <= 0 || n->static_id > stat_n) return -1;
+	return (int)n->static_id - 1;
+}
+
+/* The function that owns a frame, or NULL at the top level. */
+static Node *stat_owner (Node *frame) {
+	while (frame && !(frame->token == token_literal && frame->value == token_function)) frame = frame->frame;
+	return frame;
+}
+
+/* Object-literal field keys are recorded as bindings of the literal frame. */
+static int stat_var_bind (int b) {
+	if (b < 0) return 0;
+	Node *f = bind_frame[b];
+	return !(f && f->types == token_subroutine);
+}
+
+static void stat_fail (int s) {
+	if (s >= 0 && s < stat_n) stat_ok[s] = 0;
+}
+
+static int stat_is_regex (Node *n) {
+	n = bind_unwrap(n);
+	return n && n->token == token_literal && n->value == token_regex;
+}
+
+static int stat_is_object (Node *n) {
+	n = bind_unwrap(n);
+	return n && n->token == token_subroutine && n->types == token_subroutine && lit_sealable(n);
+}
+
+static int stat_const_field (Node *n) {
+	n = bind_unwrap(n);
+	if (!n) return 0;
+	if (n->token == token_literal && (n->value == token_number || n->value == token_string
+			|| n->value == token_true || n->value == token_false || n->value == token_null)) return 1;
+	if (n->token == token_keyword && (n->value == token_true || n->value == token_false || n->value == token_null)) return 1;
+	return 0;
+}
+
+static int stat_object_runtime (Node *lit) {
+	if (!lit || !lit->child.nodes) return 1;
+	for (size_t i = 0; i < lit->child.nodes->length; i++) {
+		Node *e = lit->child.nodes->items[i];
+		if (!e || !e->child.nodes || e->child.nodes->length < 2 || !stat_const_field(e->child.nodes->items[1])) return 1;
+	}
+	return 0;
+}
+
+static void stat_seed_walk (Node *n, Node *fn, int in_loop) {
+	if (!n) return;
+	if (n->token == token_literal && n->value == token_function) {
+		if (n->child_kind == CHILD_NODES && n->child.nodes) {
+			for (size_t i = 0; i < n->child.nodes->length; i++) stat_seed_walk(n->child.nodes->items[i], n, 0);
+		}
+		if (n->superclass) stat_seed_walk(n->superclass, n, 0);
+		return;
+	}
+	int loop = in_loop || (n->token == token_statement && (n->value == token_while || n->value == token_for
+			|| n->value == token_do || n->value == token_for_in || n->value == token_for_of
+			|| n->props == token_for_in || n->props == token_for_of));
+	if (stat_is_regex(n) || stat_is_object(n)) {
+		static_room(stat_n + 1);
+		int s = stat_n++;
+		stat_node[s] = n;
+		stat_ok[s] = 1;
+		stat_regex[s] = stat_is_regex(n);
+		stat_runtime[s] = stat_regex[s] ? 0 : (unsigned char)stat_object_runtime(n);
+		stat_reentry[s] = (unsigned char)(fn || loop);
+		stat_fn[s] = fn;
+		stat_nfields[s] = stat_regex[s] ? 3 : (n->child.nodes ? (int64_t)n->child.nodes->length : 0);
+		stat_rex[s] = stat_src[s] = stat_flg[s] = stat_sk[s] = stat_fk[s] = -1;
+		n->static_id = s + 1;
+		n->statik = 0;
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) stat_seed_walk(n->child.nodes->items[i], fn, loop);
+	}
+	if (n->superclass) stat_seed_walk(n->superclass, fn, loop);
+	if (n->module) stat_seed_walk(n->module, fn, loop);
+}
+
+static int stat_site_of (Node *n) {
+	n = bind_unwrap(n);
+	if (!n) return -1;
+	if (n->static_id > 0) {
+		int s = stat_index(n);
+		return s >= 0 && stat_ok[s] ? s : -1;
+	}
+	if (n->token == token_identifier) {
+		int b = bind_of(n, 0);
+		if (b >= 0 && stat_bind && stat_bind[b] > 0) {
+			int s = stat_bind[b] - 1;
+			return s < stat_n && stat_ok[s] ? s : -1;
+		}
+	}
+	return -1;
+}
+
+static void stat_hold (int b, int s) {
+	if (b < 0 || !stat_bind) return;
+	if (stat_bind[b] == 0) {
+		stat_bind[b] = s + 1;
+		return;
+	}
+	if (stat_bind[b] != s + 1) {
+		if (stat_bind[b] > 0) stat_fail(stat_bind[b] - 1);
+		stat_fail(s);
+		stat_bind[b] = -1;
+	}
+}
+
+static int stat_stdlib_name (Text *name) {
+	return name && (text_eq(name, "stringify") || text_eq(name, "fetch") || text_eq(name, "serve")
+		|| text_eq(name, "parse"));
+}
+
+static int stat_stdlib_call (Node *n) {
+	n = bind_unwrap(n);
+	if (!n || n->token != token_expression || n->value != token_operator || n->props != token_expression
+			|| !n->child.nodes || !n->child.nodes->length) return 0;
+	Node *callee = bind_unwrap(n->child.nodes->items[0]);
+	if (!callee) return 0;
+	if (callee->token == token_method && callee->child.str && type_method(callee->props, callee->child.str)) return 1;
+	if (str_print_call(n)) return 1;
+	if (callee->token == token_identifier && callee->frozen && callee->child.str && stat_stdlib_name(callee->child.str))
+		return 1;
+	if (callee->token == token_expression && callee->value == token_operator
+			&& (callee->props == token_properties || callee->props == token_properties_optional)
+			&& callee->child.nodes && callee->child.nodes->length == 2) {
+		Node *obj = bind_unwrap(callee->child.nodes->items[0]);
+		Node *key = callee->child.nodes->items[1];
+		return obj && obj->token == token_identifier && obj->frozen && key && key->token == token_identifier
+			&& key->child.str && stat_stdlib_name(key->child.str);
+	}
+	return 0;
+}
+
+static int stat_test_call (Node *n, Node **recv) {
+	if (recv) *recv = NULL;
+	n = bind_unwrap(n);
+	if (!n || n->token != token_expression || n->props != token_expression || !n->child.nodes || !n->child.nodes->length)
+		return 0;
+	Node *callee = bind_unwrap(n->child.nodes->items[0]);
+	if (!callee || callee->token != token_expression || callee->value != token_operator
+			|| (callee->props != token_properties && callee->props != token_properties_optional)
+			|| !callee->child.nodes || callee->child.nodes->length != 2) return 0;
+	Node *key = callee->child.nodes->items[1];
+	if (!key || key->token != token_identifier || !key->child.str || !text_eq(key->child.str, "test")) return 0;
+	Node *base = callee->child.nodes->items[0];
+	int s = stat_site_of(base);
+	if (s < 0 || !stat_regex[s]) return 0;
+	if (recv) *recv = base;
+	return 1;
+}
+
+static int stat_fn_overlap (Node *fn) {
+	if (!fn) return 0;
+	if (node_yields(fn) || node_suspends(fn)) return 1;
+	int i = (int)fun_lookup(fn);
+	if (i >= 0 && fun_reach && *fun_cell(fun_reach, i, i)) return 1;
+	return 0;
+}
+
+static int stat_unknown_call (Node *n, Node *fn) {
+	if (!n) return 0;
+	if (n != fn && n->token == token_literal && n->value == token_function) return 0;
+	if (n->token == token_expression && n->value == token_operator && n->props == token_expression
+			&& n->child.nodes && n->child.nodes->length) {
+		Node *callee = n->child.nodes->items[0];
+		if (!(callee && callee->token == token_method) && !stat_stdlib_call(n) && !known_callee(callee)
+				&& !stat_test_call(n, NULL))
+			return 1;
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) if (stat_unknown_call(n->child.nodes->items[i], fn)) return 1;
+	}
+	return 0;
+}
+
+static void stat_touch (Node *n, int safe, Node *fn) {
+	int s = stat_site_of(n);
+	if (s < 0) return;
+	if (!safe) {
+		stat_fail(s);
+		return;
+	}
+	if (stat_runtime[s] && stat_reentry[s] && fn != stat_fn[s]) stat_fail(s);
+}
+
+static void stat_walk (Node *n, int safe, Node *fn);
+
+static void stat_walk_list (Node *n, int safe, Node *fn) {
+	if (!n) return;
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) stat_walk(n->child.nodes->items[i], safe, fn);
+	} else stat_walk(n, safe, fn);
+}
+
+static void stat_walk (Node *n, int safe, Node *fn) {
+	if (!n) return;
+	if (n->token == token_expression && n->value != token_operator && n->child_kind == CHILD_NODES
+			&& n->child.nodes && n->child.nodes->length == 1) {
+		stat_walk(n->child.nodes->items[0], safe, fn);
+		return;
+	}
+	if (n->token == token_literal && n->value == token_function) {
+		if (n->child_kind == CHILD_NODES && n->child.nodes) {
+			for (size_t i = 0; i < n->child.nodes->length; i++) stat_walk(n->child.nodes->items[i], 0, n);
+		}
+		if (n->superclass) stat_walk(n->superclass, 0, n);
+		return;
+	}
+	if (n->static_id > 0 || n->token == token_identifier) {
+		int s = stat_site_of(n);
+		if (s >= 0) {
+			stat_touch(n, safe, fn);
+			if (n->token == token_identifier) return;
+		} else if (n->token == token_identifier) return;
+	}
+	if (n->token == token_literal && n->value == token_regex) return;
+	if (stat_is_object(n) && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) {
+			Node *e = n->child.nodes->items[i];
+			if (e && e->child.nodes && e->child.nodes->length > 1) stat_walk(e->child.nodes->items[1], 0, fn);
+			else stat_walk(e, 0, fn);
+		}
+		return;
+	}
+	if (n->token == token_membership && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) stat_walk(n->child.nodes->items[i], 0, fn);
+		return;
+	}
+	if (str_print_call(n) || stat_stdlib_call(n)) {
+		Node *args = n->child.nodes->length > 1 ? n->child.nodes->items[1] : NULL;
+		stat_walk(n->child.nodes->items[0], 1, fn);
+		stat_walk_list(args, 1, fn);
+		return;
+	}
+	if (stat_test_call(n, NULL)) {
+		Node *recv = NULL;
+		stat_test_call(n, &recv);
+		stat_walk(recv, 1, fn);
+		Node *args = n->child.nodes->length > 1 ? n->child.nodes->items[1] : NULL;
+		stat_walk_list(args, 0, fn);
+		return;
+	}
+	if (n->token == token_statement && (n->value == token_return || n->value == token_throw || n->value == token_yield)
+			&& n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) stat_walk(n->child.nodes->items[i], 0, fn);
+		return;
+	}
+	if (n->token == token_expression && n->value == token_operator && n->child.nodes) {
+		int64_t props = n->props;
+		Node *lhs = n->child.nodes->length ? n->child.nodes->items[0] : NULL;
+		Node *rhs = n->child.nodes->length > 1 ? n->child.nodes->items[1] : NULL;
+		if (props == token_initialize || props == token_assignment || props == token_assignment_optional) {
+			Node *lu = bind_unwrap(lhs);
+			int s = stat_site_of(rhs);
+			int b = lu && lu->token == token_identifier ? bind_of(lu, 0) : -1;
+			if (stat_var_bind(b) && s >= 0) {
+				Node *owner = bind_frame[b] ? stat_owner(bind_frame[b]) : NULL;
+				if (owner != stat_fn[s]) {
+					stat_fail(s);
+					stat_walk(rhs, 0, fn);
+				} else {
+					stat_hold(b, s);
+					stat_walk(rhs, 1, fn);
+				}
+				return;
+			}
+			stat_walk(lhs, 0, fn);
+			stat_walk(rhs, 0, fn);
+			return;
+		}
+		if (props == token_properties || props == token_membership || props == token_properties_optional) {
+			stat_walk(lhs, 1, fn);
+			stat_walk(rhs, 0, fn);
+			return;
+		}
+		if (props == token_assignment_properties || props == token_assignment_properties_optional
+				|| props == token_assignment_membership) {
+			stat_walk(lhs, 0, fn);
+			stat_walk(rhs, 0, fn);
+			return;
+		}
+		if (props == token_sizeof || props == token_typeof || props == token_keyof) {
+			stat_walk(rhs ? rhs : lhs, 1, fn);
+			if (lhs && rhs) stat_walk(lhs, 0, fn);
+			return;
+		}
+		if (props == token_in) {
+			stat_walk(lhs, 0, fn);
+			stat_walk(rhs, 1, fn);
+			return;
+		}
+		if (props == token_compare || props == token_uncompare || props == token_deep_compare || props == token_deep_uncompare) {
+			stat_walk(lhs, 1, fn);
+			stat_walk(rhs, 1, fn);
+			return;
+		}
+		if (props == token_expression) {
+			stat_walk(lhs, 0, fn);
+			stat_walk_list(rhs, 0, fn);
+			return;
+		}
+		if (props == token_logical_if) {
+			stat_walk(lhs, 1, fn);
+			if (rhs && rhs->child.nodes) {
+				for (size_t i = 0; i < rhs->child.nodes->length; i++) stat_walk(rhs->child.nodes->items[i], safe, fn);
+			} else stat_walk(rhs, safe, fn);
+			return;
+		}
+		if (props == token_logical_or || props == token_logical_and || props == token_logical_null) {
+			stat_walk(lhs, safe, fn);
+			stat_walk(rhs, safe, fn);
+			return;
+		}
+		if (props == token_await || props == token_yield) {
+			stat_walk(lhs, 0, fn);
+			stat_walk(rhs, 0, fn);
+			return;
+		}
+	}
+	if (n->token == token_statement && (n->value == token_if || n->value == token_while) && n->child.nodes && n->child.nodes->length) {
+		stat_walk(n->child.nodes->items[0], 1, fn);
+		for (size_t i = 1; i < n->child.nodes->length; i++) stat_walk(n->child.nodes->items[i], 0, fn);
+		return;
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) stat_walk(n->child.nodes->items[i], 0, fn);
+	}
+	if (n->superclass) stat_walk(n->superclass, 0, fn);
+	if (n->module) stat_walk(n->module, 0, fn);
+}
+
+static void static_analyze (Node *program) {
+	stat_n = 0;
+	stat_emit = 0;
+	static_setup = buf_new();
+	stat_seed_walk(program, NULL, 0);
+	stat_bind = realloc(stat_bind, (size_t)(bind_n ? bind_n : 1) * sizeof(int));
+	if (!stat_bind) ally_fatal("ally: out of memory");
+	for (int i = 0; i < bind_n; i++) stat_bind[i] = 0;
+	stat_walk(program, 0, NULL);
+	for (int s = 0; s < stat_n; s++) {
+		if (!stat_ok[s]) continue;
+		if (stat_runtime[s] && (stat_fn_overlap(stat_fn[s]) || (stat_fn[s] && stat_unknown_call(stat_fn[s], stat_fn[s]))))
+			stat_fail(s);
+	}
+	Node **keep_node = malloc((size_t)(stat_n ? stat_n : 1) * sizeof(Node *));
+	int64_t *keep_nfields = malloc((size_t)(stat_n ? stat_n : 1) * sizeof(int64_t));
+	unsigned char *keep_regex = malloc((size_t)(stat_n ? stat_n : 1));
+	if (!keep_node || !keep_nfields || !keep_regex) ally_fatal("ally: out of memory");
+	int emit = 0;
+	for (int s = 0; s < stat_n; s++) {
+		Node *n = stat_node[s];
+		if (!stat_ok[s] || !n) {
+			if (n) {
+				n->statik = 0;
+				n->static_id = 0;
+			}
+			continue;
+		}
+		n->statik = 1;
+		n->static_id = emit;
+		keep_node[emit] = n;
+		keep_nfields[emit] = stat_nfields[s];
+		keep_regex[emit] = stat_regex[s];
+		emit++;
+	}
+	for (int i = 0; i < emit; i++) {
+		stat_node[i] = keep_node[i];
+		stat_nfields[i] = keep_nfields[i];
+		stat_regex[i] = keep_regex[i];
+		stat_ok[i] = 1;
+		stat_rex[i] = stat_src[i] = stat_flg[i] = stat_sk[i] = stat_fk[i] = -1;
+	}
+	free(keep_node);
+	free(keep_nfields);
+	free(keep_regex);
+	stat_emit = emit;
+}
+
+static void static_note_regex (Node *child, int64_t slot, int64_t source, int64_t flags, int64_t source_key, int64_t flags_key) {
+	int s = (int)child->static_id;
+	if (s < 0 || s >= stat_emit) return;
+	stat_rex[s] = slot;
+	stat_src[s] = source;
+	stat_flg[s] = flags;
+	stat_sk[s] = source_key;
+	stat_fk[s] = flags_key;
+	stat_regex[s] = 1;
+	stat_nfields[s] = 3;
+}
+
+static void static_note_object (Node *child, int64_t n) {
+	int s = (int)child->static_id;
+	if (s < 0 || s >= stat_emit) return;
+	stat_nfields[s] = n;
+	stat_regex[s] = 0;
+}
+
+static int64_t static_words (int s) {
+	int64_t n = stat_nfields[s] > 0 ? stat_nfields[s] : 1;
+	int64_t cap = n < 2 ? 2 : n;
+	return 2 + 6 + 2 + cap * 2;
+}
+
+/* Scalar-replaced object and regex literals. A failed proof leaves the site as a real object. */
+static Node **scar_node;
+static int64_t *scar_nfields;
+static unsigned char *scar_ok;
+static Node **scar_fn;
+static int *scar_bind;
+static Text ***scar_xkey;
+static int *scar_nx;
+static int scar_n, scar_cap, scar_emit;
+
+static void scar_room (int need) {
+	if (need <= scar_cap) return;
+	int next = scar_cap ? scar_cap * 2 : 8;
+	while (next < need) next *= 2;
+	scar_node = realloc(scar_node, (size_t)next * sizeof(Node *));
+	scar_nfields = realloc(scar_nfields, (size_t)next * sizeof(int64_t));
+	scar_ok = realloc(scar_ok, (size_t)next);
+	scar_fn = realloc(scar_fn, (size_t)next * sizeof(Node *));
+	scar_xkey = realloc(scar_xkey, (size_t)next * sizeof(Text **));
+	scar_nx = realloc(scar_nx, (size_t)next * sizeof(int));
+	if (!scar_node || !scar_nfields || !scar_ok || !scar_fn || !scar_xkey || !scar_nx) ally_fatal("ally: out of memory");
+	scar_cap = next;
+}
+
+static void scar_fail (int s) {
+	if (s >= 0 && s < scar_n) scar_ok[s] = 0;
+}
+
+static Node *scar_key_node (Node *key) {
+	key = bind_unwrap(key);
+	return key && key->token == token_identifier && key->child_kind == CHILD_STR ? key : NULL;
+}
+
+static int scar_field_name (Node *lit, Text *name) {
+	if (!lit || !name) return -1;
+	if (lit->token == token_literal && lit->value == token_regex) {
+		if (text_eq(name, "source")) return 0;
+		if (text_eq(name, "flags")) return 1;
+		if (text_eq(name, "test")) return 2;
+		return -1;
+	}
+	if (!lit->child.nodes) return -1;
+	for (size_t i = 0; i < lit->child.nodes->length; i++) {
+		Text *have = lit_entry_name(lit->child.nodes->items[i]);
+		if (have && text_equal(have, name)) return (int)i;
+	}
+	return -1;
+}
+
+static int scar_known (int s, Text *name) {
+	if (s < 0 || s >= scar_n || !name) return -1;
+	int at = scar_field_name(scar_node[s], name);
+	if (at >= 0) return at;
+	int base = scar_node[s] && scar_node[s]->token == token_literal && scar_node[s]->value == token_regex
+		? 3 : (scar_node[s] && scar_node[s]->child.nodes ? (int)scar_node[s]->child.nodes->length : 0);
+	for (int i = 0; i < scar_nx[s]; i++) {
+		if (scar_xkey[s][i] && text_equal(scar_xkey[s][i], name)) return base + i;
+	}
+	return -1;
+}
+
+static int scar_add (int s, Text *name) {
+	int at = scar_known(s, name);
+	if (at >= 0) return at;
+	if (s < 0 || s >= scar_n || !name || scar_nx[s] >= CAP_KEYS) {
+		scar_fail(s);
+		return -1;
+	}
+	scar_xkey[s] = realloc(scar_xkey[s], (size_t)(scar_nx[s] + 1) * sizeof(Text *));
+	if (!scar_xkey[s]) ally_fatal("ally: out of memory");
+	scar_xkey[s][scar_nx[s]++] = name;
+	scar_nfields[s]++;
+	return scar_known(s, name);
+}
+
+static int scar_field (int s, Node *key) {
+	Node *k = scar_key_node(key);
+	if (s < 0 || s >= scar_emit || !k) return -1;
+	return scar_known(s, k->child.str);
+}
+
+static int scar_site (Node *n) {
+	n = bind_unwrap(n);
+	if (!n) return -1;
+	if (n->scalar && n->scalar_id >= 0 && n->scalar_id < scar_emit) return (int)n->scalar_id;
+	if (n->token == token_identifier) {
+		int b = bind_of(n, 0);
+		if (b >= 0 && scar_bind && scar_bind[b] > 0) {
+			int s = scar_bind[b] - 1;
+			return s < scar_emit && scar_node[s] && scar_node[s]->scalar ? s : -1;
+		}
+	}
+	return -1;
+}
+
+static void put_scar_slot (Buf *buf, int s, int f) {
+	put(buf, "_sr");
+	put_i64(buf, s);
+	put(buf, "_");
+	put_i64(buf, f);
+}
+
+static Text *scar_slot (int s, int f) {
+	Buf *saved = emit_sink;
+	emit_sink = NULL;
+	Buf buf = buf_new();
+	if (f < 0) put(&buf, "null");
+	else put_scar_slot(&buf, s, f);
+	Text *text = finish(&buf);
+	emit_sink = saved;
+	return text;
+}
+
+/* A field value that names a key of the same literal reads the object frame, which scalar fill never builds. */
+static int scar_frame_value (Node *lit) {
+	if (!lit || (lit->token == token_literal && lit->value == token_regex) || !lit->child.nodes) return 0;
+	for (size_t i = 0; i < lit->child.nodes->length; i++) {
+		Node *e = lit->child.nodes->items[i];
+		Node *val = e && e->child.nodes && e->child.nodes->length > 1 ? e->child.nodes->items[1] : e;
+		for (size_t j = 0; j < lit->child.nodes->length; j++) {
+			Text *name = lit_entry_name(lit->child.nodes->items[j]);
+			if (name && node_mentions(val, name)) return 1;
+		}
+	}
+	return 0;
+}
+
+static void scar_hold (int b, int s) {
+	if (b < 0 || !scar_bind) return;
+	if (scar_bind[b] == 0) {
+		scar_bind[b] = s + 1;
+		return;
+	}
+	if (scar_bind[b] != s + 1) {
+		if (scar_bind[b] > 0) scar_fail(scar_bind[b] - 1);
+		scar_fail(s);
+		scar_bind[b] = -1;
+	}
+}
+
+static int scar_index (Node *n) {
+	if (!n || n->scalar_id <= 0 || n->scalar_id > scar_n) return -1;
+	return (int)n->scalar_id - 1;
+}
+
+static int scar_site_walk (Node *n) {
+	n = bind_unwrap(n);
+	if (!n) return -1;
+	int s = scar_index(n);
+	if (s >= 0) return scar_ok[s] ? s : -1;
+	if (n->token == token_identifier) {
+		int b = bind_of(n, 0);
+		if (b >= 0 && scar_bind && scar_bind[b] > 0) {
+			s = scar_bind[b] - 1;
+			return s < scar_n && scar_ok[s] ? s : -1;
+		}
+	}
+	return -1;
+}
+
+static void scar_seed_walk (Node *n, Node *fn) {
+	if (!n) return;
+	if (n->token == token_literal && n->value == token_function) {
+		if (n->child_kind == CHILD_NODES && n->child.nodes) {
+			for (size_t i = 0; i < n->child.nodes->length; i++) scar_seed_walk(n->child.nodes->items[i], n);
+		}
+		if (n->superclass) scar_seed_walk(n->superclass, n);
+		return;
+	}
+	int regex = n->token == token_literal && n->value == token_regex;
+	if (((n->token == token_subroutine && n->types == token_subroutine && lit_sealable(n)) || regex)
+			&& n->scalar_id <= 0) {
+		scar_room(scar_n + 1);
+		int s = scar_n++;
+		scar_node[s] = n;
+		scar_ok[s] = 1;
+		scar_fn[s] = fn;
+		scar_nfields[s] = regex ? 3 : (n->child.nodes ? (int64_t)n->child.nodes->length : 0);
+		scar_xkey[s] = NULL;
+		scar_nx[s] = 0;
+		n->scalar_id = s + 1;
+		n->scalar = 0;
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) scar_seed_walk(n->child.nodes->items[i], fn);
+	}
+	if (n->superclass) scar_seed_walk(n->superclass, fn);
+	if (n->module) scar_seed_walk(n->module, fn);
+}
+
+static void scar_walk (Node *n, int safe, Node *fn);
+
+static void scar_walk_list (Node *n, int safe, Node *fn) {
+	if (!n) return;
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) scar_walk(n->child.nodes->items[i], safe, fn);
+	} else scar_walk(n, safe, fn);
+}
+
+static void scar_touch (Node *n, int safe) {
+	int s = scar_site_walk(n);
+	if (s < 0) return;
+	if (!safe) scar_fail(s);
+}
+
+static int scar_prop (int64_t props) {
+	return props == token_properties || props == token_properties_optional
+		|| props == token_assignment_properties || props == token_assignment_properties_optional;
+}
+
+static void scar_walk (Node *n, int safe, Node *fn) {
+	if (!n) return;
+	if (n->token == token_expression && n->value != token_operator && n->child_kind == CHILD_NODES
+			&& n->child.nodes && n->child.nodes->length == 1) {
+		scar_walk(n->child.nodes->items[0], safe, fn);
+		return;
+	}
+	if (n->token == token_literal && n->value == token_function) {
+		if (n->child_kind == CHILD_NODES && n->child.nodes) {
+			for (size_t i = 0; i < n->child.nodes->length; i++) scar_walk(n->child.nodes->items[i], 0, n);
+		}
+		if (n->superclass) scar_walk(n->superclass, 0, n);
+		return;
+	}
+	if (n->scalar_id > 0 || n->token == token_identifier) {
+		int s = scar_site_walk(n);
+		if (s >= 0) {
+			scar_touch(n, safe);
+			if (n->token == token_identifier) return;
+		} else if (n->token == token_identifier) return;
+	}
+	if (n->token == token_literal && n->value == token_regex) return;
+	if (stat_is_object(n) && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) {
+			Node *e = n->child.nodes->items[i];
+			if (e && e->child.nodes && e->child.nodes->length > 1) scar_walk(e->child.nodes->items[1], 0, fn);
+			else scar_walk(e, 0, fn);
+		}
+		return;
+	}
+	if (n->token == token_expression && n->value == token_operator && n->child.nodes) {
+		int64_t props = n->props;
+		Node *lhs = n->child.nodes->length ? n->child.nodes->items[0] : NULL;
+		Node *rhs = n->child.nodes->length > 1 ? n->child.nodes->items[1] : NULL;
+		if (props == token_initialize || props == token_assignment || props == token_assignment_optional) {
+			Node *lu = bind_unwrap(lhs);
+			int s = scar_site_walk(rhs);
+			int b = lu && lu->token == token_identifier ? bind_of(lu, 0) : -1;
+			if (stat_var_bind(b) && s >= 0) {
+				Node *owner = bind_frame[b] ? stat_owner(bind_frame[b]) : NULL;
+				if (owner != scar_fn[s]) {
+					scar_fail(s);
+					scar_walk(rhs, 0, fn);
+				} else {
+					scar_hold(b, s);
+					scar_walk(rhs, scar_bind && scar_bind[b] == s + 1, fn);
+				}
+				return;
+			}
+			if (b >= 0 && scar_bind && scar_bind[b]) scar_fail(scar_bind[b] > 0 ? scar_bind[b] - 1 : -1);
+			if (lu && lu->token == token_expression && lu->value == token_operator && scar_prop(lu->props)
+					&& lu->child.nodes && lu->child.nodes->length == 2) {
+				Node *obj = lu->child.nodes->items[0], *key = lu->child.nodes->items[1];
+				int os = scar_site_walk(obj);
+				Node *kn = scar_key_node(key);
+				if (os >= 0 && kn && scar_add(os, kn->child.str) >= 0) {
+					scar_walk(obj, 1, fn);
+					scar_walk(rhs, 0, fn);
+					return;
+				}
+				if (os >= 0) scar_fail(os);
+			}
+			scar_walk(lhs, 0, fn);
+			scar_walk(rhs, 0, fn);
+			return;
+		}
+		if (assign_op(props) && props != token_initialize && props != token_assignment && props != token_assignment_optional) {
+			Node *lu = bind_unwrap(lhs);
+			if (lu && lu->token == token_expression && lu->value == token_operator && scar_prop(lu->props)
+					&& lu->child.nodes && lu->child.nodes->length == 2) {
+				Node *obj = lu->child.nodes->items[0], *key = lu->child.nodes->items[1];
+				int os = scar_site_walk(obj);
+				Node *kn = scar_key_node(key);
+				if (os >= 0 && kn && scar_add(os, kn->child.str) >= 0) {
+					scar_walk(obj, 1, fn);
+					scar_walk(rhs, 0, fn);
+					return;
+				}
+				if (os >= 0) scar_fail(os);
+			}
+		}
+		if (scar_prop(props) || props == token_membership) {
+			Node *kn = scar_key_node(rhs);
+			int os = scar_site_walk(lhs);
+			int write = props == token_assignment_properties || props == token_assignment_properties_optional;
+			if (os >= 0 && kn && (!write || scar_add(os, kn->child.str) >= 0)) {
+				scar_walk(lhs, 1, fn);
+				scar_walk(rhs, 0, fn);
+				return;
+			}
+			if (os >= 0) scar_fail(os);
+			scar_walk(lhs, 0, fn);
+			scar_walk(rhs, 0, fn);
+			return;
+		}
+		if (props == token_assignment_membership) {
+			scar_walk(lhs, 0, fn);
+			scar_walk(rhs, 0, fn);
+			return;
+		}
+		if (props == token_sizeof || props == token_typeof || props == token_keyof) {
+			scar_walk(rhs ? rhs : lhs, 0, fn);
+			if (lhs && rhs) scar_walk(lhs, 0, fn);
+			return;
+		}
+		if (props == token_in) {
+			scar_walk(lhs, 0, fn);
+			scar_walk(rhs, 0, fn);
+			return;
+		}
+		if (props == token_compare || props == token_uncompare || props == token_deep_compare || props == token_deep_uncompare) {
+			scar_walk(lhs, 0, fn);
+			scar_walk(rhs, 0, fn);
+			return;
+		}
+		if (props == token_expression) {
+			Node *recv = lhs;
+			if (recv && recv->token == token_expression && recv->value == token_operator
+					&& (recv->props == token_properties || recv->props == token_properties_optional)
+					&& recv->child.nodes && recv->child.nodes->length)
+				recv = recv->child.nodes->items[0];
+			int os = scar_site_walk(recv);
+			if (os >= 0) scar_fail(os);
+			scar_walk(lhs, 0, fn);
+			scar_walk_list(rhs, 0, fn);
+			return;
+		}
+		if (props == token_logical_if) {
+			scar_walk(lhs, 0, fn);
+			if (rhs && rhs->child.nodes) {
+				for (size_t i = 0; i < rhs->child.nodes->length; i++) scar_walk(rhs->child.nodes->items[i], safe, fn);
+			} else scar_walk(rhs, safe, fn);
+			return;
+		}
+		if (props == token_logical_or || props == token_logical_and || props == token_logical_null) {
+			scar_walk(lhs, safe, fn);
+			scar_walk(rhs, safe, fn);
+			return;
+		}
+		if (props == token_await || props == token_yield) {
+			scar_walk(lhs, 0, fn);
+			scar_walk(rhs, 0, fn);
+			return;
+		}
+	}
+	if (n->token == token_statement && (n->value == token_return || n->value == token_throw || n->value == token_yield)
+			&& n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) scar_walk(n->child.nodes->items[i], 0, fn);
+		return;
+	}
+	if (n->token == token_statement && (n->value == token_if || n->value == token_while) && n->child.nodes && n->child.nodes->length) {
+		scar_walk(n->child.nodes->items[0], 0, fn);
+		for (size_t i = 1; i < n->child.nodes->length; i++) scar_walk(n->child.nodes->items[i], 0, fn);
+		return;
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) scar_walk(n->child.nodes->items[i], 0, fn);
+	}
+	if (n->superclass) scar_walk(n->superclass, 0, fn);
+	if (n->module) scar_walk(n->module, 0, fn);
+}
+
+static void scalar_analyze (Node *program) {
+	scar_n = 0;
+	scar_emit = 0;
+	scar_seed_walk(program, NULL);
+	scar_bind = realloc(scar_bind, (size_t)(bind_n ? bind_n : 1) * sizeof(int));
+	if (!scar_bind) ally_fatal("ally: out of memory");
+	for (int i = 0; i < bind_n; i++) scar_bind[i] = 0;
+	scar_walk(program, 0, NULL);
+	for (int s = 0; s < scar_n; s++) {
+		if (!scar_ok[s]) continue;
+		if (scar_frame_value(scar_node[s])) scar_fail(s);
+		if (scar_fn[s] && (stat_fn_overlap(scar_fn[s]) || stat_unknown_call(scar_fn[s], scar_fn[s]))) scar_fail(s);
+		int held = 0;
+		for (int b = 0; b < bind_n; b++) if (scar_bind[b] == s + 1) held++;
+		if (held > 1) scar_fail(s);
+	}
+	Node **keep_node = malloc((size_t)(scar_n ? scar_n : 1) * sizeof(Node *));
+	int64_t *keep_nfields = malloc((size_t)(scar_n ? scar_n : 1) * sizeof(int64_t));
+	Text ***keep_xkey = malloc((size_t)(scar_n ? scar_n : 1) * sizeof(Text **));
+	int *keep_nx = malloc((size_t)(scar_n ? scar_n : 1) * sizeof(int));
+	if (!keep_node || !keep_nfields || !keep_xkey || !keep_nx) ally_fatal("ally: out of memory");
+	int emit = 0;
+	for (int s = 0; s < scar_n; s++) {
+		Node *n = scar_node[s];
+		if (!scar_ok[s] || !n) {
+			if (n) {
+				n->scalar = 0;
+				n->scalar_id = 0;
+			}
+			continue;
+		}
+		n->scalar = 1;
+		n->scalar_id = emit;
+		n->statik = 0;
+		keep_node[emit] = n;
+		keep_nfields[emit] = scar_nfields[s];
+		keep_xkey[emit] = scar_xkey[s];
+		keep_nx[emit] = scar_nx[s];
+		emit++;
+	}
+	for (int b = 0; b < bind_n; b++) {
+		if (scar_bind[b] <= 0) continue;
+		int s = scar_bind[b] - 1;
+		scar_bind[b] = (s < scar_n && scar_node[s] && scar_node[s]->scalar) ? (int)scar_node[s]->scalar_id + 1 : 0;
+	}
+	for (int i = 0; i < emit; i++) {
+		scar_node[i] = keep_node[i];
+		scar_nfields[i] = keep_nfields[i];
+		scar_xkey[i] = keep_xkey[i];
+		scar_nx[i] = keep_nx[i];
+		scar_ok[i] = 1;
+	}
+	free(keep_node);
+	free(keep_nfields);
+	free(keep_xkey);
+	free(keep_nx);
+	scar_emit = emit;
+}
+
+static void scar_fill_into (Buf *buf, Node *lit, Node *frame, int64_t stack, int64_t index) {
+	int s = lit && lit->scalar ? (int)lit->scalar_id : -1;
+	if (s < 0) return;
+	int64_t filled = 0;
+	if (lit->token == token_literal && lit->value == token_regex) {
+		int64_t slot = regex_literal_slot(lit);
+		int64_t source = regex_string_slot(state_regex_source->items[slot]);
+		int64_t flags = regex_string_slot(state_regex_flags->items[slot]);
+		put_scar_slot(buf, s, 0);
+		put(buf, "=str_to_any(_s");
+		put_i64(buf, source);
+		put(buf, ");");
+		put_scar_slot(buf, s, 1);
+		put(buf, "=str_to_any(_s");
+		put_i64(buf, flags);
+		put(buf, ");");
+		put_scar_slot(buf, s, 2);
+		put(buf, "=rex_test_value();");
+		filled = 3;
+	} else if (lit->child.nodes) {
+		for (size_t i = 0; i < lit->child.nodes->length; i++) {
+			Node *e = lit->child.nodes->items[i];
+			Node *val = e && e->child.nodes && e->child.nodes->length > 1 ? e->child.nodes->items[1] : e;
+			if (lf_live) {
+				put_scar_slot(buf, s, (int)i);
+				put(buf, "=");
+				put_text(buf, lf_value(val, frame));
+				put(buf, ";");
+			} else {
+				{Buf *emit_inner=emit_sink;emit_sink=buf;compile_dispatch(0, val, frame, stack, index);emit_sink=emit_inner;}
+				put_scar_slot(buf, s, (int)i);
+				put(buf, "=rax;");
+			}
+		}
+		filled = (int64_t)lit->child.nodes->length;
+	}
+	for (int64_t i = filled; i < scar_nfields[s]; i++) {
+		put_scar_slot(buf, s, (int)i);
+		put(buf, "=null;");
+	}
+}
+
+static Text *scar_fill (Node *lit, Node *frame, int64_t stack, int64_t index) {
+	Buf buf = buf_new();
+	put(&buf, "{");
+	scar_fill_into(&buf, lit, frame, stack, index);
+	put(&buf, "rax=null;}");
+	return finish(&buf);
+}
+
+static Text *scar_read (Node *obj, Node *key, Node *frame, int64_t stack, int64_t index) {
+	int s = scar_site(obj);
+	int f = scar_field(s, key);
+	Buf buf = buf_new();
+	Node *lit = bind_unwrap(obj);
+	put(&buf, "{");
+	if (lit && lit->scalar) scar_fill_into(&buf, lit, frame, stack, index);
+	put(&buf, "rax=");
+	put_text(&buf, scar_slot(s, f));
+	put(&buf, ";}");
+	return finish(&buf);
+}
+
+static Text *scar_place (Node *obj, Node *key, Node *frame, int64_t stack, int64_t index) {
+	int s = scar_site(obj);
+	int f = scar_field(s, key);
+	if (s < 0 || f < 0) return NULL;
+	Buf buf = buf_new();
+	Node *lit = bind_unwrap(obj);
+	put(&buf, "{");
+	if (lit && lit->scalar) scar_fill_into(&buf, lit, frame, stack, index);
+	put(&buf, "pax=&");
+	put_scar_slot(&buf, s, f);
+	put(&buf, ";rax=*pax;}");
+	return finish(&buf);
+}
+
+static void put_scalars (Buf *buf, const char *linkage) {
+	for (int s = 0; s < scar_emit; s++) {
+		int64_t n = scar_nfields[s] > 0 ? scar_nfields[s] : 1;
+		for (int64_t f = 0; f < n; f++) {
+			put(buf, linkage);
+			put(buf, "i64 ");
+			put_scar_slot(buf, s, (int)f);
+			put(buf, ";\n");
+		}
+	}
+}
+
+static void put_scalar_externs (Buf *buf) {
+	for (int s = 0; s < scar_emit; s++) {
+		int64_t n = scar_nfields[s] > 0 ? scar_nfields[s] : 1;
+		for (int64_t f = 0; f < n; f++) {
+			put(buf, "extern i64 ");
+			put_scar_slot(buf, s, (int)f);
+			put(buf, ";");
+		}
+	}
+}
+
 /* Analyze bindings, shapes and which functions can be inlined. */
 static void bind_analyze (Node *program) {
 	bind_n = 0;
@@ -9202,6 +10312,8 @@ static void bind_analyze (Node *program) {
 		memo_classify(program);
 	}
 	rex_intern_analyze(program);
+	static_analyze(program);
+	scalar_analyze(program);
 	free(ready);
 }
 
@@ -10283,6 +11395,66 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 	}
 	Node *lhs = nodes_get(child, 0), *rhs = nodes_get(child, 1);
 	int used = child != discarded_op;
+	if ((value == token_properties || value == token_properties_optional) && scar_site(lhs) >= 0 && scar_key_node(rhs)) {
+		return emit_leave(emit_saved, scar_read(lhs, rhs, frame, stack, index));
+	}
+	if ((value == token_assignment_properties || value == token_assignment_properties_optional)
+			&& scar_site(lhs) >= 0 && scar_key_node(rhs)) {
+		Text *place = scar_place(lhs, rhs, frame, stack, index);
+		if (place) return emit_leave(emit_saved, place);
+	}
+	if ((value == token_initialize || value == token_assignment) && bind_unwrap(rhs) && bind_unwrap(rhs)->scalar) {
+		Buf buf = buf_new();
+		put_text(&buf, scar_fill(bind_unwrap(rhs), frame, stack, index));
+		return emit_leave(emit_saved, finish(&buf));
+	}
+	if (assign_op(value) && lhs && lhs->token == token_expression && lhs->value == token_operator
+			&& (lhs->props == token_assignment_properties || lhs->props == token_assignment_properties_optional)
+			&& lhs->child_kind == CHILD_NODES && lhs->child.nodes && lhs->child.nodes->length == 2) {
+		Node *obj = lhs->child.nodes->items[0], *key = lhs->child.nodes->items[1];
+		int s = scar_site(obj), f = scar_field(s, key);
+		if (s >= 0 && f >= 0) {
+			Buf buf = buf_new();
+			put(&buf, "{");
+			put_text(&buf, scar_place(obj, key, frame, stack, index));
+			put(&buf, "i64 rbx=*pax;p64 pbx=pax;");
+			if (value == token_increment || value == token_decrement) {
+				put(&buf, "rax=*pbx=");
+				put(&buf, value == token_increment ? "any_to_add(rbx,any_to_dec(1,0));}" : "any_to_sub(rbx,any_to_dec(1,0));}");
+				return emit_leave(emit_saved, finish(&buf));
+			}
+			{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(0, rhs, frame, stack, index);emit_sink=emit_inner;}
+			if (value == token_assignment || value == token_initialize || value == token_assignment_optional) {
+				put(&buf, "*pbx=rax;}");
+			} else {
+				const char *op = NULL;
+				switch (value) {
+					case token_assignment_addition: op = "any_to_add"; break;
+					case token_assignment_subtract: op = "any_to_sub"; break;
+					case token_assignment_multiply: op = "any_to_mul"; break;
+					case token_assignment_division: op = "any_to_div"; break;
+					case token_assignment_modulous: op = "any_to_mod"; break;
+					case token_assignment_bitwise_and: op = "any_to_and"; break;
+					case token_assignment_bitwise_or: op = "any_to_nor"; break;
+					case token_assignment_bitwise_xor: op = "any_to_xor"; break;
+					case token_assignment_shift_arithmetic_left: op = "any_to_sal"; break;
+					case token_assignment_shift_arithmetic_right: op = "any_to_sar"; break;
+					case token_assignment_shift_logical_left: op = "any_to_sll"; break;
+					case token_assignment_shift_logical_right: op = "any_to_slr"; break;
+				}
+				if (!op) {
+					/* exponent and any other compound form stay on the object path */
+				} else {
+					put(&buf, "rax=*pbx=");
+					put(&buf, op);
+					put(&buf, "(rbx,rax);}");
+					return emit_leave(emit_saved, finish(&buf));
+				}
+			}
+			if (value == token_assignment || value == token_initialize || value == token_assignment_optional)
+				return emit_leave(emit_saved, finish(&buf));
+		}
+	}
 	if (value == token_properties && lhs && rhs && rhs->token == token_identifier && rhs->child_kind == CHILD_STR) {
 		int at = shape_index(lhs, rhs->child.str);
 		if (at >= 0) {
@@ -12000,6 +13172,53 @@ static void put_regexes (Buf *buf, const char *linkage) {
 	}
 }
 
+/* Emit each proven static regex or object, with a heap-style header before the payload. */
+static void put_statics (Buf *buf, const char *linkage) {
+	static_setup = buf_new();
+	for (int s = 0; s < stat_emit; s++) {
+		if (!stat_node[s] || !stat_node[s]->statik) continue;
+		put(buf, linkage);
+		put(buf, "i64 _st");
+		put_i64(buf, s);
+		put(buf, "[");
+		put_i64(buf, static_words(s));
+		put(buf, "] __attribute__((section(\"__DATA,__allyst\"), aligned(16)));\n");
+		if (stat_regex[s]) {
+			put(&static_setup, "rex_static_fill(_st");
+			put_i64(&static_setup, s);
+			put(&static_setup, ",_r");
+			put_i64(&static_setup, stat_rex[s] < 0 ? 0 : stat_rex[s]);
+			put(&static_setup, ",str_to_any(_s");
+			put_i64(&static_setup, stat_src[s] < 0 ? 0 : stat_src[s]);
+			put(&static_setup, "),str_to_any(_s");
+			put_i64(&static_setup, stat_flg[s] < 0 ? 0 : stat_flg[s]);
+			put(&static_setup, "),str_to_any(_s");
+			put_i64(&static_setup, stat_sk[s] < 0 ? 0 : stat_sk[s]);
+			put(&static_setup, "),str_to_any(_s");
+			put_i64(&static_setup, stat_fk[s] < 0 ? 0 : stat_fk[s]);
+			put(&static_setup, "));");
+		} else {
+			put(&static_setup, "sub_static_obj(_st");
+			put_i64(&static_setup, s);
+			put(&static_setup, ",");
+			put_i64(&static_setup, stat_nfields[s]);
+			put(&static_setup, ");");
+		}
+	}
+}
+
+/* Declare static sites in a part that does not define them. */
+static void put_static_externs (Buf *buf) {
+	for (int s = 0; s < stat_emit; s++) {
+		if (!stat_node[s] || !stat_node[s]->statik) continue;
+		put(buf, "extern i64 _st");
+		put_i64(buf, s);
+		put(buf, "[");
+		put_i64(buf, static_words(s));
+		put(buf, "] __attribute__((section(\"__DATA,__allyst\"), aligned(16)));");
+	}
+}
+
 /* Emit main, which sets the runtime pointers and runs the program body. */
 static void put_main (Buf *buf, Text *body) {
 	put(buf, "\n#include \"runtime-noinline.h\"\n");
@@ -12009,6 +13228,7 @@ static void put_main (Buf *buf, Text *body) {
 	put_i64(buf, state_count);
 	put(buf, ";");
 	put_text(buf, &(Text){.length = shape_setup.length, .bytes = shape_setup.bytes});
+	put_text(buf, &(Text){.length = static_setup.length, .bytes = static_setup.bytes});
 	put(buf, "do{");
 	put_text(buf, body);
 	put(buf, "}while(0);");
@@ -12049,6 +13269,8 @@ Text *compile_part (size_t part, size_t parts) {
 		put(&buf, "];\nstatic i64 _rs[8388608];\n");
 		put_strings(&buf, "");
 		put_regexes(&buf, "");
+		put_statics(&buf, "");
+		put_scalars(&buf, "");
 		put_shape_decls(&buf, "");
 	} else {
 		for (size_t i = 0; state_strings && i < state_strings->length; i++) {
@@ -12065,6 +13287,8 @@ Text *compile_part (size_t part, size_t parts) {
 			put(&buf, ";");
 		}
 		put(&buf, "\n");
+		put_static_externs(&buf);
+		put_scalar_externs(&buf);
 		put_shape_decls(&buf, "extern ");
 	}
 	for (size_t i = 0; i < state_stack->length; i++) {
@@ -12108,6 +13332,8 @@ static Text *compile_assemble (Text *body) {
 	put(&buf, "];\nstatic i64 _rs[8388608];\n");
 	put_strings(&buf, "static ");
 	put_regexes(&buf, "static ");
+	put_statics(&buf, "static ");
+	put_scalars(&buf, "static ");
 	for (size_t i = 0; i < state_stack->length; i++) {
 		put(&buf, "static i64 fun");
 		put_i64(&buf, (int64_t)i);

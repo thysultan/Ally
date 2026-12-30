@@ -2268,10 +2268,27 @@ static int val_deq (i64 a, i64 b) {
 // [0] source chars, [1] source length, [2] flags chars, [3] flags length,
 // [4] bytecode, [5] bytecode length, [6] capture count, [7] flag bits, [8] quantifier slots,
 // [9] compile-time analysis metadata
+// Static regex and object stores occupy one address span. Each store widens the span at
+// startup so rex_data can accept those objects without scanning the heap. The linker may
+// place the stores in any order, so the span is the min and max of the actual addresses.
+static const u08 *ally_st_lo, *ally_st_hi;
+void ally_static_touch (p64 store, i64 words) {
+	const u08 *lo = (const u08 *)store, *hi = lo + words * (i64)sizeof(i64);
+	if (!ally_st_lo || lo < ally_st_lo) ally_st_lo = lo;
+	if (!ally_st_hi || hi > ally_st_hi) ally_st_hi = hi;
+}
+static int in_static_span (const void *p) {
+	const u08 *q = p;
+	return ally_st_lo && q >= ally_st_lo && q < ally_st_hi;
+}
+
+// Static regex objects keep the compiled pattern in obj[-1], the same header word heap
+// regex objects use. Stack frames have no header, so a non-heap object is a regex only
+// when it sits in the static-site span.
 static p64 rex_data (i64 v) {
 	if (!any_is_sub(v)) return NULL;
 	p64 obj = any_to_val(v, p64);
-	if (!heap_size(obj)) return NULL;
+	if (!in_static_span(obj) && !heap_size(obj)) return NULL;
 	return (p64)obj[-1];
 }
 
@@ -9388,11 +9405,13 @@ static inline __attribute__((always_inline)) int rex_look_find (RexMatch *m, i64
 		start = rex_candidate(m, start);
 		if (start < 0) break;
 		int ok = start >= look_len && start + suf_len <= m->n;
-		if (ok) {
+		if (ok && !fold) {
 			for (i64 j = 0; j < total; j++) {
-				c32 ch = m->s[start - look_len + j];
-				c32 want = pat[j];
-				if (fold ? rex_fold(ch) != rex_fold(want) : ch != want) { ok = 0; break; }
+				if (m->s[start - look_len + j] != pat[j]) { ok = 0; break; }
+			}
+		} else if (ok) {
+			for (i64 j = 0; j < total; j++) {
+				if (rex_fold(m->s[start - look_len + j]) != rex_fold(pat[j])) { ok = 0; break; }
 			}
 		}
 		if (ok) {
@@ -9927,13 +9946,20 @@ i64 typ_str_search (i64 arc, p64 arv) {
 				if (start < 0) break;
 			}
 			int ok = 1;
-			for (i64 j = 0; j < suf_len && ok; j++) {
-				c32 ch = h[start + j], want = (c32)code[suf_at + 2*j + 1];
-				if (fold ? rex_fold(ch) != rex_fold(want) : ch != want) ok = 0;
-			}
-			for (i64 j = 0; j < look_len && ok; j++) {
-				c32 ch = h[start - look_len + j], want = (c32)code[5 + 2*j + 1];
-				if (fold ? rex_fold(ch) != rex_fold(want) : ch != want) ok = 0;
+			if (!fold) {
+				for (i64 j = 0; j < suf_len && ok; j++) {
+					if (h[start + j] != (c32)code[suf_at + 2*j + 1]) ok = 0;
+				}
+				for (i64 j = 0; j < look_len && ok; j++) {
+					if (h[start - look_len + j] != (c32)code[5 + 2*j + 1]) ok = 0;
+				}
+			} else {
+				for (i64 j = 0; j < suf_len && ok; j++) {
+					if (rex_fold(h[start + j]) != rex_fold((c32)code[suf_at + 2*j + 1])) ok = 0;
+				}
+				for (i64 j = 0; j < look_len && ok; j++) {
+					if (rex_fold(h[start - look_len + j]) != rex_fold((c32)code[5 + 2*j + 1])) ok = 0;
+				}
 			}
 			if (ok) { at = start; break; }
 			from = start + 1;

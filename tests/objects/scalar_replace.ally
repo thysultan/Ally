@@ -1,0 +1,54 @@
+import sys as {console}
+
+var o = {a: 1, b: 2, c: 3}
+console.print(o.a, o.b, o.c, o.a + o.b + o.c)
+console.print({a: 10, b: 20}.a)
+console.print(o.missing)
+
+var n = 4
+var p = {x: 1, y: 2}
+p.x = n
+p.y += 3
+console.print(p.x, p.y)
+
+var stored = {inner: {n: 7}}
+console.print(stored.inner.n)
+
+console.print({a: 1} == {a: 1})
+console.print({a: 1} === {a: 1})
+var typed = {a: 1}
+console.print(typeof typed)
+
+fun keep {
+	var q = {z: 9}
+	return q
+}
+console.print(keep().z)
+
+fun writeField n {
+	var r = {x: 1}
+	r.x = n
+	return r.x
+}
+console.print(writeField(3), writeField(4))
+
+fun side {
+	console.print('L')
+	return 5
+}
+fun side2 {
+	console.print('R')
+	return 6
+}
+console.print({left: side(), right: side2()}.left)
+
+int sum = 0
+for int i = 0, i < 5, i++ {
+	var run = {x: i, y: i + 1}
+	sum += run.x + run.y
+}
+console.print(sum)
+
+var extra = {a: 1}
+extra.b = 8
+console.print(extra.a, extra.b)

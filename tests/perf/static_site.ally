@@ -1,0 +1,115 @@
+// Static regex and object sites versus heap allocation.
+// Run with: npm run perf -- static_site
+// Each case warms up three times, then reports the best of three timed runs.
+import sys as {console}
+import performance as performance
+
+str sample = 'alpha,beta,gamma,delta,epsilon'
+str hay = 'the quick brown fox jumps over the lazy dog'
+
+def measure (name, body) {
+	var result = null
+	for int w = 0, w < 3, w++ { result = body() }
+	dec best = 0
+	for int r = 0, r < 3, r++ {
+		dec start = performance.now()
+		result = body()
+		dec elapsed = performance.now() - start
+		if r == 0 || elapsed < best { best = elapsed }
+	}
+	console.print(name, best, 'ms', result)
+}
+
+measure('rex_source', () {
+	int sum = 0
+	for int i = 0, i < 2000000, i++ {
+		var r = #/([a-z]+),([a-z]+)/
+		sum += sizeof r.source
+	}
+	return sum
+})
+
+measure('rex_test', () {
+	int sum = 0
+	for int i = 0, i < 2000000, i++ {
+		if #/fox/.test(hay) { sum += 1 }
+	}
+	return sum
+})
+
+measure('rex_split', () {
+	int sum = 0
+	for int i = 0, i < 400000, i++ {
+		sum += sizeof str.split(sample, #/,/)
+	}
+	return sum
+})
+
+measure('rex_search', () {
+	int sum = 0
+	for int i = 0, i < 400000, i++ {
+		sum += str.search(hay, #/fox/)
+	}
+	return sum
+})
+
+measure('obj_const', () {
+	int sum = 0
+	for int i = 0, i < 2000000, i++ {
+		var o = {a: 1, b: 2, c: 3}
+		sum += o.a + o.b + o.c
+	}
+	return sum
+})
+
+measure('obj_runtime', () {
+	int sum = 0
+	for int i = 0, i < 2000000, i++ {
+		var o = {x: i, y: i + 1}
+		sum += o.x + o.y
+	}
+	return sum
+})
+
+measure('rex_write', () {
+	int sum = 0
+	for int i = 0, i < 400000, i++ {
+		var r = #/abc/
+		r.mark = i
+		sum += r.mark
+	}
+	return sum
+})
+
+measure('obj_write', () {
+	int sum = 0
+	for int i = 0, i < 2000000, i++ {
+		var o = {a: 1, b: 2}
+		o.a = i
+		sum += o.a + o.b
+	}
+	return sum
+})
+
+fun rex_make {
+	return #/ret/
+}
+measure('rex_return', () {
+	int sum = 0
+	for int i = 0, i < 400000, i++ {
+		sum += sizeof rex_make().source
+	}
+	return sum
+})
+
+fun obj_make int n {
+	return {x: n, y: n + 1}
+}
+measure('obj_return', () {
+	int sum = 0
+	for int i = 0, i < 400000, i++ {
+		var o = obj_make(i)
+		sum += o.x + o.y
+	}
+	return sum
+})

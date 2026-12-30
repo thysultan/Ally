@@ -1,0 +1,26 @@
+import sys as {console}
+
+console.print(str.split('abc', #/b/))
+console.print(#/ell/.test('hello'))
+console.print(#/ell/ == #/ell/)
+console.print(#/ell/ === #/ell/)
+
+var n = 0
+for int i = 0, i < 4, i++ {
+	if #/a/.test('a') { n += 1 }
+}
+console.print(n)
+
+fun make {
+	return #/a/i
+}
+var x = make()
+var y = make()
+console.print(x == y)
+
+fun writeFlag n {
+	var r = #/a/
+	if n { r.source = 'z' }
+	return r.source
+}
+console.print(writeFlag(1), writeFlag(0))

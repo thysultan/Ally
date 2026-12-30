@@ -36,13 +36,21 @@ A generator and a function that awaits both run on a fiber. Suspending saves tha
 An object with `source` and `flags` properties, a shared `test` method, and a compiled regular expression. Programs write one as `#/pattern/flag`.
 *Avoid:* RegExp, regex string
 
-A regex is an object, not a separate type. Each evaluation of a regex literal creates a new object, and `typeof` returns `'object'`. `#` followed by hex digits stays a number. Matching uses UTF-8 scalars. The first-slice flags are `g`, `i`, `m`, and `s`. Programs match with `test`, `str.search`, `str.split`, `str.replace`, and `str.replaceAll`. Named groups and Annex B legacy octal are compile errors. A match that exceeds 100000 backtrack steps or a backtrack stack of 16384 throws.
+A regex is an object, not a separate type. `typeof` returns `'object'`. A regex literal is a new object on each evaluation when the object can be written, escape, or overlap another live use of the same site; otherwise that site reuses one static object. `#` followed by hex digits stays a number. Matching uses UTF-8 scalars. The first-slice flags are `g`, `i`, `m`, and `s`. Programs match with `test`, `str.search`, `str.split`, `str.replace`, and `str.replaceAll`. Named groups and Annex B legacy octal are compile errors. A match that exceeds 100000 backtrack steps or a backtrack stack of 16384 throws.
 
 ### Regex bytecode
 
 The instruction list a regex literal compiles to before a program runs.
 
 The runtime interprets that bytecode with JavaScript-style backtracking and a step limit. A later engine may compile a hot pattern to native code. The first engine does not.
+
+## Object
+
+### Scalar replacement
+
+Keeping a non-escaping object or regex literal as one C slot per field, with no object allocated.
+
+The compiler does this when every use is a known-key field read or a local field write, the holder is never reassigned, and the object is never used as a value. A write of a new key adds a slot for that key. Identity, printing the object, returning it, storing it, a method call, or a dynamic key keeps a real object. A field value that names a key of the same literal also keeps a real object, because that name reads the object frame. A static object is the fallback when the object is observed but still cannot escape.
 
 ## Generator
 

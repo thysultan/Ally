@@ -1849,11 +1849,63 @@ void call_recv_set (i64 v);
 i64 rex_test_value (void);
 i64 rex_test_key (void);
 // Build a regex object with source, flags, and the shared test method.
-hot i64 rex_lit (p64 rex, i64 source, i64 flags, i64 source_key, i64 flags_key) {
+// cap is at least 3; spare slots keep the first added properties in the inline block.
+hot i64 rex_new (p64 rex, i64 source, i64 flags, i64 source_key, i64 flags_key, i64 cap) {
 	p64 mem;
-	p64 obj = sub_lit_new(3, &mem);
+	if (cap < 3) cap = 3;
+	p64 obj = cap == 3 ? sub_lit_new(3, &mem) : sub_cap_new(3, cap, &mem);
 	env_to_set(obj, 0);
 	// The object's own header word [-1] holds the compiled pattern.
+	obj[-1] = (i64)rex;
+	mem[0] = source;
+	mem[1] = flags;
+	mem[2] = rex_test_value();
+	mem[cap] = source_key;
+	mem[cap + 1] = flags_key;
+	mem[cap + 2] = rex_test_key();
+	if (cap > 3) {
+		for (i64 i = 3; i < cap; i++) {
+			mem[i] = 0;
+			mem[cap + i] = 0;
+		}
+	}
+	fun_to_set(obj, (i64)&fun_of_sub);
+	return sub_to_any(obj);
+}
+hot i64 rex_lit (p64 rex, i64 source, i64 flags, i64 source_key, i64 flags_key) {
+	return rex_new(rex, source, flags, source_key, flags_key, 3);
+}
+// Reuse one regex object when the program never observes identity or mutation.
+hot i64 rex_lit_hold (p64 rex, i64 source, i64 flags, i64 source_key, i64 flags_key, p64 slot) {
+	if (*slot) return *slot;
+	*slot = rex_lit(rex, source, flags, source_key, flags_key);
+	return *slot;
+}
+// Widen the static-site address span to include this store.
+void ally_static_touch (p64 store, i64 words);
+// Lay out a static object in store, whose first two words are the heap-style header.
+// Returns the object payload, the same pointer generated code uses as rbp.
+hot p64 sub_static_obj (p64 store, i64 n) {
+	i64 cap = n < 2 ? 2 : n;
+	i64 slot_bytes = cap * 16;
+	ally_static_touch(store, 10 + cap * 2);
+	p64 obj = store + 2;
+	p64 mem = obj + 6;
+	obj[-2] = 48 + slot_bytes;
+	obj[-1] = 0;
+	mem[-2] = slot_bytes;
+	mem[-1] = 0;
+	env_to_set(obj, 0);
+	mem_to_set(obj, mem);
+	len_to_set(obj, n);
+	fun_to_set(obj, (i64)&fun_of_sub);
+	blk_kind_set(obj, KIND_SUB);
+	return obj;
+}
+// Fill a static regex object: compiled pattern in the header, then source, flags, and test.
+hot void rex_static_fill (p64 store, p64 rex, i64 source, i64 flags, i64 source_key, i64 flags_key) {
+	p64 obj = sub_static_obj(store, 3);
+	p64 mem = obj + 6;
 	obj[-1] = (i64)rex;
 	mem[0] = source;
 	mem[1] = flags;
@@ -1861,14 +1913,6 @@ hot i64 rex_lit (p64 rex, i64 source, i64 flags, i64 source_key, i64 flags_key) 
 	mem[3] = source_key;
 	mem[4] = flags_key;
 	mem[5] = rex_test_key();
-	fun_to_set(obj, (i64)&fun_of_sub);
-	return sub_to_any(obj);
-}
-// Reuse one regex object when the program never observes identity or mutation.
-hot i64 rex_lit_hold (p64 rex, i64 source, i64 flags, i64 source_key, i64 flags_key, p64 slot) {
-	if (*slot) return *slot;
-	*slot = rex_lit(rex, source, flags, source_key, flags_key);
-	return *slot;
 }
 // Convert a value to a string; a string is returned as itself, and a character becomes a one-character string.
 i64 any_to_str (i64 v);

@@ -327,6 +327,10 @@ struct Node {
 	unsigned char global;
 	unsigned char self;
 	unsigned char first_load;
+	unsigned char statik; /* 1: this regex or object literal is a static object */
+	int64_t static_id; /* emit index of that static object, or 0 */
+	unsigned char scalar; /* 1: this object literal is replaced by scalar field slots */
+	int64_t scalar_id; /* emit index of those slots, or 0 */
 	unsigned char constant; /* binding cannot be reassigned: import, fun declaration, or class */
 	unsigned char frozen; /* import object: properties cannot be written */
 	long module_index;

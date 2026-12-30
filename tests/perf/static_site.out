@@ -1,0 +1,10 @@
+rex_source 34000000
+rex_test 2000000
+rex_split 2000000
+rex_search 6400000
+obj_const 12000000
+obj_runtime 4000000000000
+rex_write 79999800000
+obj_write 2000003000000
+rex_return 1200000
+obj_return 160000000000

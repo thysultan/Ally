@@ -1,0 +1,22 @@
+import sys as {console}
+
+var o = {a: 1, b: 2}
+console.print(o.a, o.b, o.a + o.b)
+
+console.print({a: 1} == {a: 1})
+console.print({a: 1} === {a: 1})
+
+var stored = {inner: {n: 7}}
+console.print(stored.inner.n)
+
+fun writeField n {
+	var p = {x: 1}
+	p.x = n
+	return p.x
+}
+console.print(writeField(3), writeField(4))
+
+fun make {
+	return {x: 1}
+}
+console.print(make() == make())

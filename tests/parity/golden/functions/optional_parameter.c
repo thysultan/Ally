@@ -55,11 +55,7 @@ int main(int argc, char** argv){i64 rax=0;p64 pax=0;i08 eax=0;_argc=argc;_argv=a
 #if !defined(__clang__) || defined(__TINYC__)
 rax=ally_tail_finish(rax);
 #endif
-}}}rsp[0]=rax;}{{{pax=&ars[1];rax=*pax;i64 rbx=rax;p64 pbx=0;{i64 rsi=0;i64 rdi=2;p64 rbp=0;p64 rsp=arv+10;{{{{rax=any_to_dec(1,0);}rsp[0]=rax;}{{rax=any_to_dec(2,0);}rsp[1]=rax;}}}pbx=any_to_obj(rbx,1);rax=fun0_i(rdi,rsp,pbx);
-#if !defined(__clang__) || defined(__TINYC__)
-rax=ally_tail_finish(rax);
-#endif
-}}}rsp[1]=rax;}{{{pax=&ars[2];rax=*pax;i64 rbx=rax;p64 pbx=0;{i64 rsi=0;i64 rdi=0;p64 rbp=0;p64 rsp=arv+10;{{}}pbx=any_to_obj(rbx,1);rax=fun1_i(rdi,rsp,pbx);
+}}}rsp[0]=rax;}{{{i64 _il1[2]={0};{rax=any_to_dec(1,0);_il1[0]=rax;}{rax=any_to_dec(2,0);_il1[1]=rax;}p64 _iv1=arv;i64 _ia1[4];arv=_ia1;{{{{i64 rsi=0;i64 rdi=2;p64 rsp;p64 rbp=arr_lit_new(rdi,&rsp);len_to_set(rbp,rdi);{{{{pax=&_il1[0];rax=*pax;}rsp[0]=rax;}{{pax=&_il1[1];rax=*pax;}rsp[1]=rax;}}rax=mem_to_any(rbp);}goto _ie1;}}}}_ie1:;arv=_iv1;}}rsp[1]=rax;}{{{pax=&ars[2];rax=*pax;i64 rbx=rax;p64 pbx=0;{i64 rsi=0;i64 rdi=0;p64 rbp=0;p64 rsp=arv+10;{{}}pbx=any_to_obj(rbx,1);rax=fun1_i(rdi,rsp,pbx);
 #if !defined(__clang__) || defined(__TINYC__)
 rax=ally_tail_finish(rax);
 #endif

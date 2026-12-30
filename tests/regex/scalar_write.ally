@@ -1,0 +1,23 @@
+import sys as {console}
+
+fun mark n {
+	var r = #/abc/
+	r.mark = n
+	return r.mark
+}
+console.print(mark(3), mark(4))
+
+var r = #/xy/
+r.mark = 9
+console.print(r.mark, r.source, r.flags)
+
+var o = {a: 1}
+o.b = 2
+console.print(o.a, o.b)
+
+fun withTest n {
+	var p = #/a/
+	p.mark = n
+	console.print(p.mark, p.test('a'))
+}
+withTest(5)
