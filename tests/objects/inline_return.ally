@@ -1,0 +1,54 @@
+import sys as {console}
+
+fun obj_make int n {
+	return {x: n, y: n + 1}
+}
+
+int sum = 0
+for int i = 0, i < 5, i++ {
+	var o = obj_make(i)
+	sum += o.x + o.y
+}
+console.print(sum)
+
+console.print(obj_make(3).x, obj_make(3).y)
+console.print(obj_make(1).x + obj_make(2).x)
+var left = obj_make(3)
+var right = obj_make(4)
+console.print(left.x, right.x)
+console.print(obj_make(1) == obj_make(1))
+console.print(obj_make(1) === obj_make(1))
+
+var held = obj_make(4)
+held.x = 9
+console.print(held.x, held.y)
+
+fun keep int n {
+	return obj_make(n)
+}
+var kept = keep(2)
+console.print(kept.x, kept.y, kept == kept)
+
+int hits = 0
+fun tick {
+	hits += 1
+	return hits
+}
+var once = obj_make(tick())
+console.print(once.x, once.y, hits)
+
+fun rex_make {
+	return #/ret/
+}
+console.print(sizeof rex_make().source, rex_make() == rex_make())
+
+fun observed int n {
+	return {n: n}
+}
+console.print(observed(7))
+
+fun local_make int n {
+	var p = {x: n, y: n + 1}
+	return p.x + p.y
+}
+console.print(local_make(5))

@@ -44,7 +44,7 @@ The runtime interprets that bytecode with JavaScript-style backtracking and a st
 
 Keeping a non-escaping object or regex literal as one C slot per field, with no object allocated.
 
-The compiler does this when every use is a known-key field read or a local field write, the holder is never reassigned, and the object is never used as a value. A write of a new key adds a slot for that key. Identity, printing the object, returning it, storing it, a method call, or a dynamic key keeps a real object. A field value that names a key of the same literal also keeps a real object, because that name reads the object frame. A static object is the fallback when the object is observed but still cannot escape.
+The compiler does this when every use is a known-key field read or a local field write, the holder is never reassigned, and the object is never used as a value. A write of a new key adds a slot for that key. Identity, printing the object, storing it, a method call, or a dynamic key keeps a real object. A field value that names a key of the same literal also keeps a real object, because that name reads the object frame. A pure function that returns one fresh literal can be inlined, and each inlined call is then a use of that literal in the caller, so a caller that only reads fields can still scalar-replace it. Returning the object from a caller that is not inlined keeps a real object. A static object is the fallback when the object is observed but still cannot escape, including when two results of the same returned site are not live together.
 
 ## Generator
 
