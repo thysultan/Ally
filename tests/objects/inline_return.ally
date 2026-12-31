@@ -52,3 +52,25 @@ fun local_make int n {
 	return p.x + p.y
 }
 console.print(local_make(5))
+
+var keeper = null
+fun held_make int n {
+	keeper = {x: n, y: n + 1}
+	return keeper
+}
+console.print(held_make(6).x, held_make(6).y)
+console.print(keeper.x, keeper.y)
+
+fun local_held int n {
+	var p = {x: n, y: n + 1}
+	return p
+}
+console.print(local_held(8).x + local_held(8).y)
+
+fun assign_held int n {
+	return keeper = {x: n, y: n + 1}
+}
+console.print(assign_held(2).x, assign_held(2).y)
+
+console.print(held_make(1) === held_make(1))
+console.print(held_make(3))

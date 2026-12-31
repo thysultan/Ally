@@ -2307,34 +2307,117 @@ hot int dg_int_pair (i64 *out, const i64 *a, const i64 *b) {
 #endif
 }
 
-// Add whole-number deltas to contiguous fields at the predicted positions, falling back to dg_update when that path misses.
-hot int dg_update_int (i64 v, int n, const i64 *keys, const i64 *delta, const i64 *hint, dg_entry *cache) {
-	if (any_is_sub(v)) {
-		p64 obj = any_to_val(v, p64);
-		i64 shape = obj[0];
-		if ((shape & 1) && shape == cache[0].shape && cache[0].contiguous && cache[0].pos[0] == hint[0]) {
-			p64 base = mem_to_get(obj, p64) + hint[0];
-			i64 r[DG_MAX];
-			int ok = 1, k = 0;
-#if defined(POLY_AVX2)
-			for (; k + 4 <= n; k += 4) {
-				__m256i va = _mm256_loadu_si256((const __m256i *)(base + k));
-				__m256i vb = _mm256_loadu_si256((const __m256i *)(delta + k));
-				__m256i z = _mm256_add_epi64(va, vb);
-				__m256i ov = _mm256_and_si256(_mm256_xor_si256(va, z), _mm256_xor_si256(vb, z));
-				__m256i ex = _mm256_and_si256(_mm256_or_si256(va, vb), _mm256_set1_epi64x(0xFF));
-				_mm256_storeu_si256((__m256i *)(r + k), z);
-				ok &= _mm256_testz_si256(ex, ex) && !_mm256_movemask_pd(_mm256_castsi256_pd(ov));
+// The contiguous field base of v when its shape matches the grouped-update cache, otherwise null.
+hot p64 dg_pin_mem (i64 v, int n, const i64 *keys, const i64 *hint, dg_entry *cache) {
+	if (!any_is_sub(v) || n < 1 || n > DG_MAX || !hint) return 0;
+	p64 obj = any_to_val(v, p64);
+	p64 mem = mem_to_get(obj, p64);
+	if (!mem) return 0;
+	i64 shape = obj[0];
+	i64 local[DG_MAX];
+	const i64 *pos = local;
+	int contiguous = 0, found = 0;
+	if (shape & 1) {
+		for (int w = 0; w < DG_WAYS; w++) {
+			if (cache[w].shape == shape) {
+				pos = cache[w].pos;
+				contiguous = (int)cache[w].contiguous;
+				found = 1;
+				break;
 			}
-#endif
-			for (; k + 2 <= n; k += 2) ok &= dg_int_pair(r + k, base + k, delta + k);
-			if (k < n) ok &= dg_one(base[k], delta[k], &r[k]);
-			if (!ok) return 0;
-			for (k = 0; k + 2 <= n; k += 2) memcpy(base + k, r + k, 16);
-			if (k < n) base[k] = r[k];
-			return 1;
+			if (!cache[w].shape) break;
 		}
 	}
+	if (!found) {
+		if (!dg_learn(obj, mem, n, keys, hint, local)) return 0;
+		contiguous = 1;
+		for (int k = 1; k < n; k++) if (local[k] != local[0] + k) contiguous = 0;
+		if (shape & 1) {
+			int w = 0;
+			while (w < DG_WAYS - 1 && cache[w].shape) w++;
+			cache[w].shape = shape;
+			cache[w].contiguous = contiguous;
+			for (int k = 0; k < n; k++) cache[w].pos[k] = local[k];
+		}
+		pos = local;
+	}
+	if (!contiguous || pos[0] != hint[0]) return 0;
+	return mem + hint[0];
+}
+
+// Add whole-number deltas to a pinned contiguous field base. Writes nothing and returns 0 on failure.
+hot int dg_add_ints (p64 base, int n, const i64 *delta) {
+	if (!base || n < 1) return 0;
+	if (n == 4) {
+#if defined(POLY_AVX2)
+		__m256i va = _mm256_loadu_si256((const __m256i *)base);
+		__m256i vb = _mm256_loadu_si256((const __m256i *)delta);
+		__m256i z = _mm256_add_epi64(va, vb);
+		__m256i ov = _mm256_and_si256(_mm256_xor_si256(va, z), _mm256_xor_si256(vb, z));
+		__m256i ex = _mm256_and_si256(_mm256_or_si256(va, vb), _mm256_set1_epi64x(0xFF));
+		if (!_mm256_testz_si256(ex, ex) || _mm256_movemask_pd(_mm256_castsi256_pd(ov))) return 0;
+		_mm256_storeu_si256((__m256i *)base, z);
+		return 1;
+#elif defined(POLY_NEON)
+		uint64x2_t a0 = vld1q_u64((const uint64_t *)base), a1 = vld1q_u64((const uint64_t *)(base + 2));
+		uint64x2_t b0 = vld1q_u64((const uint64_t *)delta), b1 = vld1q_u64((const uint64_t *)(delta + 2));
+		uint64x2_t z0 = vaddq_u64(a0, b0), z1 = vaddq_u64(a1, b1);
+		uint64x2_t ov0 = vandq_u64(veorq_u64(a0, z0), veorq_u64(b0, z0));
+		uint64x2_t ov1 = vandq_u64(veorq_u64(a1, z1), veorq_u64(b1, z1));
+		uint64x2_t mask = vdupq_n_u64(0xFF);
+		uint64x2_t bad = vorrq_u64(vandq_u64(vorrq_u64(vorrq_u64(a0, a1), vorrq_u64(b0, b1)), mask),
+			vshrq_n_u64(vorrq_u64(ov0, ov1), 63));
+		if (vgetq_lane_u64(bad, 0) | vgetq_lane_u64(bad, 1)) return 0;
+		vst1q_u64((uint64_t *)base, z0); vst1q_u64((uint64_t *)(base + 2), z1);
+		return 1;
+#else
+		i64 r0, r1, r2, r3;
+		if (!dg_one(base[0], delta[0], &r0) || !dg_one(base[1], delta[1], &r1)
+				|| !dg_one(base[2], delta[2], &r2) || !dg_one(base[3], delta[3], &r3)) return 0;
+		base[0] = r0; base[1] = r1; base[2] = r2; base[3] = r3;
+		return 1;
+#endif
+	}
+	i64 r[DG_MAX];
+	int ok = 1, k = 0;
+#if defined(POLY_AVX2) || defined(POLY_NEON)
+	for (; k + 4 <= n; k += 4) {
+#if defined(POLY_AVX2)
+		__m256i va = _mm256_loadu_si256((const __m256i *)(base + k));
+		__m256i vb = _mm256_loadu_si256((const __m256i *)(delta + k));
+		__m256i z = _mm256_add_epi64(va, vb);
+		__m256i ov = _mm256_and_si256(_mm256_xor_si256(va, z), _mm256_xor_si256(vb, z));
+		__m256i ex = _mm256_and_si256(_mm256_or_si256(va, vb), _mm256_set1_epi64x(0xFF));
+		_mm256_storeu_si256((__m256i *)(r + k), z);
+		ok &= _mm256_testz_si256(ex, ex) && !_mm256_movemask_pd(_mm256_castsi256_pd(ov));
+#else
+		uint64x2_t a0 = vld1q_u64((const uint64_t *)(base + k)), a1 = vld1q_u64((const uint64_t *)(base + k + 2));
+		uint64x2_t b0 = vld1q_u64((const uint64_t *)(delta + k)), b1 = vld1q_u64((const uint64_t *)(delta + k + 2));
+		uint64x2_t z0 = vaddq_u64(a0, b0), z1 = vaddq_u64(a1, b1);
+		uint64x2_t ov0 = vandq_u64(veorq_u64(a0, z0), veorq_u64(b0, z0));
+		uint64x2_t ov1 = vandq_u64(veorq_u64(a1, z1), veorq_u64(b1, z1));
+		uint64x2_t ex0 = vandq_u64(vorrq_u64(a0, b0), vdupq_n_u64(0xFF));
+		uint64x2_t ex1 = vandq_u64(vorrq_u64(a1, b1), vdupq_n_u64(0xFF));
+		uint64x2_t bad0 = vorrq_u64(ex0, vshrq_n_u64(ov0, 63));
+		uint64x2_t bad1 = vorrq_u64(ex1, vshrq_n_u64(ov1, 63));
+		vst1q_u64((uint64_t *)(r + k), z0); vst1q_u64((uint64_t *)(r + k + 2), z1);
+		ok &= (vgetq_lane_u64(bad0, 0) | vgetq_lane_u64(bad0, 1)
+			| vgetq_lane_u64(bad1, 0) | vgetq_lane_u64(bad1, 1)) == 0;
+#endif
+	}
+#endif
+	for (; k + 2 <= n; k += 2) ok &= dg_int_pair(r + k, base + k, delta + k);
+	if (k < n) ok &= dg_one(base[k], delta[k], &r[k]);
+	if (!ok) return 0;
+	for (k = 0; k + 2 <= n; k += 2) memcpy(base + k, r + k, 16);
+	if (k < n) base[k] = r[k];
+	return 1;
+}
+
+// Add whole-number deltas to contiguous fields at the predicted positions, falling back to dg_update when that path misses.
+hot int dg_update_int (i64 v, int n, const i64 *keys, const i64 *delta, const i64 *hint, dg_entry *cache) {
+	p64 base = dg_pin_mem(v, n, keys, hint, cache);
+	if (base && dg_add_ints(base, n, delta)) return 1;
 	return dg_update(v, n, keys, delta, hint, cache);
 }
 
