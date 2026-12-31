@@ -41,4 +41,4 @@ int main(int argc, char** argv){i64 rax=0;p64 pax=0;i08 eax=0;_argc=argc;_argv=a
 #if !defined(__clang__) || defined(__TINYC__)
 rax=ally_tail_finish(rax);
 #endif
-}}i64 _br=rax;static i64 _bf2;static i64 _bp2=-1;i64 rbx;p64 pbx=0;if(call_kept(_br,_bf2,_bp2))rbx=_bf2;else{rbx=_br;pbx=any_to_obj(rbx,1);rax=str_to_any(_s2);static i64 rsi;p64 slt;rax=any_to_key(rax,rbx,&slt,pbx,&rsi,rsi,0);pax=slt;rbx=call_keep(rax,slt,_br,&_bf2,&_bp2);}{i64 _sv2=call_recv_get();call_recv_set(_br);i64 rsi=0;i64 rdi=0;p64 rbp=0;p64 rsp=arv+2;{{}}pbx=any_to_obj(rbx,1);rax=fun_to_get(pbx,x64)(rdi,rsp,pbx);call_recv_set(_sv2);}}}}}}while(0);ally_loop_drain();return 0;}
+}}i64 _br=rax;static i64 _bf1;static i64 _bp1=-1;i64 rbx;p64 pbx=0;if(call_kept(_br,_bf1,_bp1))rbx=_bf1;else{rbx=_br;pbx=any_to_obj(rbx,1);rax=str_to_any(_s2);static i64 rsi;p64 slt;rax=any_to_key(rax,rbx,&slt,pbx,&rsi,rsi,0);pax=slt;rbx=call_keep(rax,slt,_br,&_bf1,&_bp1);}{i64 _sv1=call_recv_get();call_recv_set(_br);i64 rsi=0;i64 rdi=0;p64 rbp=0;p64 rsp=arv+2;{{}}pbx=any_to_obj(rbx,1);rax=fun_to_get(pbx,x64)(rdi,rsp,pbx);call_recv_set(_sv1);}}}}}}while(0);ally_loop_drain();return 0;}

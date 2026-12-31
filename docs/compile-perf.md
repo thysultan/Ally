@@ -8,7 +8,8 @@ The remaining compile-time items from that list were applied after hashing lande
 
 ## Method
 
-- Wall time: one discarded launch, then the median of later `ally --emit` runs.
+- Later measurements time each `ally --emit` once.
+- The tables below were collected with one discarded launch, then the median of later `ally --emit` runs.
 - Tiny, `tests/perf/bench.ally`, `tests/example/example.ally`, and `tests/clbg/nbody.ally`: median of 21.
 - 40,000-line unique-name file: median of 5 after discard on 2026-12-30. The investigation used median of 3.
 - Synthetic unique-name files: `import sys as {console}` plus `dec aN = N + 1.5 * 2` for the scaling series, and `dec aN = N + 1` for the 20,000 unique-name file.

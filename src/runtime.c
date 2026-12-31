@@ -9571,12 +9571,10 @@ void call_recv_set (i64 v) { call_recv = v; }
 // Shared regex.test body: the receiver is the regex.
 static i64 rex_method_test (i64 arc, p64 arv, p64 are) {
 	(void)are;
-	if (arc < 1) return IS_NIL;
-	p64 rex = rex_data(call_recv);
-	if (!rex || !any_is_str(arv[0])) return IS_NIL;
-	i64 n;
-	s32 h = typ_units(arv[0], &n);
-	return var_to_any(rex_search(rex, h, n));
+	i64 pack[2];
+	pack[0] = call_recv;
+	pack[1] = arc >= 1 ? arv[0] : IS_NIL;
+	return typ_rex_test(arc >= 1 ? 2 : 1, pack);
 }
 
 // One function object shared by every regex.
@@ -9908,20 +9906,16 @@ static i64 typ_split (s32 h, i64 n, s32 k, i64 m, i64 limit, p64 out) {
 	return count;
 }
 
-static i64 typ_str_search_full (p64 rex, const u08 *h, i64 n);
+static i64 rex_search_full_at (p64 rex, const u08 *h, i64 n);
 
-// str.search(s, pattern): start index of the first match, or -1; g does not change the start
-i64 typ_str_search (i64 arc, p64 arv) {
-	if (arc < 2 || !any_is_str(arv[0])) return IS_NIL;
-	p64 rex = rex_data(arv[1]);
-	if (!rex) return IS_NIL;
-	i64 n;
-	s32 h = typ_units(arv[0], &n);
+// Start index of the first match, or -1. Literal and lookaround patterns take the same paths as str.search.
+static i64 rex_search_at (p64 rex, const u08 *h, i64 n) {
 	const RexInfo *r = (const RexInfo *)rex[9];
 	if (r->literal) {
-		i64 at = rex_lit_at(h, n, 0, NULL, (const i64 *)rex[4], r->minlen, r->p1, r->p2, (int)(rex[7] & REX_FLAG_I));
-		return any_to_dec(at, 0);
+		return rex_lit_at(h, n, 0, NULL, (const i64 *)rex[4], r->minlen, r->p1, r->p2, (int)(rex[7] & REX_FLAG_I));
 	}
+	if (r->anchored && r->deterministic && rex[6] == 0)
+		return rex_det_end((const i64 *)rex[4], r, rex[7], 0, h, n, 0) >= 0 ? 0 : -1;
 	i64 look_len = 0, suf_at = 0, suf_len = 0;
 	if (!rex[6] && rex_look_shape((const i64 *)rex[4], rex[5], &look_len, &suf_at, &suf_len)) {
 		int ascii = 1;
@@ -9930,7 +9924,7 @@ i64 typ_str_search (i64 arc, p64 arv) {
 			c32 ch = j < look_len ? (c32)look_code[6 + 2*j] : (c32)look_code[suf_at + 2*(j - look_len) + 1];
 			if (ch >= 128) ascii = 0;
 		}
-		if (!ascii) return typ_str_search_full(rex, h, n);
+		if (!ascii) return rex_search_full_at(rex, h, n);
 	}
 	if (!rex[6] && rex_look_shape((const i64 *)rex[4], rex[5], &look_len, &suf_at, &suf_len)) {
 		const i64 *code = (const i64 *)rex[4];
@@ -9964,13 +9958,13 @@ i64 typ_str_search (i64 arc, p64 arv) {
 			if (ok) { at = start; break; }
 			from = start + 1;
 		}
-		return any_to_dec(at, 0);
+		return at;
 	}
-	return typ_str_search_full(rex, h, n);
+	return rex_search_full_at(rex, h, n);
 }
 
 // Search that needs a match object. Kept out of line so a literal search stays small.
-static __attribute__((noinline)) i64 typ_str_search_full (p64 rex, const u08 *h, i64 n) {
+static __attribute__((noinline)) i64 rex_search_full_at (p64 rex, const u08 *h, i64 n) {
 	const RexInfo *r = (const RexInfo *)rex[9];
 	RexMatch m;
 	if (r->literal || r->nalt)
@@ -9979,7 +9973,27 @@ static __attribute__((noinline)) i64 typ_str_search_full (p64 rex, const u08 *h,
 		rex_open(&m, rex, h, n);
 	i64 at = rex_find_from(&m, 0) ? m.caps[0] : -1;
 	rex_finish(&m);
-	return any_to_dec(at, 0);
+	return at;
+}
+
+// str.search(s, pattern): start index of the first match, or -1; g does not change the start
+i64 typ_str_search (i64 arc, p64 arv) {
+	if (arc < 2 || !any_is_str(arv[0])) return IS_NIL;
+	p64 rex = rex_data(arv[1]);
+	if (!rex) return IS_NIL;
+	i64 n;
+	s32 h = typ_units(arv[0], &n);
+	return any_to_dec(rex_search_at(rex, h, n), 0);
+}
+
+// regex.test(subject): true or false, or null when the receiver is not a regex or the subject is not a string.
+i64 typ_rex_test (i64 arc, p64 arv) {
+	if (arc < 2 || !any_is_str(arv[1])) return IS_NIL;
+	p64 rex = rex_data(arv[0]);
+	if (!rex) return IS_NIL;
+	i64 n;
+	s32 h = typ_units(arv[1], &n);
+	return var_to_any(rex_search_at(rex, h, n) >= 0);
 }
 
 typedef struct {

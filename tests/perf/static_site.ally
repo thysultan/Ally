@@ -1,6 +1,6 @@
 // Static regex and object sites versus heap allocation.
 // Run with: npm run perf -- static_site
-// Each case warms up three times, then reports the best of three timed runs.
+// Each case runs once.
 import sys as {console}
 import performance as performance
 
@@ -8,16 +8,9 @@ str sample = 'alpha,beta,gamma,delta,epsilon'
 str hay = 'the quick brown fox jumps over the lazy dog'
 
 def measure (name, body) {
-	var result = null
-	for int w = 0, w < 3, w++ { result = body() }
-	dec best = 0
-	for int r = 0, r < 3, r++ {
-		dec start = performance.now()
-		result = body()
-		dec elapsed = performance.now() - start
-		if r == 0 || elapsed < best { best = elapsed }
-	}
-	console.print(name, best, 'ms', result)
+	dec start = performance.now()
+	var result = body()
+	console.print(name, performance.now() - start, 'ms', result)
 }
 
 measure('rex_source', () {

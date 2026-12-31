@@ -1,6 +1,6 @@
 // Runs property-access microbenchmarks in tests/props against Node. Each benchmark is a pair,
-// name.ally (or name_flt.ally / name_int.ally) and name.js, at the same problem size. Both run a few times;
-// the best wall time and its peak memory are reported. Ally's output is checked against its own reference,
+// name.ally (or name_flt.ally / name_int.ally) and name.js, at the same problem size. Each program runs once;
+// that wall time and its peak memory are reported. Ally's output is checked against its own reference,
 // name.out (written with --update), and compared with Node's.
 // Objects created in a timed loop are stored in a live binding, so Node has to allocate them.
 import {readFileSync, writeFileSync, readdirSync, existsSync} from 'node:fs'
@@ -14,7 +14,7 @@ const cache = join(here, '..', '..', 'builds', 'cache')
 const args = process.argv.slice(2)
 const update = args.includes('--update')
 const filter = args.find(arg => !arg.startsWith('--'))
-const RUNS = 3
+const RUNS = 1
 
 // wall time in ms and peak resident memory in MB, measured by /usr/bin/time -l (macOS)
 function measure (command, commandArgs) {
@@ -48,8 +48,6 @@ for (const entry of readdirSync(here).filter(name => name.endsWith('.ally')).sor
 		continue
 	}
 	const binary = build.stdout.trim()
-	// the first launch of a fresh binary pays the OS's executable checks, so it is not timed
-	spawnSync(binary, {timeout: 600000, maxBuffer: 1 << 28})
 	const a = best(binary, [])
 	const node = join(here, `${name.replace(/_(flt|int)$/, '')}.js`)
 	const n = best(process.execPath, [node])

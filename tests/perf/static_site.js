@@ -3,16 +3,9 @@ const sample = 'alpha,beta,gamma,delta,epsilon';
 const hay = 'the quick brown fox jumps over the lazy dog';
 
 function measure(name, body) {
-	let result = null;
-	for (let w = 0; w < 3; w++) result = body();
-	let best = 0;
-	for (let r = 0; r < 3; r++) {
-		const start = performance.now();
-		result = body();
-		const elapsed = performance.now() - start;
-		if (r === 0 || elapsed < best) best = elapsed;
-	}
-	console.log(name, best, 'ms', result);
+	const start = performance.now();
+	const result = body();
+	console.log(name, performance.now() - start, 'ms', result);
 }
 
 measure('rex_source', () => {

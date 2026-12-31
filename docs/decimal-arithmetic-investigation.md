@@ -4,7 +4,7 @@ Measured 2026-12-28 on Apple M1 Pro, macOS, Apple clang 21.0.0. Verdict binaries
 
 The result oracle is the current Ally runtime. GitHub `douglascrockford/DEC64` at master `9f1c9a797d4845463ad4ae7002741fba959b1b8b` is the implementation reference. When the two disagree, this note keeps the Ally result.
 
-A later decision reopened that result constraint. Ally now emits fused multiply-divide and multiply-add, and the fused printed results are accepted. The measurements below still describe the separate operations that this investigation timed.
+Ally packs the product before a following divide, add, or subtract. The measurements below describe those separate operations.
 
 The current compiler treats a function declaration as a constant call. A primitive or object name that is never reassigned is compiled as a constant: the primitive is inlined, and the object keeps its literal shape. The timed programs and their renamed copies used that compiler. The renamed copies kept the same bindings, so they took the same constant path.
 
@@ -59,7 +59,7 @@ A result-preserving cost that the samples actually show is the current one-step 
 
 The verdict wall times come from the uninstrumented `ally -O3 --lto` binaries.
 
-A sample of those binaries could not name pack, round, multiply, or divide, because the `-O3 --lto` build inlined them into the program. Timed probes were tried next. They kept the printed results, and they slowed nbody from about 4.2 s to about 11.2 s. Those probe shares were discarded. The probes were removed, and `etc/runtime.c` and `etc/runtime.h` were restored to the sources present before the probes.
+A sample of those binaries could not name pack, round, multiply, or divide, because the `-O3 --lto` build inlined them into the program. Timed probes were tried next. They kept the printed results, and they slowed nbody from about 4.2 s to about 11.2 s. Those probe shares were discarded. The probes were removed, and `src/runtime.c` and `src/runtime.h` were restored to the sources present before the probes.
 
 Exclusive shares below come from a measurement build of the same generated C and the restored runtime, compiled so the arithmetic functions stayed out of line. Each measurement binary printed the same text as the verdict binary. A 1 ms sample recorded the top of the stack. Pack is `num_pack128` and the other pack entries. Round is `dec_round128`, `dec_digits128`, `dec_recip_div`, and `ally_sqrt_pack`, including those calls made from multiply, divide, add, or square root. Multiply, divide, add, and square root count only the samples whose top frame is that operation. `dec_divlu` samples under square root count as square root. `dec_divlu` samples under divide count as divide. The add share is `num_add`, `any_to_add`, and `any_to_sub`. That add share is an upper bound on mixed-exponent add, because the sample does not split the equal-exponent return inside `num_add`.
 

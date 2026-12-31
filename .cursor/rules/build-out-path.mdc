@@ -9,4 +9,4 @@ alwaysApply: true
 
 - For any ad-hoc compile or run, pass `--out builds/cache/<name>` (or `--name` so the driver keeps the program under `builds/`).
 - Do not leave the executable beside the `.ally` file.
-- Example: `./ally --out builds/cache/nbody tests/clbg/nbody.ally`
+- Example: `./ally --out builds/cache/nbody tests/clbg/nbody_dec.ally`

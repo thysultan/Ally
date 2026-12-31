@@ -1,6 +1,6 @@
 import sys as {console}
 
-// fused multiply-divide and multiply-add round once, matching the DEC64 reference
+// multiply then divide, add, or subtract packs the product first and rounds each operation
 dec maxint = 36028797018963967
 console.print(maxint * maxint / maxint)
 console.print(maxint * maxint + -12980742146337068e17)

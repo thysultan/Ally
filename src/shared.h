@@ -244,14 +244,6 @@ int64_t dec_fold_norm (int64_t word);
 int64_t dec_fold_bin (int64_t op, int64_t a, int64_t b);
 /* Fold a comparison. Ops 10..15 are <, <=, >, >=, ==, !=. */
 int dec_fold_cmp (int64_t op, int64_t a, int64_t b);
-/* Fold a * b / c, rounding once. */
-int64_t dec_fold_mul_div (int64_t a, int64_t b, int64_t c);
-/* Fold a * b + c, rounding once. */
-int64_t dec_fold_mul_add (int64_t a, int64_t b, int64_t c);
-/* Fold a * b - c, rounding once. */
-int64_t dec_fold_mul_sub (int64_t a, int64_t b, int64_t c);
-/* Fold a - b * c, rounding once. */
-int64_t dec_fold_sub_mul (int64_t a, int64_t b, int64_t c);
 /* Unpack a finite word into coefficient and exponent. Returns 0 for nan. */
 int dec_fold_coef (int64_t word, int64_t *coef, int64_t *exp);
 /* JavaScript ToInt32. */

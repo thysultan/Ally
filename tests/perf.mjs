@@ -1,7 +1,7 @@
 // Builds and runs every tests/perf/*.ally benchmark against the sibling Node program.
 // Each program prints lines of `name <ms> ms result`; the timings are reported, Ally names and
 // results are checked against the sibling .out file, and Node results are compared with Ally.
-// An unfiltered run then runs the property-access suite in tests/props.
+// An unfiltered run also runs the CLBG suite in tests/clbg and the property-access suite in tests/props.
 import {readFileSync, readdirSync, existsSync} from 'node:fs'
 import {join, dirname, basename} from 'node:path'
 import {spawnSync} from 'node:child_process'
@@ -22,14 +22,16 @@ function parse (stdout) {
 }
 
 function runTimed (command, args) {
-	// the first launch of a fresh process pays startup checks, so it is not timed
-	spawnSync(command, args, {timeout: 120000})
 	const started = performance.now()
 	const run = spawnSync(command, args, {encoding: 'utf8', timeout: 120000})
 	return {wall: performance.now() - started, status: run.status, signal: run.signal, stdout: run.stdout, stderr: run.stderr}
 }
 
 let failed = false
+if (!filter) {
+	const clbg = spawnSync(process.execPath, [join(here, '..', 'clbg.mjs')], {stdio: 'inherit'})
+	if (clbg.status !== 0) failed = true
+}
 for (const entry of readdirSync(here).filter(name => name.endsWith('.ally')).sort()) {
 	const name = basename(entry, '.ally')
 	if (filter && name !== filter) continue

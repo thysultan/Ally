@@ -8,5 +8,8 @@
     "perf": "npm run build:native && node tests/perf.mjs",
     "clbg": "npm run build:native && node tests/clbg.mjs",
     "props": "npm run build:native && node tests/props.mjs"
+  },
+  "dependencies": {
+    "bigdecimal.js": "^1.7.2"
   }
 }

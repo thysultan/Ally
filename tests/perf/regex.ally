@@ -1,5 +1,5 @@
 // Regex benchmarks. Run with: npm run perf -- regex
-// Each case warms up three times, then reports the best of three timed runs.
+// Each case runs once.
 import sys as {console}
 import performance as performance
 
@@ -10,16 +10,9 @@ str backtrack = str.repeat('a', 12)
 str behind = str.repeat('x', 100) + '2026-12-28 echo'
 
 def measure (name, body) {
-	var result = null
-	for int w = 0, w < 3, w++ { result = body() }
-	dec best = 0
-	for int r = 0, r < 3, r++ {
-		dec start = performance.now()
-		result = body()
-		dec elapsed = performance.now() - start
-		if r == 0 || elapsed < best { best = elapsed }
-	}
-	console.print(name, best, 'ms', result)
+	dec start = performance.now()
+	var result = body()
+	console.print(name, performance.now() - start, 'ms', result)
 }
 
 measure('literal', () {

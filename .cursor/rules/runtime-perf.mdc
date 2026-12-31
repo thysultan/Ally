@@ -7,8 +7,10 @@ alwaysApply: true
 
 `docs/runtime-perf.md` is the current Ally-versus-Node performance record. Keep it matching the latest full run.
 
-- A full run is unfiltered `npm run clbg` plus unfiltered `npm run perf`. `npm run perf` also runs the property-access suite.
+- A full run is unfiltered `npm run perf`. That command runs CLBG, the microbenchmarks, and the property-access suite.
+- Time each program once. Do not discard a warmup launch, and do not take the best of several runs.
+- Inside a perf program, run each case once. Do not warm up a case or repeat its timed body.
 - After every full run, rewrite `docs/runtime-perf.md` from that run's printed tables. Update the date, machine, compiler, Node version, and Ally build flags.
-- Keep the same sections: CLBG, await, bench, regex, and property access. Use the runner's Ally ms, Node ms, Ally / Node ratio, and memory columns when the runner prints them.
+- Keep the same sections: CLBG, array_alloc, await, bench, regex, static_site, and property access. Use the runner's Ally ms, Node ms, Ally / Node ratio, and memory columns when the runner prints them.
 - A filtered run of one benchmark does not replace the file.
-- Example: after `npm run clbg` and `npm run perf` both succeed, replace the tables in `docs/runtime-perf.md` with the new numbers.
+- Example: after an unfiltered `npm run perf` succeeds, replace the tables in `docs/runtime-perf.md` with the new numbers.

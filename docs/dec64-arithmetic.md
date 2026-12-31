@@ -25,7 +25,7 @@ When two values share an exponent, they already count units of the same power of
 
 Then `1.25 + 0.50` is `175 × 10^-2`, which is `1.75`. The coefficients add as integers. The exponent stays `-2`. Rounding is needed only when the sum leaves the 56-bit coefficient range.
 
-Ally's add path checks that case first (`etc/runtime.h`, `num_add`):
+Ally's add path checks that case first (`src/runtime.h`, `num_add`):
 
 ```c
 hot i64 num_add (i64 a, i64 b, i64 sign) {
@@ -41,7 +41,7 @@ hot i64 num_add (i64 a, i64 b, i64 sign) {
 
 `(a ^ b) & 0xFF == 0` means the low exponent bytes match. The coefficients sit in the high bits, so masking off the exponent and adding the words adds the coefficients. Overflow of that 64-bit add is the same event as the coefficient leaving the 56-bit range.
 
-Comparison uses the same fact (`etc/runtime.h`, `num_cmp`):
+Comparison uses the same fact (`src/runtime.h`, `num_cmp`):
 
 ```c
 hot i64 num_cmp (i64 a, i64 b) {
@@ -54,7 +54,7 @@ Equal exponents compare as signed integers on the whole words. Loop counters, ar
 
 ## Exponent zero: integers stay integers
 
-Exponent `0` is the integer case of equal-exponent arithmetic. Multiply, exact divide, and remainder can run on the coefficients (`etc/runtime.h`, `any_to_mul`):
+Exponent `0` is the integer case of equal-exponent arithmetic. Multiply, exact divide, and remainder can run on the coefficients (`src/runtime.h`, `any_to_mul`):
 
 ```c
 if (((a | b) & 0xFF) == 0 && !__builtin_mul_overflow(a >> 8, b, &r)) return r;
@@ -77,21 +77,15 @@ Multiply of two fractions multiplies the coefficients, adds the exponents, then 
 
 The cheap path is same-scale integer work. The expensive path is different scales, powers of ten, and rounding.
 
-## Fused multiply-divide and multiply-add
+## Multiply then divide, add, or subtract
 
-A multiply whose product is used immediately by a divide, add, or subtract can keep that product unrounded and round once. The compiler emits that form for `(a * b) / c`, `a * b + c`, `a * b - c`, `a - b * c`, and for `+=` or `-=` when the right side is a multiply. The runtime calls are `any_mul_div`, `any_mul_add`, `any_mul_sub`, and `any_sub_mul`.
-
-Separate multiply, divide, and add stay on the paths above. Those operations already match the GitHub separate results, and a lone multiply, divide, or add stays on the faster separate path.
-
-The fused value can differ from the separately rounded value, because the product is not packed before the next operation. With `maxint` equal to `36028797018963967`:
+A multiply packs and rounds before a following divide, add, or subtract. `(a * b) / c`, `a * b + c`, `a * b - c`, `a - b * c`, and `+=` or `-=` of a multiply each round the product, then round the next operation. With `maxint` equal to `36028797018963967`:
 
 ```
 maxint * maxint / maxint
 ```
 
-prints `36028797018963967` when the product stays unrounded, and `36028797018963966` when the product is packed first. Both results use the same tie rule: nearest value, ties away from zero.
-
-The fused multiply-add keeps an exact 128-bit sum when the aligned product and addend fit. A sum outside that range uses the GitHub alignment path, which drops digits with a sticky remainder and then rounds once. A fused call whose operand is not a decimal number uses the separate operations.
+prints `36028797018963966`, the separately rounded result. Ties still round half away from zero.
 
 ## Why mixed fractional kernels stay on the slow path
 

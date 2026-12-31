@@ -19,7 +19,7 @@ execution: code
 - **Open blockers:** none.
 - **Execution profile:** characterization and measurement first. No production arithmetic change lands in this plan.
 - **Who finishes:** the investigation writes the verdict under `docs/`. Runtime sources stay unchanged unless a later plan is opened after a go.
-- **Later decision:** the result constraint was reopened after this plan. Fused multiply-divide and multiply-add are now emitted, and their printed results are accepted. This plan remains the record of the earlier result-preserving investigation.
+- **Later decision:** fused multiply-divide and multiply-add were adopted after this plan, then removed so multiply, divide, add, and subtract each round on their own. This plan remains the record of the earlier result-preserving investigation.
 
 ---
 

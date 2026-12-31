@@ -17,12 +17,6 @@ The cheap dec path that runs when two numbers already share an exponent.
 
 On that path, addition, subtraction, and comparison work on the coefficients as integers, because both values count units of the same power of ten. Unequal exponents first align by multiplying by a power of ten, and the result may need packing and rounding. Integer multiply, exact divide, and remainder are the exponent-zero case of the same idea.
 
-### Fused multiply
-
-A decimal multiply whose product stays unrounded until the following divide, add, or subtract.
-
-The expression rounds once, half away from zero. That value can differ from packing the product and then dividing or adding.
-
 ## Fiber
 
 A paused Ally call stack that `await` or `yield` can suspend and later resume on the same thread.

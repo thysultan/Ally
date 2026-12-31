@@ -811,22 +811,22 @@ typedef enum { RUNTIME_OBJECT, RUNTIME_LTO, RUNTIME_SHARED } RuntimeKind;
 #endif
 
 /* <root>/builds/cache/obj/runtime.o (or runtime.lto.o, or the shared library), compiled from
- * <root>/etc/runtime.c when missing or older than runtime.c, runtime.h, or runtime-regex.h.
+ * <root>/src/runtime.c when missing or older than runtime.c, runtime.h, or runtime-regex.h.
  * The LTO object is cc -O2 -flto; the others are cc -O2.
  * Builds run in parallel, so it is compiled under a private name and renamed into place. */
 static char *runtime_object (const char *root, const char *cache, RuntimeKind kind) {
-	char *etc = cat(root, "/etc");
-	char *source = cat(etc, "/runtime.c");
+	char *src = cat(root, "/src");
+	char *source = cat(src, "/runtime.c");
 	const char *name = kind == RUNTIME_LTO ? "runtime.lto.o" : kind == RUNTIME_SHARED ? SHARED_RUNTIME : "runtime.o";
 	char *object = cat(cache, cat("/obj/", name));
 	time_t built = modified(object);
-	if (built > modified(source) && built > modified(cat(etc, "/runtime.h")) && built > modified(cat(etc, "/runtime-regex.h"))) return object;
+	if (built > modified(source) && built > modified(cat(src, "/runtime.h")) && built > modified(cat(src, "/runtime-regex.h"))) return object;
 
 	mkdir_p(cat(cache, "/obj"));
 	char pid[32];
 	snprintf(pid, sizeof pid, ".%ld", (long)getpid());
 	char *temporary = cat(object, pid);
-	char *argv[20] = {"cc", cat("-I", etc), "-O2", "-w", "-Wno-everything",
+	char *argv[20] = {"cc", cat("-I", src), "-O2", "-w", "-Wno-everything",
 		source, "-o", temporary};
 	size_t at = 8;
 	if (kind == RUNTIME_SHARED) {
@@ -983,7 +983,7 @@ static char *build_key (Text *code, char **argv, const char *root, const char *r
 		hash = hash_string(hash, argv[i]);
 		hash = hash_string(hash, " ");
 	}
-	const char *inputs[] = {runtime, cat(root, "/etc/runtime.h"), cat(root, "/etc/runtime-noinline.h"), cat(root, "/etc/runtime-inline.h")};
+	const char *inputs[] = {runtime, cat(root, "/src/runtime.h"), cat(root, "/src/runtime-noinline.h"), cat(root, "/src/runtime-inline.h")};
 	for (size_t i = 0; i < sizeof inputs / sizeof *inputs; i++) {
 		char stamp[64];
 		snprintf(stamp, sizeof stamp, ":%lld", (long long)modified(inputs[i]));
@@ -1025,7 +1025,7 @@ static int build_program (const char *file, const char *name, const char *out, c
 	char *source = cat(cache, cat("/", cat(stem, ".c")));
 	char *executable = out ? out : cat(user, cat("/", stem));
 	char *key_path = cat(cache, cat("/", cat(stem, ".key")));
-	char *include = cat("-I", cat(root, "/etc"));
+	char *include = cat("-I", cat(root, "/src"));
 
 	mkdir_p(cache);
 	mkdir_p(user);

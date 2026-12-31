@@ -1,7 +1,7 @@
 /* Compile-time regular-expression pattern compiler. Emits bytecode for the runtime interpreter.
    The helper is compile-safe: it returns an error string instead of throwing, and it allocates
    with malloc rather than the Ally GC heap. */
-#include "../etc/runtime.h"
+#include "runtime.h"
 
 #include <stdlib.h>
 #include <string.h>

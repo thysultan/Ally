@@ -272,7 +272,7 @@ static Text *compile_destruct (int64_t value, Node *child, Node *frame, int64_t 
 static Text *compile_destruct_iterator (int64_t value, Node *child, int64_t stack);
 /* Bind one destructuring entry, including a rest name. */
 static Text *compile_destruct_dispatch (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
-/* Compile an operator expression, taking a typed or fused path when it fits. */
+/* Compile an operator expression, taking a typed path when it fits. */
 static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
 /* Finish an operator: compile a remaining operand or property key when needed, then apply it. */
 static Text *compile_operator_epilogue (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
@@ -469,6 +469,8 @@ static Node *known_callee (Node *callee);
 static int call_ready (Node *id);
 /* Whether a method read on this receiver still holds the function from its object literal. */
 static int method_fixed (Node *recv, Node *key);
+/* Whether a `.test` call can skip the property lookup and call the regex matcher. */
+static int rex_test_direct (Node *recv, Node *key, Node *args);
 /* Fold a constant expression to C text, or NULL when it is not constant. */
 static Text *prim_fold (Node *n);
 /* The field index of a key on an object of known shape, or -1. */
@@ -4797,6 +4799,24 @@ static int lf_element_ok (Node *n, Node *frame) {
 	return lf_var(a, frame, 1) >= 0 && (lf_int_ok(i, frame) || lf_value_ok(i, frame));
 }
 
+/* a proven regex.test call, with receiver and argument list, or 0 */
+static int lf_rex_test_of (Node *n, Node **recv, Node **args) {
+	if (recv) *recv = NULL;
+	if (args) *args = NULL;
+	if (!n || n->token != token_expression || n->value != token_operator || n->props != token_expression
+			|| n->child_kind != CHILD_NODES || !n->child.nodes || !n->child.nodes->length) return 0;
+	Node *callee = n->child.nodes->items[0];
+	if (!callee || callee->token != token_expression || callee->value != token_operator
+			|| callee->props != token_properties || !callee->child.nodes || callee->child.nodes->length != 2) return 0;
+	Node *base = callee->child.nodes->items[0];
+	Node *key = callee->child.nodes->items[1];
+	Node *arglist = n->child.nodes->length > 1 ? n->child.nodes->items[1] : NULL;
+	if (!rex_test_direct(base, key, arglist)) return 0;
+	if (recv) *recv = base;
+	if (args) *args = arglist;
+	return 1;
+}
+
 /* a direct type-method call, with its argument list, or NULL */
 static Node *lf_method_of (Node *n, Node **args) {
 	if (args) *args = NULL;
@@ -4842,6 +4862,16 @@ static int lf_value_ok (Node *n, Node *frame) {
 			if (method_args && method_args->child.nodes) {
 				for (size_t i = 0; i < method_args->child.nodes->length; i++)
 					if (!lf_value_ok(method_args->child.nodes->items[i], frame)) return 0;
+			}
+			return 1;
+		}
+		Node *test_recv = NULL, *test_args = NULL;
+		if (lf_rex_test_of(n, &test_recv, &test_args)) {
+			Node *base = bind_unwrap(test_recv);
+			if (!(base && base->token == token_literal && base->value == token_regex) && !lf_value_ok(test_recv, frame)) return 0;
+			if (test_args && test_args->child.nodes) {
+				for (size_t i = 0; i < test_args->child.nodes->length; i++)
+					if (!lf_value_ok(test_args->child.nodes->items[i], frame)) return 0;
 			}
 			return 1;
 		}
@@ -5006,11 +5036,6 @@ static Text *lf_int (Node *n, Node *frame);
 static Text *lf_value (Node *n, Node *frame);
 /* A decimal value expression in the number copy of a fast loop. */
 static Text *lf_num_value (Node *n, Node *frame);
-/* Fuse a multiply with a following add, subtract or divide, or NULL. */
-static Text *lf_fused (Node *n, Node *frame, int numeric);
-/* Fuse a compound add or subtract of a product into a place, or NULL. */
-static Text *lf_fused_assign (Text *place, int64_t op, Node *rhs, Node *frame, int numeric);
-
 /* element i of array k, where i names a C local */
 static void put_lf_at (Buf *buf, int k, const char *i) {
 	put(buf, "(__builtin_expect((u64)");
@@ -5065,34 +5090,6 @@ static Text *lf_call (const char *function, Text *a, Text *b) {
 	put_text(&buf, b);
 	put(&buf, ")");
 	return finish(&buf);
-}
-
-/* Emit a three-argument runtime call. */
-static Text *lf_call3 (const char *function, Text *a, Text *b, Text *c) {
-	Buf buf = buf_new();
-	put(&buf, function);
-	put(&buf, "(");
-	put_text(&buf, a);
-	put(&buf, ",");
-	put_text(&buf, b);
-	put(&buf, ",");
-	put_text(&buf, c);
-	put(&buf, ")");
-	return finish(&buf);
-}
-
-/* Drop expression wrappers that only hold one child. */
-static Node *lf_arith (Node *n) {
-	while (n && n->token == token_expression && n->value != token_operator && n->child_kind == CHILD_NODES
-			&& n->child.nodes && n->child.nodes->length == 1) n = n->child.nodes->items[0];
-	return n;
-}
-
-/* Whether a node, after unwrapping, is a binary operator of this kind. */
-static int lf_arith_op (Node *n, int64_t op) {
-	n = lf_arith(n);
-	return n && n->token == token_expression && n->value == token_operator && n->props == op
-		&& n->child_kind == CHILD_NODES && n->child.nodes && n->child.nodes->length == 2;
 }
 
 /* The memo arity of a pure function: 1 or 2, or 0 when it is not memoized. */
@@ -5332,6 +5329,44 @@ static Text *lf_value (Node *n, Node *frame) {
 			return finish(&buf);
 		}
 		Node *method_args = NULL;
+		Node *test_recv = NULL, *test_args = NULL;
+		if (lf_rex_test_of(n, &test_recv, &test_args)) {
+			int64_t argc = test_args && test_args->child.nodes ? (int64_t)test_args->child.nodes->length : 0;
+			int64_t t = lf_tmp++;
+			Buf buf = buf_new();
+			put(&buf, "({i64 _lt");
+			put_i64(&buf, t);
+			put(&buf, "[2];{");
+			Node *base = bind_unwrap(test_recv);
+			if (base && base->token == token_literal && base->value == token_regex) {
+				put_text(&buf, compile_literal_regex(base));
+			} else {
+				put(&buf, "rax=");
+				put_text(&buf, lf_value(test_recv, frame));
+				put(&buf, ";");
+			}
+			put(&buf, "_lt");
+			put_i64(&buf, t);
+			put(&buf, "[0]=rax;}");
+			if (argc >= 1) {
+				put(&buf, "_lt");
+				put_i64(&buf, t);
+				put(&buf, "[1]=");
+				put_text(&buf, lf_value(test_args->child.nodes->items[0], frame));
+				put(&buf, ";");
+				for (int64_t i = 1; i < argc; i++) {
+					put(&buf, "(void)(");
+					put_text(&buf, lf_value(test_args->child.nodes->items[i], frame));
+					put(&buf, ");");
+				}
+				put(&buf, "typ_rex_test(2,_lt");
+			} else {
+				put(&buf, "typ_rex_test(1,_lt");
+			}
+			put_i64(&buf, t);
+			put(&buf, ");})");
+			return finish(&buf);
+		}
 		Node *method = lf_method_of(n, &method_args);
 		if (method) {
 			int64_t argc = method_args && method_args->child.nodes ? (int64_t)method_args->child.nodes->length : 0;
@@ -5367,8 +5402,6 @@ static Text *lf_value (Node *n, Node *frame) {
 		return lf_call("any_to_len", text_ascii("0"), lf_value(arg, frame));
 	}
 	if (int_cast(n)) return lf_call("any_to_cast", lf_value(rhs, frame), text_ascii("9"));
-	Text *fused = lf_fused(n, frame, 0);
-	if (fused) return fused;
 	return lf_call(lf_operator(n->props), lf_value(lhs, frame), lf_value(rhs, frame));
 }
 
@@ -5556,9 +5589,7 @@ static Text *lf_raw_write (Buf *buf, int k, const char *i, const char *x, Node *
 			put_lf_at(&at, k, i);
 			Text *place = finish(&at);
 			Node *rhs = nodes_get(n->child.nodes, 1);
-			Text *fused = (n->props == token_assignment_addition || n->props == token_assignment_subtract)
-				? lf_fused_assign(place, n->props, rhs, frame, 0) : NULL;
-			put_text(buf, fused ? fused : lf_call(lf_compound(n->props), place, lf_value(rhs, frame)));
+			put_text(buf, lf_call(lf_compound(n->props), place, lf_value(rhs, frame)));
 		}
 		put(buf, ";_lz=any_to_exo(");
 		put(buf, x);
@@ -5658,9 +5689,7 @@ static Text *lf_statement (Node *n, Node *frame) {
 		if (plain) put_text(&buf, lf_value(rhs, frame));
 		else {
 			Text *place = scar_slot(s, f);
-			Text *fused = (n->props == token_assignment_addition || n->props == token_assignment_subtract)
-				? lf_fused_assign(place, n->props, rhs, frame, 0) : NULL;
-			put_text(&buf, fused ? fused : lf_call(lf_compound(n->props), place, lf_value(rhs, frame)));
+			put_text(&buf, lf_call(lf_compound(n->props), place, lf_value(rhs, frame)));
 		}
 		put(&buf, ";");
 		emit_sink = emit_saved;
@@ -5677,9 +5706,7 @@ static Text *lf_statement (Node *n, Node *frame) {
 		} else if (n->props == token_assignment_addition && str_acc_ok(lhs)) {
 			put_text(&buf, lf_call("any_to_add_owned", var, lf_value(rhs, frame)));
 		} else {
-			Text *fused = (n->props == token_assignment_addition || n->props == token_assignment_subtract)
-				? lf_fused_assign(var, n->props, rhs, frame, 0) : NULL;
-			put_text(&buf, fused ? fused : lf_call(lf_compound(n->props), var, lf_value(rhs, frame)));
+			put_text(&buf, lf_call(lf_compound(n->props), var, lf_value(rhs, frame)));
 		}
 		put(&buf, ";");
 		emit_sink = emit_saved;
@@ -5712,9 +5739,7 @@ static Text *lf_statement (Node *n, Node *frame) {
 		put(&buf, "=");
 		if (plain) put_text(&buf, lf_value(rhs, frame));
 		else {
-			Text *fused = (n->props == token_assignment_addition || n->props == token_assignment_subtract)
-				? lf_fused_assign(lf_value(lhs, frame), n->props, rhs, frame, 0) : NULL;
-			put_text(&buf, fused ? fused : lf_call(lf_compound(n->props), lf_value(lhs, frame), lf_value(rhs, frame)));
+			put_text(&buf, lf_call(lf_compound(n->props), lf_value(lhs, frame), lf_value(rhs, frame)));
 		}
 		int at = shape_index(nodes_get(lhs->child.nodes, 0), flt_field_key(lhs)->child.str);
 		if (at >= 0) {
@@ -5789,9 +5814,7 @@ static Text *lf_statement (Node *n, Node *frame) {
 		Buf at = buf_new();
 		put_lf_at(&at, k, i);
 		Text *place = finish(&at);
-		Text *fused = (n->props == token_assignment_addition || n->props == token_assignment_subtract)
-			? lf_fused_assign(place, n->props, rhs, frame, 0) : NULL;
-		put_text(&buf, fused ? fused : lf_call(lf_compound(n->props), place, lf_value(rhs, frame)));
+		put_text(&buf, lf_call(lf_compound(n->props), place, lf_value(rhs, frame)));
 	}
 	int64_t site = lf_site++;
 	put(&buf, ";if(__builtin_expect((u64)");
@@ -6324,8 +6347,6 @@ static Text *lf_num_value (Node *n, Node *frame) {
 		put(&buf, ";((i08)_nb!=-128)?num_add(_na,_nb,-1):any_to_sub(_na,_nb);})");
 		return finish(&buf);
 	}
-	Text *fused_num = lf_fused(n, frame, 1);
-	if (fused_num) return fused_num;
 	if (n->props == token_addition || n->props == token_subtract) {
 		Buf buf = buf_new();
 		put(&buf, "({i64 _na=");
@@ -6340,45 +6361,6 @@ static Text *lf_num_value (Node *n, Node *frame) {
 	if (n->props == token_multiply) return lf_call("any_to_mul", lf_num_value(lhs, frame), lf_num_value(rhs, frame));
 	if (n->props == token_division) return lf_call("any_to_div", lf_num_value(lhs, frame), lf_num_value(rhs, frame));
 	return lf_call("any_to_mod", lf_num_value(lhs, frame), lf_num_value(rhs, frame));
-}
-
-/* Fuse a multiply with a following add, subtract or divide, or NULL. */
-static Text *lf_fused (Node *n, Node *frame, int numeric) {
-	if (!n || n->child_kind != CHILD_NODES || !n->child.nodes || n->child.nodes->length != 2) return NULL;
-	Node *lhs = lf_arith(n->child.nodes->items[0]), *rhs = lf_arith(n->child.nodes->items[1]);
-	if (!lhs || !rhs) return NULL;
-	if (n->props == token_division && lf_arith_op(lhs, token_multiply)) {
-		Node *m = lf_arith(lhs);
-		return lf_call3("any_mul_div",
-			numeric ? lf_num_value(m->child.nodes->items[0], frame) : lf_value(m->child.nodes->items[0], frame),
-			numeric ? lf_num_value(m->child.nodes->items[1], frame) : lf_value(m->child.nodes->items[1], frame),
-			numeric ? lf_num_value(rhs, frame) : lf_value(rhs, frame));
-	}
-	if (n->props == token_addition || n->props == token_subtract) {
-		Node *mul = NULL, *other = NULL;
-		int mul_left = 0;
-		if (lf_arith_op(lhs, token_multiply)) { mul = lf_arith(lhs); other = rhs; mul_left = 1; }
-		else if (lf_arith_op(rhs, token_multiply)) { mul = lf_arith(rhs); other = lhs; }
-		if (!mul) return NULL;
-		Text *a = numeric ? lf_num_value(mul->child.nodes->items[0], frame) : lf_value(mul->child.nodes->items[0], frame);
-		Text *b = numeric ? lf_num_value(mul->child.nodes->items[1], frame) : lf_value(mul->child.nodes->items[1], frame);
-		Text *c = numeric ? lf_num_value(other, frame) : lf_value(other, frame);
-		if (n->props == token_addition) return lf_call3("any_mul_add", a, b, c);
-		if (mul_left) return lf_call3("any_mul_sub", a, b, c);
-		return lf_call3("any_sub_mul", c, a, b);
-	}
-	return NULL;
-}
-
-/* Fuse a compound add or subtract of a product into a place, or NULL. */
-static Text *lf_fused_assign (Text *place, int64_t op, Node *rhs, Node *frame, int numeric) {
-	if (!lf_arith_op(rhs, token_multiply)) return NULL;
-	Node *m = lf_arith(rhs);
-	Text *a = numeric ? lf_num_value(m->child.nodes->items[0], frame) : lf_value(m->child.nodes->items[0], frame);
-	Text *b = numeric ? lf_num_value(m->child.nodes->items[1], frame) : lf_value(m->child.nodes->items[1], frame);
-	if (op == token_assignment_addition) return lf_call3("any_mul_add", a, b, place);
-	if (op == token_assignment_subtract) return lf_call3("any_sub_mul", place, a, b);
-	return NULL;
 }
 
 /* A condition in the number copy of a fast loop. */
@@ -6453,16 +6435,12 @@ static Text *lf_num_statement (Node *n, Node *frame) {
 	else if (n->props == token_assignment_addition && str_acc_ok(lhs)) {
 		put_text(&buf, lf_call("any_to_add_owned", lf_local(lhs, frame, 2), lf_num_value(rhs, frame)));
 	} else if (n->props == token_assignment_addition || n->props == token_assignment_subtract) {
-		Text *fused = lf_fused_assign(lf_local(lhs, frame, 2), n->props, rhs, frame, 1);
-		if (fused) put_text(&buf, fused);
-		else {
-			put(&buf, "({i64 _na=");
-			put_text(&buf, lf_local(lhs, frame, 2));
-			put(&buf, ",_nb=");
-			put_text(&buf, lf_num_value(rhs, frame));
-			put(&buf, ";((i08)_na!=-128&&(i08)_nb!=-128)?num_add(_na,_nb,");
-			put(&buf, n->props == token_assignment_addition ? "1):any_to_add(_na,_nb);})" : "-1):any_to_sub(_na,_nb);})");
-		}
+		put(&buf, "({i64 _na=");
+		put_text(&buf, lf_local(lhs, frame, 2));
+		put(&buf, ",_nb=");
+		put_text(&buf, lf_num_value(rhs, frame));
+		put(&buf, ";((i08)_na!=-128&&(i08)_nb!=-128)?num_add(_na,_nb,");
+		put(&buf, n->props == token_assignment_addition ? "1):any_to_add(_na,_nb);})" : "-1):any_to_sub(_na,_nb);})");
 	} else if (n->props == token_assignment_multiply) put_text(&buf, lf_call("any_to_mul", lf_local(lhs, frame, 2), lf_num_value(rhs, frame)));
 	else if (n->props == token_assignment_division) put_text(&buf, lf_call("any_to_div", lf_local(lhs, frame, 2), lf_num_value(rhs, frame)));
 	else put_text(&buf, lf_call("any_to_mod", lf_local(lhs, frame, 2), lf_num_value(rhs, frame)));
@@ -8527,6 +8505,76 @@ static int method_fixed (Node *recv, Node *key) {
 	return lit_prop_value(init, key->child.str) != NULL;
 }
 
+/* Whether args is a plain argument list, including an empty one. */
+static int rex_test_args_ok (Node *args) {
+	if (!args) return 1;
+	if (args->child_kind != CHILD_NODES || !args->child.nodes) return 1;
+	for (size_t i = 0; i < args->child.nodes->length; i++) {
+		Node *a = args->child.nodes->items[i];
+		if (!a || a->props == token_iterable) return 0;
+	}
+	return 1;
+}
+
+/* Whether this receiver is a regex whose `test` method cannot have been replaced. */
+static int rex_test_recv (Node *recv) {
+	recv = bind_unwrap(recv);
+	if (!recv) return 0;
+	/* A regex literal used only at this call is never held, so `test` cannot be written. */
+	if (recv->token == token_literal && recv->value == token_regex) return 1;
+	if (recv->token != token_identifier) return 0;
+	int b = bind_of(recv, 0);
+	if (b < 0 || !bind_fixed(b) || bind_escape[b] || prop_written(b, text_ascii("test"))) return 0;
+	Node *init = bind_unwrap(bind_hold[b]);
+	if (init && init->token == token_identifier) {
+		int src = bind_of(init, 0);
+		if (src < 0 || !bind_fixed(src) || bind_escape[src] || prop_written(src, text_ascii("test"))) return 0;
+		init = bind_unwrap(bind_hold[src]);
+	}
+	return init && init->token == token_literal && init->value == token_regex;
+}
+
+/* Whether a `.test` call can skip the property lookup and call the regex matcher. */
+static int rex_test_direct (Node *recv, Node *key, Node *args) {
+	if (!key || key->token != token_identifier || !key->child.str || !text_eq(key->child.str, "test")) return 0;
+	if (!rex_test_args_ok(args)) return 0;
+	return rex_test_recv(recv);
+}
+
+/* Compile a proven regex.test as a direct matcher call, with no property lookup. */
+static Text *compile_rex_test (Node *recv, Node *args, Node *frame, int64_t stack, int64_t index) {
+	int64_t k = call_tmp++;
+	int64_t argc = (args && args->child_kind == CHILD_NODES && args->child.nodes) ? (int64_t)args->child.nodes->length : 0;
+	Buf buf = buf_new();
+	put(&buf, "{i64 _rt");
+	put_i64(&buf, k);
+	put(&buf, "[2];{");
+	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(0, recv, frame, stack, index);emit_sink=emit_inner;}
+	put(&buf, "_rt");
+	put_i64(&buf, k);
+	put(&buf, "[0]=rax;}");
+	if (argc >= 1) {
+		put(&buf, "{");
+		{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(0, method_arg_node(args, 0), frame, stack, index);emit_sink=emit_inner;}
+		put(&buf, "_rt");
+		put_i64(&buf, k);
+		put(&buf, "[1]=rax;}");
+		for (int64_t i = 1; i < argc; i++) {
+			put(&buf, "{");
+			{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(0, method_arg_node(args, (size_t)i), frame, stack, index);emit_sink=emit_inner;}
+			put(&buf, "}");
+		}
+		put(&buf, "rax=typ_rex_test(2,_rt");
+		put_i64(&buf, k);
+		put(&buf, ");}");
+	} else {
+		put(&buf, "rax=typ_rex_test(1,_rt");
+		put_i64(&buf, k);
+		put(&buf, ");}");
+	}
+	return finish(&buf);
+}
+
 #define FLOW_SLOTS 4096
 static Node *flow_now[FLOW_SLOTS];
 static unsigned char flow_dirty[FLOW_SLOTS];
@@ -10559,25 +10607,6 @@ static int const_dec (Node *n, int64_t *word) {
 		return 1;
 	}
 	if (n->child.nodes->length != 2) return 0;
-	Node *left = lf_arith(n->child.nodes->items[0]), *right = lf_arith(n->child.nodes->items[1]);
-	if (n->props == token_division && lf_arith_op(left, token_multiply)) {
-		Node *m = lf_arith(left);
-		int64_t a, b, c;
-		if (!const_dec(m->child.nodes->items[0], &a) || !const_dec(m->child.nodes->items[1], &b) || !const_dec(right, &c)) return 0;
-		*word = dec_fold_mul_div(a, b, c);
-		return 1;
-	}
-	if ((n->props == token_addition || n->props == token_subtract) && (lf_arith_op(left, token_multiply) || lf_arith_op(right, token_multiply))) {
-		int mul_left = lf_arith_op(left, token_multiply);
-		Node *m = lf_arith(mul_left ? left : right);
-		Node *other = mul_left ? right : left;
-		int64_t a, b, c;
-		if (!const_dec(m->child.nodes->items[0], &a) || !const_dec(m->child.nodes->items[1], &b) || !const_dec(other, &c)) return 0;
-		if (n->props == token_addition) *word = dec_fold_mul_add(a, b, c);
-		else if (mul_left) *word = dec_fold_mul_sub(a, b, c);
-		else *word = dec_fold_sub_mul(c, a, b);
-		return 1;
-	}
 	int64_t code = dec_fold_code(n->props), a, b;
 	if (!code || code >= 10) return 0;
 	if (!const_dec(n->child.nodes->items[0], &a) || !const_dec(n->child.nodes->items[1], &b)) return 0;
@@ -10675,23 +10704,6 @@ static Text *prim_fold_in (Node *n) {
 			return finish(&buf);
 		}
 		if (op && n->child.nodes->length == 2) {
-			Node *left = lf_arith(n->child.nodes->items[0]), *right = lf_arith(n->child.nodes->items[1]);
-			if (n->props == token_division && lf_arith_op(left, token_multiply)) {
-				Node *m = lf_arith(left);
-				Text *a = prim_fold_in(m->child.nodes->items[0]), *b = prim_fold_in(m->child.nodes->items[1]), *c = prim_fold_in(right);
-				if (!a || !b || !c) return NULL;
-				return lf_call3("any_mul_div", a, b, c);
-			}
-			if ((n->props == token_addition || n->props == token_subtract) && (lf_arith_op(left, token_multiply) || lf_arith_op(right, token_multiply))) {
-				int mul_left = lf_arith_op(left, token_multiply);
-				Node *m = lf_arith(mul_left ? left : right);
-				Node *other = mul_left ? right : left;
-				Text *a = prim_fold_in(m->child.nodes->items[0]), *b = prim_fold_in(m->child.nodes->items[1]), *c = prim_fold_in(other);
-				if (!a || !b || !c) return NULL;
-				if (n->props == token_addition) return lf_call3("any_mul_add", a, b, c);
-				if (mul_left) return lf_call3("any_mul_sub", a, b, c);
-				return lf_call3("any_sub_mul", c, a, b);
-			}
 			Text *a = prim_fold_in(n->child.nodes->items[0]), *b = prim_fold_in(n->child.nodes->items[1]);
 			if (!a || !b) return NULL;
 			Buf buf = buf_new();
@@ -11379,7 +11391,7 @@ static Text *direct_arg (int64_t value, Node *arg, int64_t kind, Node *frame, in
 	return finish(&buf);
 }
 
-/* Compile an operator expression, taking a typed or fused path when it fits. */
+/* Compile an operator expression, taking a typed path when it fits. */
 static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf *emit_saved = emit_sink;
 	emit_sink = NULL;
@@ -11829,6 +11841,9 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 			return emit_leave(emit_saved, compile_stable_call(lhs, rhs, stable, frame, stack, index));
 		}
 	}
+	if (named && rex_test_direct(lhs->child.nodes->items[0], named, rhs)) {
+		return emit_leave(emit_saved, compile_rex_test(lhs->child.nodes->items[0], rhs, frame, stack, index));
+	}
 	if (named) {
 		Node *recv = lhs->child.nodes->items[0];
 		int fixed = (recv && recv->token == token_identifier && recv->frozen) || method_fixed(recv, named);
@@ -11885,68 +11900,6 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 		put(&buf, ");}}");
 		return emit_leave(emit_saved, finish(&buf));
 	}
-	if (lhs && rhs && (value == token_addition || value == token_subtract || value == token_division)
-			&& !is_flt_expr(lhs) && !is_flt_expr(rhs)) {
-		Node *left = lf_arith(lhs), *right = lf_arith(rhs);
-		int64_t t = call_tmp++;
-		if (value == token_division && lf_arith_op(left, token_multiply)) {
-			Node *m = lf_arith(left);
-			Buf fused = buf_new();
-			put(&fused, "{");
-			{Buf *emit_inner=emit_sink;emit_sink=&fused;compile_dispatch(0, m->child.nodes->items[0], frame, stack, index);emit_sink=emit_inner;}
-			put(&fused, "i64 _fa");
-			put_i64(&fused, t);
-			put(&fused, "=rax;");
-			{Buf *emit_inner=emit_sink;emit_sink=&fused;compile_dispatch(0, m->child.nodes->items[1], frame, stack, index);emit_sink=emit_inner;}
-			put(&fused, "i64 _fb");
-			put_i64(&fused, t);
-			put(&fused, "=rax;");
-			{Buf *emit_inner=emit_sink;emit_sink=&fused;compile_dispatch(0, right, frame, stack, index);emit_sink=emit_inner;}
-			put(&fused, "rax=any_mul_div(_fa");
-			put_i64(&fused, t);
-			put(&fused, ",_fb");
-			put_i64(&fused, t);
-			put(&fused, ",rax);}");
-			return emit_leave(emit_saved, finish(&fused));
-		}
-		if (value == token_addition || value == token_subtract) {
-			int mul_left = lf_arith_op(left, token_multiply), mul_right = lf_arith_op(right, token_multiply);
-			if (mul_left || mul_right) {
-				Node *m = lf_arith(mul_left ? left : right);
-				Node *other = mul_left ? right : left;
-				Buf fused = buf_new();
-				put(&fused, "{");
-				if (!mul_left) {
-					{Buf *emit_inner=emit_sink;emit_sink=&fused;compile_dispatch(0, other, frame, stack, index);emit_sink=emit_inner;}
-					put(&fused, "i64 _fc");
-					put_i64(&fused, t);
-					put(&fused, "=rax;");
-				}
-				{Buf *emit_inner=emit_sink;emit_sink=&fused;compile_dispatch(0, m->child.nodes->items[0], frame, stack, index);emit_sink=emit_inner;}
-				put(&fused, "i64 _fa");
-				put_i64(&fused, t);
-				put(&fused, "=rax;");
-				{Buf *emit_inner=emit_sink;emit_sink=&fused;compile_dispatch(0, m->child.nodes->items[1], frame, stack, index);emit_sink=emit_inner;}
-				put(&fused, "i64 _fb");
-				put_i64(&fused, t);
-				put(&fused, "=rax;");
-				if (mul_left) {
-					{Buf *emit_inner=emit_sink;emit_sink=&fused;compile_dispatch(0, other, frame, stack, index);emit_sink=emit_inner;}
-					put(&fused, "i64 _fc");
-					put_i64(&fused, t);
-					put(&fused, "=rax;");
-				}
-				put(&fused, value == token_addition ? "rax=any_mul_add(_fa" : mul_left ? "rax=any_mul_sub(_fa" : "rax=any_sub_mul(_fc");
-				put_i64(&fused, t);
-				put(&fused, value == token_subtract && !mul_left ? ",_fa" : ",_fb");
-				put_i64(&fused, t);
-				put(&fused, value == token_subtract && !mul_left ? ",_fb" : ",_fc");
-				put_i64(&fused, t);
-				put(&fused, ");}");
-				return emit_leave(emit_saved, finish(&fused));
-			}
-		}
-	}
 	if (value == token_assignment_addition && lhs && rhs && str_acc_ok(lhs)) {
 		Buf buf = buf_new();
 		put(&buf, "{");
@@ -11958,43 +11911,6 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 		{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(0, rhs, frame, stack, index);emit_sink=emit_inner;}
 		put(&buf, "rax=*_sp=any_to_add_owned(_sa,rax);}");
 		return emit_leave(emit_saved, finish(&buf));
-	}
-	if (lhs && rhs && (value == token_assignment_addition || value == token_assignment_subtract)
-			&& lf_arith_op(rhs, token_multiply) && !is_flt_expr(rhs)) {
-		Node *m = lf_arith(rhs);
-		int64_t t = call_tmp++;
-		Buf fused = buf_new();
-		put(&fused, "{");
-		int saved_target = identifier_target;
-		identifier_target = 1;
-		{Buf *emit_inner=emit_sink;emit_sink=&fused;compile_dispatch(value, lhs, frame, stack, index);emit_sink=emit_inner;}
-		identifier_target = saved_target;
-		put(&fused, "i64 _fc");
-		put_i64(&fused, t);
-		put(&fused, "=rax;p64 _fp");
-		put_i64(&fused, t);
-		put(&fused, "=pax;");
-		{Buf *emit_inner=emit_sink;emit_sink=&fused;compile_dispatch(0, m->child.nodes->items[0], frame, stack, index);emit_sink=emit_inner;}
-		put(&fused, "i64 _fa");
-		put_i64(&fused, t);
-		put(&fused, "=rax;");
-		{Buf *emit_inner=emit_sink;emit_sink=&fused;compile_dispatch(0, m->child.nodes->items[1], frame, stack, index);emit_sink=emit_inner;}
-		if (value == token_assignment_addition) {
-			put(&fused, "rax=any_mul_add(_fa");
-			put_i64(&fused, t);
-			put(&fused, ",rax,_fc");
-			put_i64(&fused, t);
-		} else {
-			put(&fused, "rax=any_sub_mul(_fc");
-			put_i64(&fused, t);
-			put(&fused, ",_fa");
-			put_i64(&fused, t);
-			put(&fused, ",rax");
-		}
-		put(&fused, ");*_fp");
-		put_i64(&fused, t);
-		put(&fused, "=rax;}");
-		return emit_leave(emit_saved, finish(&fused));
 	}
 	Text *args = NULL;
 	Buf buf = buf_new();

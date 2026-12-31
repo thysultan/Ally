@@ -1,0 +1,13 @@
+---
+description: Runtime and compiler sources live in src, named runtime* and compile*.
+alwaysApply: true
+---
+
+# Source layout
+
+Compiler and runtime sources live in `src/`.
+
+- Runtime files are `src/runtime.c`, `src/runtime.h`, and extra `src/runtime-<topic>.h` or `.c` files. Example: a new regex table belongs in `src/runtime-regex.h`.
+- Compiler files are `src/compile.c` and extra `src/compile-<topic>.c` files. Example: decimal folding belongs in `src/compile-decimal.c`.
+- A new runtime file starts with `runtime-`. A new compiler helper starts with `compile-`.
+- Generated programs include `runtime.h` with `-I` pointing at `src/`.
