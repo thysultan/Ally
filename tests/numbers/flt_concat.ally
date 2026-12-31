@@ -1,0 +1,9 @@
+import sys as {console}
+
+flt n = 15
+flt k = 65535
+str label = 'depth '
+console.print('stretch tree of depth ' + n + '\t check: ' + k)
+console.print(n + ' trees')
+console.print(label + n)
+console.print('sum ' + (n + 1))

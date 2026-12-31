@@ -1,4 +1,8 @@
 import sys as {console}
+import performance as performance
+
+dec propsStart = performance.now()
+
 int N = 20000000
 var arr = [
  {x: 1, y: 2, z: 3, w: 4}, {x: 2, y: 3, z: 4, w: 5},
@@ -15,3 +19,4 @@ fun run {
  return arr[0].x + arr[0].y + arr[0].z + arr[0].w
 }
 console.print(run())
+console.print('props-elapsed-ms', performance.now() - propsStart)

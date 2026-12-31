@@ -1,4 +1,7 @@
 import sys as {console}
+import performance as performance
+
+dec propsStart = performance.now()
 
 int N = 10000000
 var keys = ['a', 'b', 'c', 'd']
@@ -15,3 +18,4 @@ fun run {
 }
 
 console.print(flt.toFixed(run(), 0))
+console.print('props-elapsed-ms', performance.now() - propsStart)

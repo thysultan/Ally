@@ -137,7 +137,7 @@ ally_musttail return fun1_i(arc,arv,art);
 return fun1_i(arc,arv,art);
 #endif
 }return ally_enter(fun1_i,arc,arv,art);}
-static i64 fun2_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{i64 rsi=0;i64 rdi=1;i64 f4[7]={0};p64 rbp=f4;p64 rsp=rbp+6;{{{p64 agv=arv;{{}}}_ts2:;{{{{{i64 _iv=(0LL);pax=&f4[6];*pax=_iv;}}{i64 rsi=0;i64 rdi=2;i64 f5[8]={0};p64 rbp=f5;p64 rsp=rbp+6;{{{{i64 _lv1_0=f5[7];i64 _lv1_1=ars[8];i64 _lv1_2=ars[3];i64 _lv1_3=f4[6];_lv1_0=(0LL);{while(((_lv1_0)<((200000LL)))){if(any_to_bit(({i64 _lt0[2];{rax=_lv1_1;_lt0[0]=rax;}_lt0[1]=_lv1_2;typ_rex_test(2,_lt0);}),i64)){_lv1_3=(i64)((u64)(_lv1_3)+(u64)((1LL)));}_lv1_0=(i64)((u64)(_lv1_0)+(u64)(1LL));}}_ld1:;f5[7]=_lv1_0;ars[8]=_lv1_1;ars[3]=_lv1_2;f4[6]=_lv1_3;}}}}}{pax=&f4[6];rax=int_to_any(*pax);return rax;}}}}}}}while(0);
+static i64 fun2_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{i64 rsi=0;i64 rdi=1;i64 f4[7]={0};p64 rbp=f4;p64 rsp=rbp+6;{{{p64 agv=arv;{{}}}_ts2:;{{{{{i64 _iv=(0LL);pax=&f4[6];*pax=_iv;}}{i64 rsi=0;i64 rdi=2;i64 f5[8]={0};p64 rbp=f5;p64 rsp=rbp+6;{{{{i64 _lv1_0=f5[7];i64 _lv1_1=ars[8];i64 _lv1_2=ars[3];i64 _lv1_3=f4[6];_lv1_0=(0LL);{while(((_lv1_0)<((200000LL)))){if(any_to_bit(typ_rex_test_rx(_r1,_lv1_2),i64)){_lv1_3=(i64)((u64)(_lv1_3)+(u64)((1LL)));}_lv1_0=(i64)((u64)(_lv1_0)+(u64)(1LL));}}_ld1:;f5[7]=_lv1_0;ars[8]=_lv1_1;ars[3]=_lv1_2;f4[6]=_lv1_3;}}}}}{pax=&f4[6];rax=int_to_any(*pax);return rax;}}}}}}}while(0);
 #if defined(__clang__) && !defined(__TINYC__)
 return rax;
 #else
@@ -165,7 +165,7 @@ ally_musttail return fun3_i(arc,arv,art);
 return fun3_i(arc,arv,art);
 #endif
 }return ally_enter(fun3_i,arc,arv,art);}
-static i64 fun4_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{i64 rsi=0;i64 rdi=1;i64 f10[7]={0};p64 rbp=f10;p64 rsp=rbp+6;{{{p64 agv=arv;{{}}}_ts4:;{{{{{i64 _iv=(0LL);pax=&f10[6];*pax=_iv;}}{i64 rsi=0;i64 rdi=2;i64 f11[8]={0};p64 rbp=f11;p64 rsp=rbp+6;{{{{i64 _lv3_0=f11[7];i64 _lv3_1=ars[10];i64 _lv3_2=ars[2];i64 _lv3_3=f10[6];_lv3_0=(0LL);{while(((_lv3_0)<((3000LL)))){if(any_to_bit(({i64 _lt2[2];{rax=_lv3_1;_lt2[0]=rax;}_lt2[1]=_lv3_2;typ_rex_test(2,_lt2);}),i64)){_lv3_3=(i64)((u64)(_lv3_3)+(u64)((1LL)));}_lv3_0=(i64)((u64)(_lv3_0)+(u64)(1LL));}}_ld3:;f11[7]=_lv3_0;ars[10]=_lv3_1;ars[2]=_lv3_2;f10[6]=_lv3_3;}}}}}{pax=&f10[6];rax=int_to_any(*pax);return rax;}}}}}}}while(0);
+static i64 fun4_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{i64 rsi=0;i64 rdi=1;i64 f10[7]={0};p64 rbp=f10;p64 rsp=rbp+6;{{{p64 agv=arv;{{}}}_ts4:;{{{{{i64 _iv=(0LL);pax=&f10[6];*pax=_iv;}}{i64 rsi=0;i64 rdi=2;i64 f11[8]={0};p64 rbp=f11;p64 rsp=rbp+6;{{{{i64 _lv3_0=f11[7];i64 _lv3_1=ars[10];i64 _lv3_2=ars[2];i64 _lv3_3=f10[6];_lv3_0=(0LL);{while(((_lv3_0)<((3000LL)))){if(any_to_bit(typ_rex_test_rx(_r3,_lv3_2),i64)){_lv3_3=(i64)((u64)(_lv3_3)+(u64)((1LL)));}_lv3_0=(i64)((u64)(_lv3_0)+(u64)(1LL));}}_ld3:;f11[7]=_lv3_0;ars[10]=_lv3_1;ars[2]=_lv3_2;f10[6]=_lv3_3;}}}}}{pax=&f10[6];rax=int_to_any(*pax);return rax;}}}}}}}while(0);
 #if defined(__clang__) && !defined(__TINYC__)
 return rax;
 #else
@@ -263,7 +263,7 @@ ally_musttail return fun10_i(arc,arv,art);
 return fun10_i(arc,arv,art);
 #endif
 }return ally_enter(fun10_i,arc,arv,art);}
-static i64 fun11_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{i64 rsi=0;i64 rdi=1;i64 f26[7]={0};p64 rbp=f26;p64 rsp=rbp+6;{{{p64 agv=arv;{{}}}_ts11:;{{{{{i64 _iv=(0LL);pax=&f26[6];*pax=_iv;}}{i64 rsi=0;i64 rdi=2;i64 f27[8]={0};p64 rbp=f27;p64 rsp=rbp+6;{{{{i64 _lv9_0=f27[7];i64 _lv9_1=ars[17];i64 _lv9_2=ars[5];i64 _lv9_3=f26[6];_lv9_0=(0LL);{while(((_lv9_0)<((3000LL)))){if(any_to_bit(({i64 _lt8[2];{rax=_lv9_1;_lt8[0]=rax;}_lt8[1]=_lv9_2;typ_rex_test(2,_lt8);}),i64)){_lv9_3=(i64)((u64)(_lv9_3)+(u64)((1LL)));}_lv9_0=(i64)((u64)(_lv9_0)+(u64)(1LL));}}_ld9:;f27[7]=_lv9_0;ars[17]=_lv9_1;ars[5]=_lv9_2;f26[6]=_lv9_3;}}}}}{pax=&f26[6];rax=int_to_any(*pax);return rax;}}}}}}}while(0);
+static i64 fun11_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{i64 rsi=0;i64 rdi=1;i64 f26[7]={0};p64 rbp=f26;p64 rsp=rbp+6;{{{p64 agv=arv;{{}}}_ts11:;{{{{{i64 _iv=(0LL);pax=&f26[6];*pax=_iv;}}{i64 rsi=0;i64 rdi=2;i64 f27[8]={0};p64 rbp=f27;p64 rsp=rbp+6;{{{{i64 _lv9_0=f27[7];i64 _lv9_1=ars[17];i64 _lv9_2=ars[5];i64 _lv9_3=f26[6];_lv9_0=(0LL);{while(((_lv9_0)<((3000LL)))){if(any_to_bit(typ_rex_test_rx(_r10,_lv9_2),i64)){_lv9_3=(i64)((u64)(_lv9_3)+(u64)((1LL)));}_lv9_0=(i64)((u64)(_lv9_0)+(u64)(1LL));}}_ld9:;f27[7]=_lv9_0;ars[17]=_lv9_1;ars[5]=_lv9_2;f26[6]=_lv9_3;}}}}}{pax=&f26[6];rax=int_to_any(*pax);return rax;}}}}}}}while(0);
 #if defined(__clang__) && !defined(__TINYC__)
 return rax;
 #else

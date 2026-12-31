@@ -15,12 +15,12 @@ static unsigned char _c10[]={114,101,120,95,115,111,117,114,99,101,0};static i64
 static unsigned char _c11[]={40,91,97,45,122,93,43,41,44,40,91,97,45,122,93,43,41,0};static i64 _s11[4]={0,(i64)_c11,(i64)(sizeof(_c11)-1),(i64)&fun_of_str};
 static unsigned char _c12[]={0};static i64 _s12[4]={0,(i64)_c12,(i64)(sizeof(_c12)-1),(i64)&fun_of_str};
 static unsigned char _c13[]={114,101,120,95,116,101,115,116,0};static i64 _s13[4]={0,(i64)_c13,(i64)(sizeof(_c13)-1),(i64)&fun_of_str};
-static unsigned char _c14[]={102,111,120,0};static i64 _s14[4]={0,(i64)_c14,(i64)(sizeof(_c14)-1),(i64)&fun_of_str};
-static unsigned char _c15[]={115,111,117,114,99,101,0};static i64 _s15[4]={0,(i64)_c15,(i64)(sizeof(_c15)-1),(i64)&fun_of_str};
-static unsigned char _c16[]={102,108,97,103,115,0};static i64 _s16[4]={0,(i64)_c16,(i64)(sizeof(_c16)-1),(i64)&fun_of_str};
-static unsigned char _c17[]={114,101,120,95,115,112,108,105,116,0};static i64 _s17[4]={0,(i64)_c17,(i64)(sizeof(_c17)-1),(i64)&fun_of_str};
-static unsigned char _c18[]={44,0};static i64 _s18[4]={0,(i64)_c18,(i64)(sizeof(_c18)-1),(i64)&fun_of_str};
-static unsigned char _c19[]={114,101,120,95,115,101,97,114,99,104,0};static i64 _s19[4]={0,(i64)_c19,(i64)(sizeof(_c19)-1),(i64)&fun_of_str};
+static unsigned char _c14[]={114,101,120,95,115,112,108,105,116,0};static i64 _s14[4]={0,(i64)_c14,(i64)(sizeof(_c14)-1),(i64)&fun_of_str};
+static unsigned char _c15[]={44,0};static i64 _s15[4]={0,(i64)_c15,(i64)(sizeof(_c15)-1),(i64)&fun_of_str};
+static unsigned char _c16[]={115,111,117,114,99,101,0};static i64 _s16[4]={0,(i64)_c16,(i64)(sizeof(_c16)-1),(i64)&fun_of_str};
+static unsigned char _c17[]={102,108,97,103,115,0};static i64 _s17[4]={0,(i64)_c17,(i64)(sizeof(_c17)-1),(i64)&fun_of_str};
+static unsigned char _c18[]={114,101,120,95,115,101,97,114,99,104,0};static i64 _s18[4]={0,(i64)_c18,(i64)(sizeof(_c18)-1),(i64)&fun_of_str};
+static unsigned char _c19[]={102,111,120,0};static i64 _s19[4]={0,(i64)_c19,(i64)(sizeof(_c19)-1),(i64)&fun_of_str};
 static unsigned char _c20[]={111,98,106,95,99,111,110,115,116,0};static i64 _s20[4]={0,(i64)_c20,(i64)(sizeof(_c20)-1),(i64)&fun_of_str};
 static unsigned char _c21[]={111,98,106,95,114,117,110,116,105,109,101,0};static i64 _s21[4]={0,(i64)_c21,(i64)(sizeof(_c21)-1),(i64)&fun_of_str};
 static unsigned char _c22[]={114,101,120,95,119,114,105,116,101,0};static i64 _s22[4]={0,(i64)_c22,(i64)(sizeof(_c22)-1),(i64)&fun_of_str};
@@ -68,6 +68,11 @@ static i64 _sr3_2;
 static i64 _sr3_3;
 static i64 _sr4_0;
 static i64 _sr4_1;
+static i64 _sr5_0;
+static i64 _sr5_1;
+static i64 _sr5_2;
+static i64 _sr6_0;
+static i64 _sr6_1;
 static i64 fun0(i64,p64,p64);static i64 fun0_i(i64,p64,p64);static i64 fun1(i64,p64,p64);static i64 fun1_i(i64,p64,p64);static i64 fun2(i64,p64,p64);static i64 fun2_i(i64,p64,p64);static i64 fun3(i64,p64,p64);static i64 fun3_i(i64,p64,p64);static i64 fun4(i64,p64,p64);static i64 fun4_i(i64,p64,p64);static i64 fun5(i64,p64,p64);static i64 fun5_i(i64,p64,p64);static i64 fun6(i64,p64,p64);static i64 fun6_i(i64,p64,p64);static i64 fun7(i64,p64,p64);static i64 fun7_i(i64,p64,p64);static i64 fun8(i64,p64,p64);static i64 fun8_i(i64,p64,p64);static i64 fun9(i64,p64,p64);static i64 fun9_i(i64,p64,p64);static i64 fun10(i64,p64,p64);static i64 fun10_i(i64,p64,p64);static i64 fun11(i64,p64,p64);static i64 fun11_i(i64,p64,p64);static i64 fun12(i64,p64,p64);static i64 fun12_i(i64,p64,p64);static i64 fun11_r(i64,p64,p64);static i64 fun11_ri(i64,p64,p64);static i64 _ls0;static i64 fun0_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{i64 rsi=0;i64 rdi=4;i64 f1[14]={0};p64 rbp=f1;p64 rsp=rbp+6;{{{p64 agv=arv;{{{rax=0<arc?agv[0]:null;pax=&f1[6];*pax=rax;rax=str_to_any(_s3);pax[4]=rax;}{rax=1<arc?agv[1]:null;pax=&f1[7];*pax=rax;rax=str_to_any(_s4);pax[4]=rax;}}}}{{{{{pax=&f1[8];*pax=rax;rax=str_to_any(_s5);pax[4]=rax;i64 rbx=rax;p64 pbx=pax;{{pax=&ars[1];rax=*pax;i64 _br=rax;static i64 _bf0;i64 rbx;p64 pbx=0;if(_bf0)rbx=_bf0;else{rbx=_br;pbx=any_to_obj(rbx,1);rax=str_to_any(_s6);static i64 rsi;p64 slt;rax=any_to_key(rax,rbx,&slt,pbx,&rsi,rsi,0);pax=slt;_bf0=rax;rbx=rax;}{i64 _sv0=call_recv_get();call_recv_set(_br);i64 rsi=0;i64 rdi=0;p64 rbp=0;p64 rsp=arv+3;{{}}pbx=any_to_obj(rbx,1);rax=fun_to_get(pbx,x64)(rdi,rsp,pbx);call_recv_set(_sv0);}}*pbx=rax;}}}{{pax=&f1[9];*pax=rax;rax=str_to_any(_s7);pax[4]=rax;i64 rbx=rax;p64 pbx=pax;{{pax=&f1[7];rax=*pax;i64 rbx=rax;p64 pbx=pax;{i64 rsi=0;i64 rdi=0;p64 rbp=0;p64 rsp=arv+4;{{}}pbx=any_to_obj(rbx,1);rax=fun_to_get(pbx,x64)(rdi,rsp,pbx);}}*pbx=rax;}}}{{pax=&ars[0];rax=*pax;i64 _br=rax;static i64 _bf1;i64 rbx;p64 pbx=0;if(_bf1)rbx=_bf1;else{rbx=_br;pbx=any_to_obj(rbx,1);rax=str_to_any(_s8);static i64 rsi;p64 slt;rax=any_to_key(rax,rbx,&slt,pbx,&rsi,rsi,0);pax=slt;_bf1=rax;rbx=rax;}{i64 _sv1=call_recv_get();call_recv_set(_br);i64 rsi=0;i64 rdi=4;p64 rbp=0;p64 rsp=arv+4;{{{{pax=&f1[6];rax=*pax;}rsp[0]=rax;}{{{{pax=&ars[1];rax=*pax;i64 _br=rax;static i64 _bf2;i64 rbx;p64 pbx=0;if(_bf2)rbx=_bf2;else{rbx=_br;pbx=any_to_obj(rbx,1);rax=str_to_any(_s6);static i64 rsi;p64 slt;rax=any_to_key(rax,rbx,&slt,pbx,&rsi,rsi,0);pax=slt;_bf2=rax;rbx=rax;}{i64 _sv2=call_recv_get();call_recv_set(_br);i64 rsi=0;i64 rdi=0;p64 rbp=0;p64 rsp=arv+8;{{}}pbx=any_to_obj(rbx,1);rax=fun_to_get(pbx,x64)(rdi,rsp,pbx);call_recv_set(_sv2);}}i64 rbx=rax;p64 pbx=pax;{pax=&f1[8];rax=*pax;rax=any_to_sub(rbx,rax);}}}rsp[1]=rax;}{{rax=str_to_any(_s9);}rsp[2]=rax;}{{pax=&f1[9];rax=*pax;}rsp[3]=rax;}}}pbx=any_to_obj(rbx,1);rax=fun_to_get(pbx,x64)(rdi,rsp,pbx);call_recv_set(_sv1);}}}}}}}rbp[4]=64;mem_to_set(rbp,rbp+6);len_to_set(rbp,4);env_to_set(rbp,art);rbp=frame_to_heap(rbp);rax=sub_to_any(rbp);}fun_to_set(rbp,&fun0);}while(0);
 #if defined(__clang__) && !defined(__TINYC__)
 return rax;
@@ -96,7 +101,7 @@ ally_musttail return fun1_i(arc,arv,art);
 return fun1_i(arc,arv,art);
 #endif
 }return ally_enter(fun1_i,arc,arv,art);}
-static i64 fun2_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{i64 rsi=0;i64 rdi=1;i64 f4[7]={0};p64 rbp=f4;p64 rsp=rbp+6;{{{p64 agv=arv;{{}}}_ts2:;{{{{{i64 _iv=(0LL);pax=&f4[6];*pax=_iv;}}{i64 rsi=0;i64 rdi=2;i64 f5[8]={0};p64 rbp=f5;p64 rsp=rbp+6;{{{{i64 _lv1_0=f5[7];i64 _lv1_1=ars[3];i64 _lv1_2=f4[6];_lv1_0=(0LL);{while(((_lv1_0)<((2000000LL)))){if(any_to_bit(({i64 _lt0[2];{rax=sub_to_any(_st1+2);_lt0[0]=rax;}_lt0[1]=_lv1_1;typ_rex_test(2,_lt0);}),i64)){_lv1_2=(i64)((u64)(_lv1_2)+(u64)((1LL)));}_lv1_0=(i64)((u64)(_lv1_0)+(u64)(1LL));}}_ld1:;f5[7]=_lv1_0;ars[3]=_lv1_1;f4[6]=_lv1_2;}}}}}{pax=&f4[6];rax=int_to_any(*pax);return rax;}}}}}}}while(0);
+static i64 fun2_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{i64 rsi=0;i64 rdi=1;i64 f4[7]={0};p64 rbp=f4;p64 rsp=rbp+6;{{{p64 agv=arv;{{}}}_ts2:;{{{{{i64 _iv=(0LL);pax=&f4[6];*pax=_iv;}}{i64 rsi=0;i64 rdi=2;i64 f5[8]={0};p64 rbp=f5;p64 rsp=rbp+6;{{{{i64 _lv1_0=f5[7];i64 _lv1_1=ars[3];i64 _lv1_2=f4[6];_lv1_0=(0LL);{while(((_lv1_0)<((2000000LL)))){if(any_to_bit(typ_rex_test_rx(_r1,_lv1_1),i64)){_lv1_2=(i64)((u64)(_lv1_2)+(u64)((1LL)));}_lv1_0=(i64)((u64)(_lv1_0)+(u64)(1LL));}}_ld1:;f5[7]=_lv1_0;ars[3]=_lv1_1;f4[6]=_lv1_2;}}}}}{pax=&f4[6];rax=int_to_any(*pax);return rax;}}}}}}}while(0);
 #if defined(__clang__) && !defined(__TINYC__)
 return rax;
 #else
@@ -194,7 +199,7 @@ ally_musttail return fun8_i(arc,arv,art);
 return fun8_i(arc,arv,art);
 #endif
 }return ally_enter(fun8_i,arc,arv,art);}
-static i64 fun9_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{{{{p64 agv=arv;{{}}}_ts6:;{{{{rax=rex_lit(_r4,str_to_any(_s25),str_to_any(_s12),str_to_any(_s15),str_to_any(_s16));return rax;}}}}}}}while(0);
+static i64 fun9_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{{{{p64 agv=arv;{{}}}_ts6:;{{{{rax=rex_lit(_r4,str_to_any(_s25),str_to_any(_s12),str_to_any(_s16),str_to_any(_s17));return rax;}}}}}}}while(0);
 #if defined(__clang__) && !defined(__TINYC__)
 return rax;
 #else
@@ -208,7 +213,7 @@ ally_musttail return fun9_i(arc,arv,art);
 return fun9_i(arc,arv,art);
 #endif
 }return ally_enter(fun9_i,arc,arv,art);}
-static i64 fun10_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{i64 rsi=0;i64 rdi=1;i64 f21[7]={0};p64 rbp=f21;p64 rsp=rbp+6;{{{p64 agv=arv;{{}}}_ts7:;{{{{{i64 _iv=(0LL);pax=&f21[6];*pax=_iv;}}{i64 rsi=0;i64 rdi=2;i64 f22[8]={0};p64 rbp=f22;p64 rsp=rbp+6;{{{{i64 _lv6_0=f22[7];i64 _lv6_1=f21[6];_lv6_0=(0LL);{while(((_lv6_0)<((400000LL)))){_lv6_1=(i64)((u64)(_lv6_1)+(u64)(any_to_int(any_to_len(0,({i64 _fo1=({i64 _il5[1];{{{{rax=rex_lit(_r4,str_to_any(_s25),str_to_any(_s12),str_to_any(_s15),str_to_any(_s16));goto _ie5;}}}}_ie5:;rax;});static i64 _lk1[2]={-1,0};fast_field_get(_fo1,str_to_any(_s15),_lk1);})))));_lv6_0=(i64)((u64)(_lv6_0)+(u64)(1LL));}}_ld6:;f22[7]=_lv6_0;f21[6]=_lv6_1;}}}}}{pax=&f21[6];rax=int_to_any(*pax);return rax;}}}}}}}while(0);
+static i64 fun10_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{i64 rsi=0;i64 rdi=1;i64 f21[7]={0};p64 rbp=f21;p64 rsp=rbp+6;{{{p64 agv=arv;{{}}}_ts7:;{{{{{i64 _iv=(0LL);pax=&f21[6];*pax=_iv;}}{i64 rsi=0;i64 rdi=2;i64 f22[8]={0};p64 rbp=f22;p64 rsp=rbp+6;{{{{i64 _lv6_0=f22[7];i64 _lv6_1=f21[6];_lv6_0=(0LL);{while(((_lv6_0)<((400000LL)))){_lv6_1=(i64)((u64)(_lv6_1)+(u64)(any_to_int(any_to_len(0,({({i64 _il5[1];{{{{{_sr5_0=str_to_any(_s25);_sr5_1=str_to_any(_s12);_sr5_2=rex_test_value();rax=null;}goto _ie5;}}}}_ie5:;rax;});_sr5_0;})))));_lv6_0=(i64)((u64)(_lv6_0)+(u64)(1LL));}}_ld6:;f22[7]=_lv6_0;f21[6]=_lv6_1;}}}}}{pax=&f21[6];rax=int_to_any(*pax);return rax;}}}}}}}while(0);
 #if defined(__clang__) && !defined(__TINYC__)
 return rax;
 #else
@@ -245,11 +250,7 @@ ally_musttail return fun11_ri(arc,arv,art);
 return fun11_ri(arc,arv,art);
 #endif
 }return ally_enter(fun11_ri,arc,arv,art);}
-static i64 fun12_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{i64 rsi=0;i64 rdi=1;i64 f24[7]={0};p64 rbp=f24;p64 rsp=rbp+6;{{{p64 agv=arv;{{}}}_ts8:;{{{{{i64 _iv=(0LL);pax=&f24[6];*pax=_iv;}}{i64 rsi=0;i64 rdi=2;i64 f25[8]={0};p64 rbp=f25;p64 rsp=rbp+6;{{{{i64 rsi=0;i64 rdi=0;p64 rbp=0;{i64 _iv=(0LL);pax=&f25[7];*pax=_iv;}while(1){{i64 _il=({pax=&f25[7];*pax;});i64 _ir=(400000LL);rax=var_to_any(_il<_ir);}i64 zfg=any_to_bit(rax,i64);if(!zfg)break;{{{{{pax=&arv[2];*pax=rax;i64 rbx=rax;p64 pbx=pax;{{pax=&ars[6];rax=*pax;i64 rbx=rax;p64 pbx=0;{i64 rsi=0;i64 rdi=1;p64 rbp=0;p64 rsp=arv+3;{{{{rsp[0]=any_to_int(int_to_any(({pax=&f25[7];*pax;})));}}}}pbx=any_to_obj(rbx,1);rax=fun11_ri(rdi,rsp,pbx);
-#if !defined(__clang__) || defined(__TINYC__)
-rax=ally_tail_finish(rax);
-#endif
-}}*pbx=rax;}}}{{i64 _iv=({{{pax=&arv[2];rax=*pax;i64 _so=rax;p64 _sm=0;i64 _sk=0;if(any_is_sub(_so)){p64 _sb=any_to_val(_so,p64);_sm=mem_to_get(_sb,p64);if(_sm&&0<len_to_get(_sb,i64))_sk=_sm[(_sm[-2]&GC_SIZE_MASK)/16+0];}if(_sm&&key_raw(_sk)==str_to_any(_s27))rax=key_is_flt(_sk)?flt_to_any(bits_to_f64(_sm[0])):_sm[0];else{i64 rbx=_so;p64 pbx=any_to_obj(rbx,1);rax=str_to_any(_s27);static i64 rsi;p64 slt;rax=any_to_key(rax,rbx,&slt,pbx,&rsi,rsi,0);}}i64 rbx=rax;p64 pbx=pax;{{pax=&arv[2];rax=*pax;i64 _so=rax;p64 _sm=0;i64 _sk=0;if(any_is_sub(_so)){p64 _sb=any_to_val(_so,p64);_sm=mem_to_get(_sb,p64);if(_sm&&1<len_to_get(_sb,i64))_sk=_sm[(_sm[-2]&GC_SIZE_MASK)/16+1];}if(_sm&&key_raw(_sk)==str_to_any(_s28))rax=key_is_flt(_sk)?flt_to_any(bits_to_f64(_sm[1])):_sm[1];else{i64 rbx=_so;p64 pbx=any_to_obj(rbx,1);rax=str_to_any(_s28);static i64 rsi;p64 slt;rax=any_to_key(rax,rbx,&slt,pbx,&rsi,rsi,0);}}rax=any_to_add(rbx,rax);}}any_to_int(rax);});pax=&f24[6];_iv=(i64)((u64)(*pax)+(u64)(_iv));*pax=_iv;}}}}}{i64 _iv=1LL;pax=&f25[7];_iv=(i64)((u64)(*pax)+(u64)(_iv));*pax=_iv;}}}}}}}{pax=&f24[6];rax=int_to_any(*pax);return rax;}}}}}}}while(0);
+static i64 fun12_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{i64 rsi=0;i64 rdi=1;i64 f24[7]={0};p64 rbp=f24;p64 rsp=rbp+6;{{{p64 agv=arv;{{}}}_ts8:;{{{{{i64 _iv=(0LL);pax=&f24[6];*pax=_iv;}}{i64 rsi=0;i64 rdi=2;i64 f25[8]={0};p64 rbp=f25;p64 rsp=rbp+6;{{{{i64 _lv7_0=f25[7];i64 _lv7_1=f24[6];_lv7_0=(0LL);{while(((_lv7_0)<((400000LL)))){({i64 _il7[1];_il7[0]=int_to_any(_lv7_0);_il7[0]=any_to_int(_il7[0]);{{{{{pax=&_il7[0];rax=int_to_any(*pax);_sr6_0=rax;{i64 _il=({pax=&_il7[0];*pax;});i64 _ir=(1LL);rax=int_to_any((i64)((u64)(_il)+(u64)(_ir)));}_sr6_1=rax;rax=null;}goto _ie7;}}}}_ie7:;rax;});_lv7_1=(i64)((u64)(_lv7_1)+(u64)(any_to_int(any_to_add(_sr6_0,_sr6_1))));_lv7_0=(i64)((u64)(_lv7_0)+(u64)(1LL));}}_ld7:;f25[7]=_lv7_0;f24[6]=_lv7_1;}}}}}{pax=&f24[6];rax=int_to_any(*pax);return rax;}}}}}}}while(0);
 #if defined(__clang__) && !defined(__TINYC__)
 return rax;
 #else
@@ -265,7 +266,7 @@ return fun12_i(arc,arv,art);
 }return ally_enter(fun12_i,arc,arv,art);}
 
 #include "runtime-noinline.h"
-int main(int argc, char** argv){i64 rax=0;p64 pax=0;i08 eax=0;_argc=argc;_argv=argv;art=(p64)_re;ars=(p64)_rs;ars_end=ars+sizeof(_rs)/sizeof(i64);are=(p64)_re;arv=ars+1031;{i64 rdi=2;p64 rsp;p64 rbp=sub_lit_new(rdi,&rsp);rsp[2]=str_to_any(_s27);rsp[3]=str_to_any(_s28);_ls0=sub_shape_new(rbp);}rex_static_fill(_st1,_r1,str_to_any(_s14),str_to_any(_s12),str_to_any(_s15),str_to_any(_s16));rex_static_fill(_st2,_r2,str_to_any(_s18),str_to_any(_s12),str_to_any(_s15),str_to_any(_s16));rex_static_fill(_st3,_r1,str_to_any(_s14),str_to_any(_s12),str_to_any(_s15),str_to_any(_s16));do{{{{{i64 mod_v=mod_sys();p64 pbx=&mod_v;{p64 mod=any_to_obj(*pbx,1);rax=str_to_any(_s0);static i64 rsi;p64 slt;rax=any_to_key(rax,*pbx,&slt,mod,&rsi,rsi,0);pax=slt;pax=&ars[0];*pax=rax;}}}{{i64 mod_v=mod_performance();p64 pbx=&mod_v;rax=*pbx;pax=&ars[1];*pax=rax;}}{{pax=&ars[2];*pax=rax;i64 rbx=rax;p64 pbx=pax;{rax=str_to_any(_s1);*pbx=rax;}}}{{pax=&ars[3];*pax=rax;i64 rbx=rax;p64 pbx=pax;{rax=str_to_any(_s2);*pbx=rax;}}}{{pax=&ars[4];*pax=rax;i64 rbx=rax;p64 pbx=pax;{{p64 rbp=new_to_get(0,8);blk_kind_set(rbp,KIND_FUN);fun_to_set(rbp,&fun0);len_to_set(rbp,2);env_to_set(rbp,art);rax=fun_to_any(rbp);}*pbx=rax;}}}{{pax=&ars[4];rax=*pax;i64 rbx=rax;p64 pbx=0;{i64 rsi=0;i64 rdi=2;p64 rbp=0;p64 rsp=arv+5;{{{{rax=str_to_any(_s10);}rsp[0]=rax;}{{{p64 rbp=new_to_get(0,8);blk_kind_set(rbp,KIND_FUN);fun_to_set(rbp,&fun1);len_to_set(rbp,0);env_to_set(rbp,art);rax=fun_to_any(rbp);}}rsp[1]=rax;}}}pbx=any_to_obj(rbx,1);rax=fun0_i(rdi,rsp,pbx);
+int main(int argc, char** argv){i64 rax=0;p64 pax=0;i08 eax=0;_argc=argc;_argv=argv;art=(p64)_re;ars=(p64)_rs;ars_end=ars+sizeof(_rs)/sizeof(i64);are=(p64)_re;arv=ars+1031;{i64 rdi=2;p64 rsp;p64 rbp=sub_lit_new(rdi,&rsp);rsp[2]=str_to_any(_s27);rsp[3]=str_to_any(_s28);_ls0=sub_shape_new(rbp);}rex_static_fill(_st1,_r0,str_to_any(_s0),str_to_any(_s0),str_to_any(_s0),str_to_any(_s0));rex_static_fill(_st2,_r2,str_to_any(_s15),str_to_any(_s12),str_to_any(_s16),str_to_any(_s17));rex_static_fill(_st3,_r1,str_to_any(_s19),str_to_any(_s12),str_to_any(_s16),str_to_any(_s17));do{{{{{i64 mod_v=mod_sys();p64 pbx=&mod_v;{p64 mod=any_to_obj(*pbx,1);rax=str_to_any(_s0);static i64 rsi;p64 slt;rax=any_to_key(rax,*pbx,&slt,mod,&rsi,rsi,0);pax=slt;pax=&ars[0];*pax=rax;}}}{{i64 mod_v=mod_performance();p64 pbx=&mod_v;rax=*pbx;pax=&ars[1];*pax=rax;}}{{pax=&ars[2];*pax=rax;i64 rbx=rax;p64 pbx=pax;{rax=str_to_any(_s1);*pbx=rax;}}}{{pax=&ars[3];*pax=rax;i64 rbx=rax;p64 pbx=pax;{rax=str_to_any(_s2);*pbx=rax;}}}{{pax=&ars[4];*pax=rax;i64 rbx=rax;p64 pbx=pax;{{p64 rbp=new_to_get(0,8);blk_kind_set(rbp,KIND_FUN);fun_to_set(rbp,&fun0);len_to_set(rbp,2);env_to_set(rbp,art);rax=fun_to_any(rbp);}*pbx=rax;}}}{{pax=&ars[4];rax=*pax;i64 rbx=rax;p64 pbx=0;{i64 rsi=0;i64 rdi=2;p64 rbp=0;p64 rsp=arv+5;{{{{rax=str_to_any(_s10);}rsp[0]=rax;}{{{p64 rbp=new_to_get(0,8);blk_kind_set(rbp,KIND_FUN);fun_to_set(rbp,&fun1);len_to_set(rbp,0);env_to_set(rbp,art);rax=fun_to_any(rbp);}}rsp[1]=rax;}}}pbx=any_to_obj(rbx,1);rax=fun0_i(rdi,rsp,pbx);
 #if !defined(__clang__) || defined(__TINYC__)
 rax=ally_tail_finish(rax);
 #endif
@@ -273,11 +274,11 @@ rax=ally_tail_finish(rax);
 #if !defined(__clang__) || defined(__TINYC__)
 rax=ally_tail_finish(rax);
 #endif
-}}}{{pax=&ars[4];rax=*pax;i64 rbx=rax;p64 pbx=0;{i64 rsi=0;i64 rdi=2;p64 rbp=0;p64 rsp=arv+5;{{{{rax=str_to_any(_s17);}rsp[0]=rax;}{{{p64 rbp=new_to_get(0,8);blk_kind_set(rbp,KIND_FUN);fun_to_set(rbp,&fun3);len_to_set(rbp,0);env_to_set(rbp,art);rax=fun_to_any(rbp);}}rsp[1]=rax;}}}pbx=any_to_obj(rbx,1);rax=fun0_i(rdi,rsp,pbx);
+}}}{{pax=&ars[4];rax=*pax;i64 rbx=rax;p64 pbx=0;{i64 rsi=0;i64 rdi=2;p64 rbp=0;p64 rsp=arv+5;{{{{rax=str_to_any(_s14);}rsp[0]=rax;}{{{p64 rbp=new_to_get(0,8);blk_kind_set(rbp,KIND_FUN);fun_to_set(rbp,&fun3);len_to_set(rbp,0);env_to_set(rbp,art);rax=fun_to_any(rbp);}}rsp[1]=rax;}}}pbx=any_to_obj(rbx,1);rax=fun0_i(rdi,rsp,pbx);
 #if !defined(__clang__) || defined(__TINYC__)
 rax=ally_tail_finish(rax);
 #endif
-}}}{{pax=&ars[4];rax=*pax;i64 rbx=rax;p64 pbx=0;{i64 rsi=0;i64 rdi=2;p64 rbp=0;p64 rsp=arv+5;{{{{rax=str_to_any(_s19);}rsp[0]=rax;}{{{p64 rbp=new_to_get(0,8);blk_kind_set(rbp,KIND_FUN);fun_to_set(rbp,&fun4);len_to_set(rbp,0);env_to_set(rbp,art);rax=fun_to_any(rbp);}}rsp[1]=rax;}}}pbx=any_to_obj(rbx,1);rax=fun0_i(rdi,rsp,pbx);
+}}}{{pax=&ars[4];rax=*pax;i64 rbx=rax;p64 pbx=0;{i64 rsi=0;i64 rdi=2;p64 rbp=0;p64 rsp=arv+5;{{{{rax=str_to_any(_s18);}rsp[0]=rax;}{{{p64 rbp=new_to_get(0,8);blk_kind_set(rbp,KIND_FUN);fun_to_set(rbp,&fun4);len_to_set(rbp,0);env_to_set(rbp,art);rax=fun_to_any(rbp);}}rsp[1]=rax;}}}pbx=any_to_obj(rbx,1);rax=fun0_i(rdi,rsp,pbx);
 #if !defined(__clang__) || defined(__TINYC__)
 rax=ally_tail_finish(rax);
 #endif

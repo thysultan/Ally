@@ -1,3 +1,5 @@
+const propsStart = performance.now()
+
 const N = 10000000
 const keys = ['a', 'b', 'c', 'd']
 const obj = {a: 1, b: 2, c: 3, d: 4}
@@ -11,3 +13,4 @@ function run () {
 }
 
 console.log(run())
+console.log('props-elapsed-ms', performance.now() - propsStart)

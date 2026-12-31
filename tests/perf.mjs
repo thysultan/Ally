@@ -1,6 +1,8 @@
 // Builds and runs every tests/perf/*.ally benchmark against the sibling Node program.
-// Each program prints lines of `name <ms> ms result`; the timings are reported, Ally names and
-// results are checked against the sibling .out file, and Node results are compared with Ally.
+// Each program times its own cases with performance.now() and prints lines of
+// `name <ms> ms result`. The runner reports those printed times. The total row is
+// the sum of that program's case times. Ally names and results are checked against
+// the sibling .out file, and Node results are compared with Ally.
 // An unfiltered run also runs the CLBG suite in tests/clbg and the property-access suite in tests/props.
 import {readFileSync, readdirSync, existsSync} from 'node:fs'
 import {join, dirname, basename} from 'node:path'
@@ -21,10 +23,9 @@ function parse (stdout) {
 	return rows
 }
 
-function runTimed (command, args) {
-	const started = performance.now()
+function runProgram (command, args) {
 	const run = spawnSync(command, args, {encoding: 'utf8', timeout: 120000})
-	return {wall: performance.now() - started, status: run.status, signal: run.signal, stdout: run.stdout, stderr: run.stderr}
+	return {status: run.status, signal: run.signal, stdout: run.stdout, stderr: run.stderr}
 }
 
 let failed = false
@@ -42,7 +43,7 @@ for (const entry of readdirSync(here).filter(name => name.endsWith('.ally')).sor
 		failed = true
 		continue
 	}
-	const allyRun = runTimed(build.stdout.trim(), [])
+	const allyRun = runProgram(build.stdout.trim(), [])
 	if (allyRun.status !== 0) {
 		console.log(`FAIL ${name} (exit ${allyRun.status ?? allyRun.signal})\n${allyRun.stderr}`)
 		failed = true
@@ -54,7 +55,7 @@ for (const entry of readdirSync(here).filter(name => name.endsWith('.ally')).sor
 		failed = true
 		continue
 	}
-	const nodeRun = runTimed(process.execPath, [nodePath])
+	const nodeRun = runProgram(process.execPath, [nodePath])
 	if (nodeRun.status !== 0) {
 		console.log(`FAIL ${name} (node exit ${nodeRun.status ?? nodeRun.signal})\n${nodeRun.stderr}`)
 		failed = true
@@ -85,7 +86,9 @@ for (const entry of readdirSync(here).filter(name => name.endsWith('.ally')).sor
 			}
 		}
 	}
-	console.log(`  ${'total'.padEnd(12)} ${allyRun.wall.toFixed(0).padStart(10)} ${nodeRun.wall.toFixed(0).padStart(10)} ${(allyRun.wall / nodeRun.wall).toFixed(2).padStart(8)}x  (wall, process included)`)
+	const allyTotal = allyRows.reduce((sum, row) => sum + Number(row.ms), 0)
+	const nodeTotal = nodeRows.reduce((sum, row) => sum + Number(row.ms), 0)
+	console.log(`  ${'total'.padEnd(12)} ${allyTotal.toFixed(3).padStart(10)} ${nodeTotal.toFixed(3).padStart(10)} ${(allyTotal / nodeTotal).toFixed(2).padStart(8)}x`)
 	const expectedPath = join(here, `${name}.out`)
 	const expected = existsSync(expectedPath) ? readFileSync(expectedPath, 'utf8').trim() : null
 	if (expected !== results.join('\n')) {

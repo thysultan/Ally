@@ -12,5 +12,6 @@ alwaysApply: true
 - Inside a perf program, run each case once. Do not warm up a case or repeat its timed body.
 - After every full run, rewrite `docs/runtime-perf.md` from that run's printed tables. Update the date, machine, compiler, Node version, and Ally build flags.
 - Keep the same sections: CLBG, array_alloc, await, bench, regex, static_site, and property access. Use the runner's Ally ms, Node ms, Ally / Node ratio, and memory columns when the runner prints them.
+- Reported times are the programs' own `performance.now()` measurements: CLBG `clbg-elapsed-ms`, microbenchmark case times, the sum of those case times for a microbenchmark total, and property-access `props-elapsed-ms`. See `.cursor/rules/perf-timing.mdc`.
 - A filtered run of one benchmark does not replace the file.
 - Example: after an unfiltered `npm run perf` succeeds, replace the tables in `docs/runtime-perf.md` with the new numbers.

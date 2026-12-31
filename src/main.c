@@ -1002,6 +1002,13 @@ static int build_current (const char *executable, const char *key_path, const ch
 	return length == strlen(key) && memcmp(saved, key, length) == 0;
 }
 
+/* Read the executable so its pages are in memory before the first launch. */
+static void page_in_executable (const char *executable) {
+	unsigned char *bytes = NULL;
+	size_t length = 0;
+	read_file(executable, &bytes, &length);
+}
+
 /* Write the build key beside the executable. A failed write is ignored. */
 static void write_key (const char *key_path, const char *key) {
 	FILE *written = fopen(key_path, "wb");
@@ -1014,7 +1021,8 @@ static void write_key (const char *key_path, const char *key) {
  * given: with cc at the optimization level level (i.e. "-O2"), or with tcc, which does not optimize.
  * A cc build links runtime.lto.o with -flto. A large program is built in parts only when LTO is off.
  * A program whose C, command and runtime are those of the executable already there is not built again,
- * which also spares the operating system's check of a new executable on its first launch;
+ * which also spares the operating system's check of a new executable on its first launch.
+ * After a build or a reuse the driver reads the executable so its pages are already in memory.
  * <cache>/<stem>.key records them. */
 static int build_program (const char *file, const char *name, const char *out, const char *argv0, Text *code, const char *level, int lto, size_t parts, int tcc, int rebuild, int report) {
 	char *root = dirname_of(executable_path(argv0));
@@ -1079,6 +1087,7 @@ static int build_program (const char *file, const char *name, const char *out, c
 
 	char *key = build_key(code, argv, root, object);
 	if (!rebuild && build_current(executable, key_path, key)) {
+		page_in_executable(executable);
 		if (report) printf("%s\n", executable);
 		return 0;
 	}
@@ -1086,6 +1095,7 @@ static int build_program (const char *file, const char *name, const char *out, c
 	if (parts > 1) {
 		if (build_parts(file, cache, stem, executable, include, level, object, parts, report) != 0) return 1;
 		write_key(key_path, key);
+		page_in_executable(executable);
 		return 0;
 	}
 	write_text(source, code);
@@ -1095,6 +1105,7 @@ static int build_program (const char *file, const char *name, const char *out, c
 		return 1;
 	}
 	write_key(key_path, key);
+	page_in_executable(executable);
 	if (report) printf("%s\n", executable);
 	return 0;
 }

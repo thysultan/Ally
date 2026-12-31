@@ -284,6 +284,34 @@ static inline p64 boxed_new (i64 slot_bytes, p64 *mem, int zero) {
 	return obj;
 }
 
+// A string block. Collection traces the object words and does not scan the bytes, so a reused
+// span only needs those header words cleared. The caller writes the characters and the NUL.
+static inline p64 boxed_str_new (i64 slot_bytes, p64 *mem) {
+	if (slot_bytes < 32) slot_bytes = 32;
+	slot_bytes = (slot_bytes + 15) & ~15LL;
+	i64 bytes = 48 + slot_bytes;
+	i64 need = bytes + 16;
+	p08 at;
+	if (__builtin_expect(heap_end - heap_top >= need && need <= ALLY_CHUNK_BYTES / 4, 1)) {
+		at = heap_top;
+		heap_top += need;
+		u64 i = (u64)(at + 16 - heap_base) >> 4;
+		heap_bits[i >> 6] |= 1ULL << (i & 63);
+	} else {
+		at = heap_alloc_slow(need);
+	}
+	if (__builtin_expect(at < heap_dirty, 0)) memset(at, 0, 64);
+	p64 obj = (p64)(at + 16);
+	p64 m = obj + 6;
+	obj[-2] = bytes;
+	obj[-1] = 0;
+	m[-2] = slot_bytes;
+	m[-1] = 0;
+	mem_to_set(obj, m);
+	*mem = m;
+	return obj;
+}
+
 // an object of n entries with its memory in the same block; its entries are all written as it is
 // built, so only the words they leave are zeroed
 static inline p64 sub_lit_new (i64 n, p64 *mem) {
@@ -1670,6 +1698,8 @@ i64 typ_str_endsWith (i64 arc, p64 arv);
 i64 typ_str_search (i64 arc, p64 arv);
 // Return true when the regex matches the subject, or null when either argument is unusable.
 i64 typ_rex_test (i64 arc, p64 arv);
+// Return true when a compiled pattern matches the subject, or null when the subject is not a string.
+i64 typ_rex_test_rx (p64 rex, i64 subject);
 // Split a string on a string or regex separator, keeping at most limit pieces.
 i64 typ_str_split (i64 arc, p64 arv);
 // Replace the first occurrence of a string or regex needle, leaving the string unchanged when it is absent.

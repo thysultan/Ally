@@ -1,0 +1,14 @@
+---
+description: Runtime perf tests time their own work with performance.now and report that printed time.
+alwaysApply: true
+---
+
+# Performance test timing
+
+Every runtime performance test measures its own work with `performance.now()` and prints that time. The runner reports the printed time.
+
+- A new or edited program in `tests/clbg`, `tests/perf`, or `tests/props` times the benchmark body with `performance.now()` in both the Ally file and the Node sibling.
+- A CLBG program prints `clbg-elapsed-ms` as its last line. A property-access program prints `props-elapsed-ms` as its last line. A microbenchmark prints each case time on that case's line.
+- Runners in `tests/clbg.mjs`, `tests/perf.mjs`, and `tests/props.mjs` take the reported milliseconds from those printed times. A microbenchmark total is the sum of that program's case times.
+- The Ally ms and Node ms columns are those printed `performance.now()` intervals. Peak memory may still come from `/usr/bin/time -l`.
+- Example: `tests/props/call_read_flt.ally` starts `performance.now()` after its imports and prints `props-elapsed-ms` at the end. `tests/perf/array_alloc.ally` times each case around that case's body, and `tests/perf.mjs` reports those printed case times.

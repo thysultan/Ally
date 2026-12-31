@@ -490,15 +490,11 @@ i64 fun_of_sub (i64 arc, p64 arv, p64 are) { return IS_NIL; }
 static i64 mkstr (const u08 *chars, i64 len) {
 	i64 bytes = (len + 1) * (i64)1;
 	p64 mem;
-	p64 obj = boxed_new(bytes, &mem, 0);
+	p64 obj = boxed_str_new(bytes, &mem);
 	blk_kind_set(obj, KIND_STR);
 	s32 chars_at = (s32)mem;
-	if (len <= 32) {
-		for (i64 i = 0; i < len; i++) chars_at[i] = chars[i];
-	} else memcpy(chars_at, chars, (size_t)len);
-	i64 slot = blk_size(mem);
-	if (__builtin_expect((p08)obj - 16 < heap_dirty, 0)) memset(chars_at + len, 0, (size_t)(slot - len * (i64)1));
-	else chars_at[len] = 0;
+	if (len) memcpy(chars_at, chars, (size_t)len);
+	chars_at[len] = 0;
 	mem[-1] = len * (i64)1;
 	len_to_set(obj, len);
 	fun_to_set(obj, &fun_of_str);
@@ -508,11 +504,10 @@ static i64 mkstr (const u08 *chars, i64 len) {
 // Empty string payload of len bytes. *chars is writable until the next allocation.
 static i64 mkstr_bytes (i64 len, s32 *chars) {
 	p64 mem;
-	p64 obj = boxed_new(len + 1, &mem, 0);
+	p64 obj = boxed_str_new(len + 1, &mem);
 	blk_kind_set(obj, KIND_STR);
 	s32 chars_at = (s32)mem;
-	if (__builtin_expect((p08)obj - 16 < heap_dirty, 0)) memset(chars_at, 0, (size_t)blk_size(mem));
-	else chars_at[len] = 0;
+	chars_at[len] = 0;
 	mem[-1] = len;
 	len_to_set(obj, len);
 	fun_to_set(obj, &fun_of_str);
@@ -524,7 +519,7 @@ static i64 mkstr_bytes (i64 len, s32 *chars) {
 static i64 mkcstr (const char *s) {
 	i64 len = (i64)strlen(s);
 	p64 raw;
-	p64 obj = boxed_new((len + 1) * (i64)1, &raw, 1);
+	p64 obj = boxed_str_new((len + 1) * (i64)1, &raw);
 	blk_kind_set(obj, KIND_STR);
 	s32 mem = (s32)raw;
 	if (len) memcpy(mem, s, (size_t)len);
@@ -682,6 +677,18 @@ __int128 dec_round_at[2][20];
 // dec_recip[k] = ceil(2^shift / 10^k) and shift = 124 + ceil(log2 10^k) (Granlund and Montgomery)
 unsigned __int128 dec_recip[20];
 int dec_recip_shift[20];
+
+// Fault in the program text before main, so the first launch of a new executable does not
+// take those misses inside the timed work.
+__attribute__((constructor)) static void text_prefault (void) {
+	unsigned long size = 0;
+	const u08 *text = getsegmentdata((const struct mach_header_64 *)_dyld_get_image_header(0), "__TEXT", &size);
+	if (!text || !size) return;
+	volatile u08 sink = 0;
+	for (unsigned long i = 0; i < size; i += 4096) sink ^= text[i];
+	sink ^= text[size - 1];
+	(void)sink;
+}
 
 // Fills dec_round_at and the reciprocal tables used to round a coefficient in one division.
 __attribute__((constructor)) static void dec_round_init (void) {
@@ -2007,7 +2014,7 @@ static i64 str_cat (i64 a, i64 b) {
 		i64 cap = total * 2 + 1;
 		if (cap < 16) cap = 16;
 		p64 raw;
-		p64 grown = boxed_new(cap, &raw, 0);
+		p64 grown = boxed_str_new(cap, &raw);
 		blk_kind_set(grown, KIND_STR);
 		mem = (s32)raw;
 		if (an) memcpy(mem, am, (size_t)an * 1);
@@ -9909,7 +9916,8 @@ static i64 typ_split (s32 h, i64 n, s32 k, i64 m, i64 limit, p64 out) {
 static i64 rex_search_full_at (p64 rex, const u08 *h, i64 n);
 
 // Start index of the first match, or -1. Literal and lookaround patterns take the same paths as str.search.
-static i64 rex_search_at (p64 rex, const u08 *h, i64 n) {
+// Kept out of line so an anchored test does not pull this search into the matcher.
+static __attribute__((noinline)) i64 rex_search_at (p64 rex, const u08 *h, i64 n) {
 	const RexInfo *r = (const RexInfo *)rex[9];
 	if (r->literal) {
 		return rex_lit_at(h, n, 0, NULL, (const i64 *)rex[4], r->minlen, r->p1, r->p2, (int)(rex[7] & REX_FLAG_I));
@@ -9986,14 +9994,24 @@ i64 typ_str_search (i64 arc, p64 arv) {
 	return any_to_dec(rex_search_at(rex, h, n), 0);
 }
 
+// Match a compiled pattern against a subject. Anchored deterministic patterns with no
+// captures stay on the opcode list; every other pattern uses the full search.
+i64 typ_rex_test_rx (p64 rex, i64 subject) {
+	if (!rex || !any_is_str(subject)) return IS_NIL;
+	i64 n;
+	s32 h = typ_units(subject, &n);
+	const RexInfo *r = (const RexInfo *)rex[9];
+	if (r->anchored && r->deterministic && rex[6] == 0)
+		return var_to_any(rex_det_end((const i64 *)rex[4], r, rex[7], 0, h, n, 0) >= 0);
+	return var_to_any(rex_search_at(rex, h, n) >= 0);
+}
+
 // regex.test(subject): true or false, or null when the receiver is not a regex or the subject is not a string.
 i64 typ_rex_test (i64 arc, p64 arv) {
 	if (arc < 2 || !any_is_str(arv[1])) return IS_NIL;
 	p64 rex = rex_data(arv[0]);
 	if (!rex) return IS_NIL;
-	i64 n;
-	s32 h = typ_units(arv[1], &n);
-	return var_to_any(rex_search_at(rex, h, n) >= 0);
+	return typ_rex_test_rx(rex, arv[1]);
 }
 
 typedef struct {

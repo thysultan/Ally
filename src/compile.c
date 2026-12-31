@@ -342,6 +342,8 @@ static int returns_in (Node *node, int skip_functions, int *maybe);
 static int flt_in_object (Node *child, Node *frame);
 /* Whether an expression is a flt value: a flt name, a cast, sqrt, or arithmetic that includes one. */
 static int is_flt_expr (Node *n);
+/* Whether an expression is a string: a string literal, a str name, a str cast, or a concatenation. */
+static int is_str_expr (Node *n);
 /* Compile the trailing statements of a block as a guarded fast copy in front of the general copy. */
 static Text *compile_fast_block (int64_t value, NodeList *entries, size_t start, Node *frame, int64_t stack);
 /* The first of the trailing statements a fast block takes, or the count when none are worth it. */
@@ -469,6 +471,8 @@ static Node *known_callee (Node *callee);
 static int call_ready (Node *id);
 /* Whether a method read on this receiver still holds the function from its object literal. */
 static int method_fixed (Node *recv, Node *key);
+/* The regex literal behind a proven `.test` receiver, or NULL. */
+static Node *rex_test_literal (Node *recv);
 /* Whether a `.test` call can skip the property lookup and call the regex matcher. */
 static int rex_test_direct (Node *recv, Node *key, Node *args);
 /* Fold a constant expression to C text, or NULL when it is not constant. */
@@ -5388,6 +5392,34 @@ static Text *lf_value (Node *n, Node *frame) {
 			int64_t argc = test_args && test_args->child.nodes ? (int64_t)test_args->child.nodes->length : 0;
 			int64_t t = lf_tmp++;
 			Buf buf = buf_new();
+			Node *lit = rex_test_literal(test_recv);
+			if (lit && argc >= 1) {
+				/* The compiled pattern is known, so the matcher does not reload it from the object. */
+				if (argc == 1) {
+					put(&buf, "typ_rex_test_rx(_r");
+					put_i64(&buf, regex_literal_slot(lit));
+					put(&buf, ",");
+					put_text(&buf, lf_value(test_args->child.nodes->items[0], frame));
+					put(&buf, ")");
+					return finish(&buf);
+				}
+				put(&buf, "({i64 _lt");
+				put_i64(&buf, t);
+				put(&buf, "=");
+				put_text(&buf, lf_value(test_args->child.nodes->items[0], frame));
+				put(&buf, ";");
+				for (int64_t i = 1; i < argc; i++) {
+					put(&buf, "(void)(");
+					put_text(&buf, lf_value(test_args->child.nodes->items[i], frame));
+					put(&buf, ");");
+				}
+				put(&buf, "typ_rex_test_rx(_r");
+				put_i64(&buf, regex_literal_slot(lit));
+				put(&buf, ",_lt");
+				put_i64(&buf, t);
+				put(&buf, ");})");
+				return finish(&buf);
+			}
 			put(&buf, "({i64 _lt");
 			put_i64(&buf, t);
 			put(&buf, "[2];{");
@@ -5571,6 +5603,8 @@ static Text *lf_whole_condition (Node *n, Node *frame);
 static Text *lf_whole_loop (Node *n);
 /* Whether a scalar loop can stay on whole-number coefficients. */
 static int lf_whole_ok (Node *n);
+/* The returned expression when fn is a zero-argument function whose body is one return, or NULL. */
+static Node *lf_const_return (Node *fn);
 /* A decimal value expression in the number copy of a fast loop. */
 static Text *lf_num_value (Node *n, Node *frame);
 /* C text for a decimal constant, or NULL. */
@@ -6131,6 +6165,11 @@ static Text *lf_whole_value (Node *n, Node *frame) {
 	if (n->token == token_identifier) return lf_local(n, frame, 0);
 	if (n->value != token_operator) return lf_whole_value(n->child.nodes->items[0], frame);
 	Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
+	if (n->props == token_expression) {
+		Node *fn = known_callee(lhs);
+		Node *expr = fn ? lf_const_return(fn) : NULL;
+		if (expr) return lf_whole_value(expr, frame);
+	}
 	if (n->props == token_addition) return lf_whole_binop("add", lf_whole_value(lhs, frame), lf_whole_value(rhs, frame));
 	if (n->props == token_subtract) return lf_whole_binop("sub", lf_whole_value(lhs, frame), lf_whole_value(rhs, frame));
 	if (n->props == token_multiply) return lf_whole_binop("mul", lf_whole_value(lhs, frame), lf_whole_value(rhs, frame));
@@ -6228,7 +6267,30 @@ static Text *lf_whole_loop (Node *n) {
 	return finish(&buf);
 }
 
-/* a scalar loop stays on integer coefficients when every literal is a whole number and every operator is +, - or * */
+/* Whether n contains no identifier. */
+static int lf_ident_free (Node *n) {
+	if (!n) return 1;
+	if (n->token == token_identifier) return 0;
+	if (n->child_kind != CHILD_NODES || !n->child.nodes) return 1;
+	for (size_t i = 0; i < n->child.nodes->length; i++) if (!lf_ident_free(n->child.nodes->items[i])) return 0;
+	return 1;
+}
+
+/* The returned expression when fn is a zero-argument function whose body is one return, or NULL. */
+static Node *lf_const_return (Node *fn) {
+	if (!fn || !fn->child.nodes || fn->child.nodes->length < 2) return NULL;
+	Node *params = fn->child.nodes->items[0];
+	if (!params || !params->child.nodes || params->child.nodes->length) return NULL;
+	Node *body = fn->child.nodes->items[1];
+	if (!body || body->child_kind != CHILD_NODES || !body->child.nodes || body->child.nodes->length != 1) return NULL;
+	Node *ret = body->child.nodes->items[0];
+	if (!ret || ret->token != token_statement || ret->value != token_return) return NULL;
+	if (ret->child_kind != CHILD_NODES || !ret->child.nodes || ret->child.nodes->length != 1) return NULL;
+	Node *expr = ret->child.nodes->items[0];
+	return expr && lf_ident_free(expr) ? expr : NULL;
+}
+
+/* A scalar loop stays on integer coefficients when every literal is a whole number, every operator is +, - or *, and every call returns a constant whole number. */
 static int lf_whole_ok (Node *n) {
 	if (!n) return 1;
 	if (n->token == token_method) return 0;
@@ -6241,6 +6303,14 @@ static int lf_whole_ok (Node *n) {
 	if (n->token == token_identifier) return 1;
 	if (n->token == token_expression && n->value == token_operator && n->child_kind == CHILD_NODES && n->child.nodes) {
 		int64_t op = n->props;
+		if (op == token_expression) {
+			/* A zero-argument call that returns a constant can stay on the coefficient path. */
+			Node *args = n->child.nodes->length > 1 ? n->child.nodes->items[1] : NULL;
+			if (args && args->child.nodes && args->child.nodes->length) return 0;
+			Node *fn = known_callee(n->child.nodes->items[0]);
+			Node *expr = fn && inline_call_ok(fn, args) ? lf_const_return(fn) : NULL;
+			return expr && lf_whole_ok(expr);
+		}
 		if (op == token_division || op == token_modulous || op == token_assignment_division || op == token_assignment_modulous
 				|| op == token_membership || op == token_assignment_membership) return 0;
 		if (!(op == token_addition || op == token_subtract || op == token_multiply || op == token_assignment
@@ -7667,6 +7737,19 @@ static void put_vl_label (Buf *buf, const char *prefix, int64_t exit) {
 	put(buf, ":;");
 }
 
+/* Whether an expression is a string: a string literal, a str name, a str cast, or a concatenation. */
+static int is_str_expr (Node *n) {
+	n = bind_unwrap(n);
+	if (!n) return 0;
+	if (n->token == token_literal && n->value == token_string) return 1;
+	if (n->token == token_identifier && n->declared == token_string) return 1;
+	if (n->token != token_expression || n->child_kind != CHILD_NODES || !n->child.nodes) return 0;
+	if (n->value == token_operator && n->props == token_string) return 1;
+	if (n->value == token_operator && n->props == token_addition)
+		return is_str_expr(nodes_get(n->child.nodes, 0)) || is_str_expr(nodes_get(n->child.nodes, 1));
+	return 0;
+}
+
 /* Whether an expression is a flt value: a flt name, a cast, sqrt, or arithmetic that includes one. */
 static int is_flt_expr (Node *n) {
 	if (!n) return 0;
@@ -7678,6 +7761,8 @@ static int is_flt_expr (Node *n) {
 			if (n->props == token_float) return 1;
 			switch (n->props) {
 				case token_addition:
+					if (is_str_expr(nodes_get(n->child.nodes, 0)) || is_str_expr(nodes_get(n->child.nodes, 1))) return 0;
+					/* fall through: addition of two numeric operands can still be flt */
 				case token_subtract:
 				case token_multiply:
 				case token_division:
@@ -7880,6 +7965,13 @@ static Text *compile_flt_expr (Node *n, Node *frame, int64_t stack, int64_t inde
 		if (n->value == token_operator) {
 			Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
 			if (n->props == token_float) return compile_flt_expr(rhs, frame, stack, index);
+			if (n->props == token_addition && (is_str_expr(lhs) || is_str_expr(rhs))) {
+				Buf buf = buf_new();
+				put(&buf, "({");
+				{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(0, n, frame, stack, index);emit_sink=emit_inner;}
+				put(&buf, "any_to_f64(rax);})");
+				return finish(&buf);
+			}
 			const char *op = NULL;
 			switch (n->props) {
 				case token_addition: op = "+"; break;
@@ -8604,6 +8696,23 @@ static int rex_test_recv (Node *recv) {
 	return init && init->token == token_literal && init->value == token_regex;
 }
 
+/* The regex literal behind a proven `.test` receiver, or NULL. */
+static Node *rex_test_literal (Node *recv) {
+	recv = bind_unwrap(recv);
+	if (!recv) return NULL;
+	if (recv->token == token_literal && recv->value == token_regex) return recv;
+	if (recv->token != token_identifier) return NULL;
+	int b = bind_of(recv, 0);
+	if (b < 0) return NULL;
+	Node *init = bind_unwrap(bind_hold[b]);
+	if (init && init->token == token_identifier) {
+		int src = bind_of(init, 0);
+		if (src < 0) return NULL;
+		init = bind_unwrap(bind_hold[src]);
+	}
+	return init && init->token == token_literal && init->value == token_regex ? init : NULL;
+}
+
 /* Whether a `.test` call can skip the property lookup and call the regex matcher. */
 static int rex_test_direct (Node *recv, Node *key, Node *args) {
 	if (!key || key->token != token_identifier || !key->child.str || !text_eq(key->child.str, "test")) return 0;
@@ -8616,6 +8725,32 @@ static Text *compile_rex_test (Node *recv, Node *args, Node *frame, int64_t stac
 	int64_t k = call_tmp++;
 	int64_t argc = (args && args->child_kind == CHILD_NODES && args->child.nodes) ? (int64_t)args->child.nodes->length : 0;
 	Buf buf = buf_new();
+	Node *lit = rex_test_literal(recv);
+	if (lit && argc >= 1) {
+		/* The compiled pattern is known, so the matcher does not reload it from the object. */
+		put(&buf, "{");
+		{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(0, method_arg_node(args, 0), frame, stack, index);emit_sink=emit_inner;}
+		if (argc == 1) {
+			put(&buf, "rax=typ_rex_test_rx(_r");
+			put_i64(&buf, regex_literal_slot(lit));
+			put(&buf, ",rax);}");
+			return finish(&buf);
+		}
+		put(&buf, "i64 _rt");
+		put_i64(&buf, k);
+		put(&buf, "=rax;");
+		for (int64_t i = 1; i < argc; i++) {
+			put(&buf, "{");
+			{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(0, method_arg_node(args, (size_t)i), frame, stack, index);emit_sink=emit_inner;}
+			put(&buf, "}");
+		}
+		put(&buf, "rax=typ_rex_test_rx(_r");
+		put_i64(&buf, regex_literal_slot(lit));
+		put(&buf, ",_rt");
+		put_i64(&buf, k);
+		put(&buf, ");}");
+		return finish(&buf);
+	}
 	put(&buf, "{i64 _rt");
 	put_i64(&buf, k);
 	put(&buf, "[2];{");
@@ -12105,7 +12240,7 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 			: ";p64 slt;rax=any_to_idx_i(_ii,rbx,&slt,pbx);pax=slt;}}");
 		return emit_leave(emit_saved, finish(&buf));
 	}
-	if (is_flt_expr(lhs) || is_flt_expr(rhs)) {
+	if (!(value == token_addition && (is_str_expr(lhs) || is_str_expr(rhs))) && (is_flt_expr(lhs) || is_flt_expr(rhs))) {
 		const char *cmp = NULL;
 		switch (value) {
 			case token_less_than: cmp = "<"; break;

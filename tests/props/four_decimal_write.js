@@ -1,3 +1,5 @@
+const propsStart = performance.now()
+
 const N = 20000000
 const arr = [
 	{x: 1, y: 2, z: 3, w: 4}, {x: 2, y: 3, z: 4, w: 5},
@@ -16,3 +18,4 @@ function run () {
 }
 
 console.log(run())
+console.log('props-elapsed-ms', performance.now() - propsStart)

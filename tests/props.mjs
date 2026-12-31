@@ -1,7 +1,9 @@
 // Runs property-access microbenchmarks in tests/props against Node. Each benchmark is a pair,
 // name.ally (or name_flt.ally / name_int.ally) and name.js, at the same problem size. Each program runs once;
-// that wall time and its peak memory are reported. Ally's output is checked against its own reference,
-// name.out (written with --update), and compared with Node's.
+// that internal time and its peak memory are reported. Each program prints `props-elapsed-ms <ms>` as
+// its last line, measuring its own work with performance.now(); the runner removes that line before
+// checking the output. Ally's output is checked against its own reference, name.out (written with
+// --update), and compared with Node's.
 // Objects created in a timed loop are stored in a live binding, so Node has to allocate them.
 import {readFileSync, writeFileSync, readdirSync, existsSync} from 'node:fs'
 import {join, dirname, basename} from 'node:path'
@@ -16,13 +18,25 @@ const update = args.includes('--update')
 const filter = args.find(arg => !arg.startsWith('--'))
 const RUNS = 1
 
-// wall time in ms and peak resident memory in MB, measured by /usr/bin/time -l (macOS)
+// internal time in ms and peak resident memory in MB; memory is measured by /usr/bin/time -l (macOS)
 function measure (command, commandArgs) {
-	const started = performance.now()
 	const run = spawnSync('/usr/bin/time', ['-l', command, ...commandArgs], {encoding: 'utf8', timeout: 600000, maxBuffer: 1 << 28})
-	const wall = performance.now() - started
-	const rss = /(\d+)\s+maximum resident set size/.exec(run.stderr)
-	return {wall, rss: rss ? Number(rss[1]) / (1 << 20) : NaN, status: run.status, signal: run.signal, stdout: run.stdout, stderr: run.stderr}
+	let stdout = run.stdout ?? ''
+	let stderr = run.stderr ?? ''
+	let status = run.status
+	const rss = /(\d+)\s+maximum resident set size/.exec(stderr)
+	let wall = NaN
+	if (status === 0) {
+		const timing = /(^|\n)props-elapsed-ms (\d+(?:\.\d+)?(?:e[+-]?\d+)?)\n$/.exec(stdout)
+		if (timing) {
+			wall = Number(timing[2])
+			stdout = stdout.slice(0, timing.index + timing[1].length)
+		} else {
+			status = 1
+			stderr = 'missing or invalid internal timing'
+		}
+	}
+	return {wall, rss: rss ? Number(rss[1]) / (1 << 20) : NaN, status, signal: run.signal, stdout, stderr}
 }
 
 function best (command, commandArgs) {
@@ -50,9 +64,19 @@ for (const entry of readdirSync(here).filter(name => name.endsWith('.ally')).sor
 	const binary = build.stdout.trim()
 	const a = best(binary, [])
 	const node = join(here, `${name.replace(/_(flt|int)$/, '')}.js`)
+	if (!existsSync(node)) {
+		console.log(`FAIL ${name} (missing ${basename(node)})`)
+		failed = true
+		continue
+	}
 	const n = best(process.execPath, [node])
 	if (a.status !== 0) {
 		console.log(`FAIL ${name} (ally exit ${a.status ?? a.signal})\n${a.stderr}`)
+		failed = true
+		continue
+	}
+	if (n.status !== 0) {
+		console.log(`FAIL ${name} (node exit ${n.status ?? n.signal})\n${n.stderr}`)
 		failed = true
 		continue
 	}

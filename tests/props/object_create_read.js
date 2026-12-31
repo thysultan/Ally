@@ -1,3 +1,5 @@
+const propsStart = performance.now()
+
 const N = 5000000
 let held = null
 
@@ -16,3 +18,4 @@ function run () {
 }
 
 console.log(run())
+console.log('props-elapsed-ms', performance.now() - propsStart)
