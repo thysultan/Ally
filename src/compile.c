@@ -479,6 +479,32 @@ static void prim_mark (Node *id);
 static void shape_analyze (Node *program);
 /* Whether a call of this function with these arguments can be inlined. */
 static int inline_call_ok (Node *fn, Node *args);
+/* The object or regex literal a factory call returns, or NULL. */
+static Node *factory_call_lit (Node *n);
+/* Whether this literal is the value an inlined factory returns. */
+static int factory_ret_lit (Node *lit);
+/* The factory function that returns this literal, or NULL. */
+static Node *factory_lit_fn (Node *lit);
+/* Prove which inlinable functions return one fresh object or regex literal. */
+static void factory_analyze (Node *program);
+/* Fail factory static sites whose callers overlap or keep two results live. */
+static void factory_stat_check (Node *program);
+/* Fail factory scalar sites whose callers overlap. */
+static void factory_scar_check (Node *program);
+/* Whether this literal should fill scalar slots at the current compile site. */
+static int scar_fill_here (Node *lit);
+/* Whether this node is a factory call whose returned literal is scalar-replaced. */
+static int scar_call_fill (Node *n);
+/* Drop one scalar site. */
+static void scar_fail (int s);
+/* Analysis index of a scalar site, or -1. */
+static int scar_index (Node *n);
+/* Whether a node is a sealable object literal. */
+static int stat_is_object (Node *n);
+/* Whether a node is a regex literal. */
+static int stat_is_regex (Node *n);
+/* Whether an argument list has this length and no rest argument. */
+static int args_plain (Node *args, size_t count);
 /* How many argument-area slots the inlined body needs. */
 static int64_t inline_stack_need (Node *n, int64_t need);
 /* Slots an inlined body needs for its parameters and locals. */
@@ -566,6 +592,10 @@ static int cf_program_ready (Node *program);
 static size_t cf_region (Buf *buf, NodeList *entries, size_t at, Node *block, int64_t value, int64_t stack, int in_loop);
 /* Whether a while uses ordered number comparisons and only updates decimal locals. */
 static int cf_while_ok (Node *n);
+/* Whether a counted fast loop can run two certified regions side by side. */
+static int cf_pair_for_ok (Node *n);
+/* Emit a counted fast loop that interleaves two certified regions. */
+static Text *cf_pair_for (Node *n);
 
 /* Analyze the program, compile its body, wrap it when the certified path fits, and assemble the C file. */
 Text *compile_program (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
@@ -1239,7 +1269,7 @@ static Text *compile_literal_regex (Node *child) {
 	int64_t flags = regex_string_slot(state_regex_flags->items[slot]);
 	int64_t source_key = string_slot(text_ascii("source"));
 	int64_t flags_key = string_slot(text_ascii("flags"));
-	if (child->scalar) return scar_fill(child, NULL, 0, 0);
+	if (scar_fill_here(child)) return scar_fill(child, NULL, 0, 0);
 	if (child->statik) {
 		static_note_regex(child, slot, source, flags, source_key, flags_key);
 		put(&buf, "rax=sub_to_any(_st");
@@ -1452,7 +1482,7 @@ static Text *compile_children (int64_t value, Node *child, Node *frame, int64_t 
 	Buf buf = buf_new();
 	Node *outer_seal = lit_seal;
 	Node *seal = value == token_subroutine && lit_sealable(child) ? child : NULL;
-	if (child->scalar && child->token == token_subroutine) return scar_fill(child, child, stack, index);
+	if (scar_fill_here(child) && child->token == token_subroutine) return scar_fill(child, child, stack, index);
 	if (seal && child->statik && !child->extra_cap) {
 		static_note_object(child, index);
 		put(&buf, "i64 rsi=0;i64 rdi=");
@@ -4908,7 +4938,7 @@ static int lf_statement_ok (Node *n, Node *frame) {
 	Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
 	int plain = n->props == token_initialize || n->props == token_assignment;
 	if (lhs && lhs->token == token_identifier && !is_int_id(lhs)) {
-		if (plain && bind_unwrap(rhs) && bind_unwrap(rhs)->scalar) return lf_value_ok(rhs, frame);
+		if (plain && (scar_fill_here(bind_unwrap(rhs)) || scar_call_fill(rhs))) return lf_value_ok(rhs, frame);
 		if (!lf_value_var(lhs, frame)) return 0;
 		if (n->props == token_increment || n->props == token_decrement) return 1;
 		return (plain || lf_compound(n->props)) && lf_value_ok(rhs, frame);
@@ -5121,6 +5151,20 @@ static Text *lf_inline (Node *n, Node *frame) {
 		put(&buf, "]=");
 		put_text(&buf, lf_value(args->child.nodes->items[i], frame));
 		put(&buf, ";");
+		/* fast-loop values are boxed; int and float parameters are stored raw, as compile_inline_call does */
+		if (p->declared == token_integer || p->declared == token_float) {
+			put(&buf, "_il");
+			put_i64(&buf, label);
+			put(&buf, "[");
+			put_i64(&buf, p->index);
+			put(&buf, "]=");
+			put(&buf, p->declared == token_integer ? "any_to_int(" : "f64_to_bits(any_to_f64(");
+			put(&buf, "_il");
+			put_i64(&buf, label);
+			put(&buf, "[");
+			put_i64(&buf, p->index);
+			put(&buf, p->declared == token_integer ? "]);" : "]));");
+		}
 	}
 	int arity = memo_arity(fn);
 	int64_t fid = fun_lookup(fn);
@@ -5213,7 +5257,7 @@ static Text *lf_value (Node *n, Node *frame) {
 		Text *folded = prim_fold(n);
 		if (folded) return folded;
 	}
-	if (n && n->scalar) {
+	if (scar_fill_here(n)) {
 		Buf buf = buf_new();
 		put(&buf, "({");
 		scar_fill_into(&buf, n, frame, 0, 0);
@@ -5223,8 +5267,18 @@ static Text *lf_value (Node *n, Node *frame) {
 	if (n && flt_field_key(n) && scar_site(nodes_get(n->child.nodes, 0)) >= 0) {
 		int s = scar_site(nodes_get(n->child.nodes, 0));
 		int f = scar_field(s, flt_field_key(n));
-		Node *lit = bind_unwrap(nodes_get(n->child.nodes, 0));
-		if (lit && lit->scalar) {
+		Node *recv = nodes_get(n->child.nodes, 0);
+		Node *lit = bind_unwrap(recv);
+		if (scar_call_fill(recv)) {
+			Buf buf = buf_new();
+			put(&buf, "({");
+			put_text(&buf, lf_inline(bind_unwrap(recv), frame));
+			put(&buf, ";");
+			put_text(&buf, scar_slot(s, f));
+			put(&buf, ";})");
+			return finish(&buf);
+		}
+		if (scar_fill_here(lit)) {
 			Buf buf = buf_new();
 			put(&buf, "({");
 			scar_fill_into(&buf, lit, frame, 0, 0);
@@ -5643,8 +5697,11 @@ static Text *lf_statement (Node *n, Node *frame) {
 	Node *lhs = nodes_get(n->child.nodes, 0), *rhs = nodes_get(n->child.nodes, 1);
 	Buf buf = buf_new();
 	if (lhs->token == token_identifier && (n->props == token_initialize || n->props == token_assignment)
-			&& bind_unwrap(rhs) && bind_unwrap(rhs)->scalar) {
-		scar_fill_into(&buf, bind_unwrap(rhs), frame, 0, 0);
+			&& (scar_fill_here(bind_unwrap(rhs)) || scar_call_fill(rhs))) {
+		if (scar_call_fill(rhs)) {
+			put_text(&buf, lf_inline(bind_unwrap(rhs), frame));
+			put(&buf, ";");
+		} else scar_fill_into(&buf, bind_unwrap(rhs), frame, 0, 0);
 		emit_sink = emit_saved;
 		return emit_leave(emit_saved, finish(&buf));
 	}
@@ -5653,6 +5710,10 @@ static Text *lf_statement (Node *n, Node *frame) {
 		int s = scar_site(nodes_get(lhs->child.nodes, 0));
 		int f = scar_field(s, flt_field_key(lhs));
 		int plain = n->props == token_initialize || n->props == token_assignment;
+		if (scar_call_fill(nodes_get(lhs->child.nodes, 0))) {
+			put_text(&buf, lf_inline(bind_unwrap(nodes_get(lhs->child.nodes, 0)), frame));
+			put(&buf, ";");
+		}
 		put_scar_slot(&buf, s, f);
 		put(&buf, "=");
 		if (plain) put_text(&buf, lf_value(rhs, frame));
@@ -6515,6 +6576,7 @@ static Text *lf_num_loop (Node *n) {
 /* Compile the body of a fast loop. */
 static Text *lf_loop_body (Node *n) {
 	NodeList *parts = n->child.nodes;
+	if (n->value != token_while && cf_pair_for_ok(n)) return cf_pair_for(n);
 	Buf buf = buf_new();
 	put(&buf, "{");
 	if (n->value == token_while) {
@@ -7679,8 +7741,14 @@ static Text *compile_flt_expr (Node *n, Node *frame, int64_t stack, int64_t inde
 	}
 	if (flt_field_key(n) && scar_site(nodes_get(n->child.nodes, 0)) >= 0) {
 		Buf buf = buf_new();
+		Node *recv = nodes_get(n->child.nodes, 0);
 		put(&buf, "any_to_f64(");
-		put_text(&buf, scar_slot(scar_site(nodes_get(n->child.nodes, 0)), scar_field(scar_site(nodes_get(n->child.nodes, 0)), flt_field_key(n))));
+		if (scar_call_fill(recv)) {
+			put(&buf, "({");
+			{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(token_expression, recv, frame, stack, index);emit_sink=emit_inner;}
+			put_text(&buf, scar_slot(scar_site(recv), scar_field(scar_site(recv), flt_field_key(n))));
+			put(&buf, ";})");
+		} else put_text(&buf, scar_slot(scar_site(recv), scar_field(scar_site(recv), flt_field_key(n))));
 		put(&buf, ")");
 		return finish(&buf);
 	}
@@ -7891,6 +7959,8 @@ static int ready_n, ready_cap;
 static int *ready_tab, ready_tab_cap;
 static int *flow_tab, flow_tab_cap;
 static int *inline_ok_fn, *inline_pure_fn, *memo_pure_fn, *memo_need_fn;
+static Node **fun_ret_lit;
+static unsigned char *fun_ret_ok;
 static void memo_classify (Node *program);
 
 typedef struct { Node *frame; int64_t slot; } BindKey;
@@ -8905,10 +8975,12 @@ static void init_walk (Node *n, unsigned char *ready) {
 	}
 }
 
-/* Whether an identifier is declared by this function or by a block inside it. */
+/* Whether an identifier is declared by this function or by a block inside it.
+   Object-literal fields live on the literal frame, not in the inline slot array. */
 static int inline_local_id (Node *id, Node *fn) {
 	if (!id || id->token != token_identifier || id->global || id->self || !fn) return 0;
 	Node *target = id->target ? id->target : id->frame;
+	if (target && target->token == token_subroutine && target->types == token_subroutine) return 0;
 	for (int hops = 0; target && hops < 64; hops++, target = target->frame) if (target == fn) return 1;
 	return 0;
 }
@@ -8948,14 +9020,14 @@ static int inline_name_id (Node *id) {
 	return id && id->token == token_identifier && !id->self;
 }
 
-/* A pure body may use its own locals and other variables, including array literals and index
-   reads. It still makes no ordinary object, and it calls only a stable name. Statement blocks
-   are part of that body. Memoization keeps the closed form, which still rejects a fresh array. */
+/* A pure body may use its own locals and other variables, including array and object literals
+   and index reads. It calls only a stable name. Statement blocks are part of that body.
+   Memoization keeps the closed form, which still rejects a fresh array or object. */
 static int inline_pure (Node *n, Node *fn, int closed) {
 	if (!n) return 1;
 	if (n->token == token_literal && (n->value == token_function || n->props == token_function)) return 0;
 	if (n->token == token_identifier) return closed ? inline_owned_id(n, fn) : inline_name_id(n);
-	if (n->token == token_subroutine && n->types == token_subroutine) return 0;
+	if (closed && n->token == token_subroutine && n->types == token_subroutine) return 0;
 	if (closed && n->token == token_subroutine && n->types == token_membership) return 0;
 	if (closed && n->token == token_membership) return 0;
 	if (n->token == token_statement && (n->value == token_try || n->value == token_throw || n->value == token_break
@@ -9105,6 +9177,124 @@ static void inline_classify (void) {
 			}
 		}
 	}
+}
+
+/* Whether every return in this function yields the same fresh literal, written to *lit. */
+static int factory_ret_scan (Node *n, Node *fn, Node **lit) {
+	if (!n) return 1;
+	if (n != fn && n->token == token_literal && n->value == token_function) return 1;
+	if (n->token == token_statement && n->value == token_return) {
+		Node *value = n->child_kind == CHILD_NODES && n->child.nodes && n->child.nodes->length
+			? bind_unwrap(n->child.nodes->items[0]) : NULL;
+		if (!value || !(stat_is_object(value) || stat_is_regex(value))) return 0;
+		if (*lit && *lit != value) return 0;
+		*lit = value;
+		return 1;
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) {
+			if (!factory_ret_scan(n->child.nodes->items[i], fn, lit)) return 0;
+		}
+	}
+	if (n->superclass && !factory_ret_scan(n->superclass, fn, lit)) return 0;
+	return 1;
+}
+
+/* A call that analysis can treat as the factory body, without codegen's tail and depth limits. */
+static int factory_call_plain (Node *fn, Node *args) {
+	if (!inline_fn_ok(fn) || !inline_params_ok(fn)) return 0;
+	Node *params = fn->child.nodes->items[0];
+	return args_plain(args, params->child.nodes->length);
+}
+
+/* Drop a factory whose name is used as a value, or whose call cannot be inlined. */
+static void factory_use_walk (Node *n) {
+	if (!n) return;
+	if (n->token == token_expression && n->value == token_operator && n->child_kind == CHILD_NODES && n->child.nodes) {
+		Node *lhs = n->child.nodes->length ? n->child.nodes->items[0] : NULL;
+		Node *rhs = n->child.nodes->length > 1 ? n->child.nodes->items[1] : NULL;
+		if (n->props == token_expression && lhs) {
+			Node *fn = known_callee(lhs);
+			int64_t name = fun_lookup(fn);
+			if (name >= 0 && name < fun_n && fun_ret_ok[name]) {
+				if (!factory_call_plain(fn, rhs)) fun_ret_ok[name] = 0;
+				factory_use_walk(rhs);
+				return;
+			}
+			factory_use_walk(lhs);
+			factory_use_walk(rhs);
+			return;
+		}
+		if (assign_op(n->props)) {
+			Node *target = bind_unwrap(lhs);
+			if (!target || target->token != token_identifier) factory_use_walk(lhs);
+			factory_use_walk(rhs);
+			return;
+		}
+	}
+	if (n->token == token_identifier) {
+		Node *fn = stable_callee(n);
+		int64_t name = fun_lookup(fn);
+		if (name >= 0 && name < fun_n) fun_ret_ok[name] = 0;
+		return;
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) factory_use_walk(n->child.nodes->items[i]);
+	}
+	if (n->superclass) factory_use_walk(n->superclass);
+	if (n->module) factory_use_walk(n->module);
+}
+
+/* The object or regex literal a factory call returns, or NULL. */
+static Node *factory_call_lit (Node *n) {
+	n = bind_unwrap(n);
+	if (!n || n->token != token_expression || n->value != token_operator || n->props != token_expression
+			|| n->child_kind != CHILD_NODES || !n->child.nodes || !n->child.nodes->length) return NULL;
+	Node *fn = known_callee(n->child.nodes->items[0]);
+	int64_t name = fun_lookup(fn);
+	if (name < 0 || name >= fun_n || !fun_ret_ok || !fun_ret_ok[name]) return NULL;
+	return fun_ret_lit[name];
+}
+
+/* Whether this literal is the value an inlined factory returns. */
+static int factory_ret_lit (Node *lit) {
+	return factory_lit_fn(lit) != NULL;
+}
+
+/* The factory function that returns this literal, or NULL. */
+static Node *factory_lit_fn (Node *lit) {
+	if (!lit || !fun_ret_lit || !fun_ret_ok) return NULL;
+	for (int i = 0; i < fun_n; i++) {
+		if (fun_ret_ok[i] && fun_ret_lit[i] == lit) return fun_nodes[i];
+	}
+	return NULL;
+}
+
+/* The factory literal this function returns, or NULL. */
+static Node *factory_fn_lit (Node *fn) {
+	int64_t name = fun_lookup(fn);
+	if (name < 0 || name >= fun_n || !fun_ret_ok || !fun_ret_ok[name]) return NULL;
+	return fun_ret_lit[name];
+}
+
+/* Prove which inlinable functions return one fresh object or regex literal. */
+static void factory_analyze (Node *program) {
+	int side = fun_n > 0 ? fun_n : 1;
+	fun_ret_lit = realloc(fun_ret_lit, (size_t)side * sizeof(Node *));
+	fun_ret_ok = realloc(fun_ret_ok, (size_t)side);
+	if (!fun_ret_lit || !fun_ret_ok) ally_fatal("ally: out of memory");
+	for (int i = 0; i < fun_n; i++) {
+		fun_ret_lit[i] = NULL;
+		fun_ret_ok[i] = 0;
+		Node *fn = fun_nodes[i];
+		if (!inline_fn_ok(fn) || !fn->child.nodes || fn->child.nodes->length < 2) continue;
+		Node *body = fn->child.nodes->items[1];
+		Node *lit = NULL;
+		if (!stmt_always_returns(body) || !factory_ret_scan(body, fn, &lit) || !lit) continue;
+		fun_ret_lit[i] = lit;
+		fun_ret_ok[i] = 1;
+	}
+	factory_use_walk(program);
 }
 
 static void rex_id_walk (Node *n, int safe);
@@ -9378,6 +9568,11 @@ static int stat_site_of (Node *n) {
 			return s < stat_n && stat_ok[s] ? s : -1;
 		}
 	}
+	Node *lit = factory_call_lit(n);
+	if (lit && lit->static_id > 0) {
+		int s = stat_index(lit);
+		return s >= 0 && stat_ok[s] ? s : -1;
+	}
 	return -1;
 }
 
@@ -9469,7 +9664,7 @@ static void stat_touch (Node *n, int safe, Node *fn) {
 		stat_fail(s);
 		return;
 	}
-	if (stat_runtime[s] && stat_reentry[s] && fn != stat_fn[s]) stat_fail(s);
+	if (stat_runtime[s] && stat_reentry[s] && fn != stat_fn[s] && !factory_ret_lit(stat_node[s])) stat_fail(s);
 }
 
 static void stat_walk (Node *n, int safe, Node *fn);
@@ -9495,11 +9690,16 @@ static void stat_walk (Node *n, int safe, Node *fn) {
 		if (n->superclass) stat_walk(n->superclass, 0, n);
 		return;
 	}
-	if (n->static_id > 0 || n->token == token_identifier) {
+	if (n->static_id > 0 || n->token == token_identifier || factory_call_lit(n)) {
 		int s = stat_site_of(n);
 		if (s >= 0) {
 			stat_touch(n, safe, fn);
 			if (n->token == token_identifier) return;
+			if (factory_call_lit(n)) {
+				Node *args = n->child.nodes && n->child.nodes->length > 1 ? n->child.nodes->items[1] : NULL;
+				stat_walk_list(args, 0, fn);
+				return;
+			}
 		} else if (n->token == token_identifier) return;
 	}
 	if (n->token == token_literal && n->value == token_regex) return;
@@ -9531,7 +9731,11 @@ static void stat_walk (Node *n, int safe, Node *fn) {
 	}
 	if (n->token == token_statement && (n->value == token_return || n->value == token_throw || n->value == token_yield)
 			&& n->child.nodes) {
-		for (size_t i = 0; i < n->child.nodes->length; i++) stat_walk(n->child.nodes->items[i], 0, fn);
+		Node *lit = factory_fn_lit(fn);
+		for (size_t i = 0; i < n->child.nodes->length; i++) {
+			Node *value = bind_unwrap(n->child.nodes->items[i]);
+			stat_walk(n->child.nodes->items[i], lit && value == lit && n->value == token_return ? 1 : 0, fn);
+		}
 		return;
 	}
 	if (n->token == token_expression && n->value == token_operator && n->child.nodes) {
@@ -9544,7 +9748,7 @@ static void stat_walk (Node *n, int safe, Node *fn) {
 			int b = lu && lu->token == token_identifier ? bind_of(lu, 0) : -1;
 			if (stat_var_bind(b) && s >= 0) {
 				Node *owner = bind_frame[b] ? stat_owner(bind_frame[b]) : NULL;
-				if (owner != stat_fn[s]) {
+				if (owner != stat_fn[s] && !factory_ret_lit(stat_node[s])) {
 					stat_fail(s);
 					stat_walk(rhs, 0, fn);
 				} else {
@@ -9618,6 +9822,97 @@ static void stat_walk (Node *n, int safe, Node *fn) {
 	if (n->module) stat_walk(n->module, 0, fn);
 }
 
+/* Count factory calls and holders of one static site under an expression. */
+static int factory_stat_values (Node *n, Node *lit, int s) {
+	if (!n) return 0;
+	if (n->token == token_literal && n->value == token_function) return 0;
+	n = bind_unwrap(n);
+	if (!n) return 0;
+	if (factory_call_lit(n) == lit) return 1;
+	if (n->token == token_identifier) {
+		int b = bind_of(n, 0);
+		return b >= 0 && stat_bind && stat_bind[b] == s + 1;
+	}
+	int count = 0;
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) count += factory_stat_values(n->child.nodes->items[i], lit, s);
+	}
+	return count;
+}
+
+/* Fail a factory static site when one expression keeps two of its results live. */
+static void factory_stat_live (Node *n) {
+	if (!n) return;
+	if (n->token == token_expression && n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (int s = 0; s < stat_n; s++) {
+			if (!stat_ok[s] || !factory_ret_lit(stat_node[s])) continue;
+			if (factory_stat_values(n, stat_node[s], s) >= 2) stat_fail(s);
+		}
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) factory_stat_live(n->child.nodes->items[i]);
+	}
+	if (n->superclass) factory_stat_live(n->superclass);
+	if (n->module) factory_stat_live(n->module);
+}
+
+/* Fail a factory site when the function that calls it can overlap itself. */
+static void factory_host_walk (Node *n, Node *host, int scalar) {
+	if (!n) return;
+	if (n->token == token_literal && n->value == token_function) {
+		if (n->child_kind == CHILD_NODES && n->child.nodes) {
+			for (size_t i = 0; i < n->child.nodes->length; i++) factory_host_walk(n->child.nodes->items[i], n, scalar);
+		}
+		if (n->superclass) factory_host_walk(n->superclass, n, scalar);
+		return;
+	}
+	Node *lit = factory_call_lit(n);
+	if (lit && host && (stat_fn_overlap(host) || stat_unknown_call(host, host))) {
+		if (scalar) {
+			int s = scar_index(lit);
+			if (s >= 0) scar_fail(s);
+		} else {
+			int s = stat_index(lit);
+			if (s >= 0) stat_fail(s);
+		}
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes) {
+		for (size_t i = 0; i < n->child.nodes->length; i++) factory_host_walk(n->child.nodes->items[i], host, scalar);
+	}
+	if (n->superclass) factory_host_walk(n->superclass, host, scalar);
+	if (n->module) factory_host_walk(n->module, host, scalar);
+}
+
+/* Fail factory static sites whose callers overlap or keep two results live. */
+static void factory_stat_check (Node *program) {
+	factory_host_walk(program, NULL, 0);
+	factory_stat_live(program);
+	for (int s = 0; s < stat_n; s++) {
+		if (!stat_ok[s] || !factory_ret_lit(stat_node[s])) continue;
+		int held = 0;
+		for (int b = 0; b < bind_n; b++) if (stat_bind && stat_bind[b] == s + 1) held++;
+		if (held > 1) stat_fail(s);
+	}
+}
+
+/* Fail factory scalar sites whose callers overlap. */
+static void factory_scar_check (Node *program) {
+	factory_host_walk(program, NULL, 1);
+}
+
+/* Whether this literal should fill scalar slots at the current compile site. */
+static int scar_fill_here (Node *lit) {
+	if (!lit || !lit->scalar) return 0;
+	Node *fn = factory_lit_fn(lit);
+	return !fn || inline_fn == fn;
+}
+
+/* Whether this node is a factory call whose returned literal is scalar-replaced. */
+static int scar_call_fill (Node *n) {
+	Node *lit = factory_call_lit(n);
+	return lit && lit->scalar;
+}
+
 static void static_analyze (Node *program) {
 	stat_n = 0;
 	stat_emit = 0;
@@ -9627,6 +9922,7 @@ static void static_analyze (Node *program) {
 	if (!stat_bind) ally_fatal("ally: out of memory");
 	for (int i = 0; i < bind_n; i++) stat_bind[i] = 0;
 	stat_walk(program, 0, NULL);
+	factory_stat_check(program);
 	for (int s = 0; s < stat_n; s++) {
 		if (!stat_ok[s]) continue;
 		if (stat_runtime[s] && (stat_fn_overlap(stat_fn[s]) || (stat_fn[s] && stat_unknown_call(stat_fn[s], stat_fn[s]))))
@@ -9783,6 +10079,8 @@ static int scar_site (Node *n) {
 			return s < scar_emit && scar_node[s] && scar_node[s]->scalar ? s : -1;
 		}
 	}
+	Node *lit = factory_call_lit(n);
+	if (lit && lit->scalar && lit->scalar_id >= 0 && lit->scalar_id < scar_emit) return (int)lit->scalar_id;
 	return -1;
 }
 
@@ -9847,6 +10145,11 @@ static int scar_site_walk (Node *n) {
 			s = scar_bind[b] - 1;
 			return s < scar_n && scar_ok[s] ? s : -1;
 		}
+	}
+	Node *lit = factory_call_lit(n);
+	if (lit) {
+		s = scar_index(lit);
+		return s >= 0 && scar_ok[s] ? s : -1;
 	}
 	return -1;
 }
@@ -9915,11 +10218,16 @@ static void scar_walk (Node *n, int safe, Node *fn) {
 		if (n->superclass) scar_walk(n->superclass, 0, n);
 		return;
 	}
-	if (n->scalar_id > 0 || n->token == token_identifier) {
+	if (n->scalar_id > 0 || n->token == token_identifier || factory_call_lit(n)) {
 		int s = scar_site_walk(n);
 		if (s >= 0) {
 			scar_touch(n, safe);
 			if (n->token == token_identifier) return;
+			if (factory_call_lit(n)) {
+				Node *args = n->child.nodes && n->child.nodes->length > 1 ? n->child.nodes->items[1] : NULL;
+				scar_walk_list(args, 0, fn);
+				return;
+			}
 		} else if (n->token == token_identifier) return;
 	}
 	if (n->token == token_literal && n->value == token_regex) return;
@@ -9941,7 +10249,7 @@ static void scar_walk (Node *n, int safe, Node *fn) {
 			int b = lu && lu->token == token_identifier ? bind_of(lu, 0) : -1;
 			if (stat_var_bind(b) && s >= 0) {
 				Node *owner = bind_frame[b] ? stat_owner(bind_frame[b]) : NULL;
-				if (owner != scar_fn[s]) {
+				if (owner != scar_fn[s] && !factory_ret_lit(scar_node[s])) {
 					scar_fail(s);
 					scar_walk(rhs, 0, fn);
 				} else {
@@ -10048,7 +10356,11 @@ static void scar_walk (Node *n, int safe, Node *fn) {
 	}
 	if (n->token == token_statement && (n->value == token_return || n->value == token_throw || n->value == token_yield)
 			&& n->child.nodes) {
-		for (size_t i = 0; i < n->child.nodes->length; i++) scar_walk(n->child.nodes->items[i], 0, fn);
+		Node *lit = factory_fn_lit(fn);
+		for (size_t i = 0; i < n->child.nodes->length; i++) {
+			Node *value = bind_unwrap(n->child.nodes->items[i]);
+			scar_walk(n->child.nodes->items[i], lit && value == lit && n->value == token_return ? 1 : 0, fn);
+		}
 		return;
 	}
 	if (n->token == token_statement && (n->value == token_if || n->value == token_while) && n->child.nodes && n->child.nodes->length) {
@@ -10071,6 +10383,7 @@ static void scalar_analyze (Node *program) {
 	if (!scar_bind) ally_fatal("ally: out of memory");
 	for (int i = 0; i < bind_n; i++) scar_bind[i] = 0;
 	scar_walk(program, 0, NULL);
+	factory_scar_check(program);
 	for (int s = 0; s < scar_n; s++) {
 		if (!scar_ok[s]) continue;
 		if (scar_frame_value(scar_node[s])) scar_fail(s);
@@ -10145,7 +10458,7 @@ static void scar_fill_into (Buf *buf, Node *lit, Node *frame, int64_t stack, int
 		for (size_t i = 0; i < lit->child.nodes->length; i++) {
 			Node *e = lit->child.nodes->items[i];
 			Node *val = e && e->child.nodes && e->child.nodes->length > 1 ? e->child.nodes->items[1] : e;
-			if (lf_live) {
+			if (lf_live && !inline_fn) {
 				put_scar_slot(buf, s, (int)i);
 				put(buf, "=");
 				put_text(buf, lf_value(val, frame));
@@ -10310,6 +10623,7 @@ static void bind_analyze (Node *program) {
 		if (!inline_ok_fn || !inline_pure_fn || !memo_pure_fn || !memo_need_fn) ally_fatal("ally: out of memory");
 		inline_classify();
 		memo_classify(program);
+		factory_analyze(program);
 	}
 	rex_intern_analyze(program);
 	static_analyze(program);
@@ -11396,14 +11710,37 @@ static Text *compile_operator (int64_t value, NodeList *child, Node *frame, int6
 	Node *lhs = nodes_get(child, 0), *rhs = nodes_get(child, 1);
 	int used = child != discarded_op;
 	if ((value == token_properties || value == token_properties_optional) && scar_site(lhs) >= 0 && scar_key_node(rhs)) {
+		if (scar_call_fill(lhs)) {
+			Buf buf = buf_new();
+			int s = scar_site(lhs), f = scar_field(scar_site(lhs), rhs);
+			put(&buf, "{");
+			{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(token_expression, lhs, frame, stack, index);emit_sink=emit_inner;}
+			put(&buf, "rax=");
+			put_text(&buf, scar_slot(s, f));
+			put(&buf, ";}");
+			return emit_leave(emit_saved, finish(&buf));
+		}
 		return emit_leave(emit_saved, scar_read(lhs, rhs, frame, stack, index));
 	}
 	if ((value == token_assignment_properties || value == token_assignment_properties_optional)
 			&& scar_site(lhs) >= 0 && scar_key_node(rhs)) {
+		if (scar_call_fill(lhs)) {
+			Buf buf = buf_new();
+			put(&buf, "{");
+			{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(token_expression, lhs, frame, stack, index);emit_sink=emit_inner;}
+			put_text(&buf, scar_place(lhs, rhs, frame, stack, index));
+			put(&buf, "}");
+			return emit_leave(emit_saved, finish(&buf));
+		}
 		Text *place = scar_place(lhs, rhs, frame, stack, index);
 		if (place) return emit_leave(emit_saved, place);
 	}
-	if ((value == token_initialize || value == token_assignment) && bind_unwrap(rhs) && bind_unwrap(rhs)->scalar) {
+	if ((value == token_initialize || value == token_assignment) && (scar_fill_here(bind_unwrap(rhs)) || scar_call_fill(rhs))) {
+		if (scar_call_fill(rhs)) {
+			Buf buf = buf_new();
+			{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(token_expression, rhs, frame, stack, index);emit_sink=emit_inner;}
+			return emit_leave(emit_saved, finish(&buf));
+		}
 		Buf buf = buf_new();
 		put_text(&buf, scar_fill(bind_unwrap(rhs), frame, stack, index));
 		return emit_leave(emit_saved, finish(&buf));

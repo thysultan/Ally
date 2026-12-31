@@ -2322,7 +2322,7 @@ hot int cf_whole (cfv a, i64 *k) {
 hot int cf_le (cfv a, cfv b) {
 	i64 ia, ib;
 	if (cf_whole(a, &ia) && cf_whole(b, &ib)) return ia <= ib;
-	if (!isfinite(a.v) || !isfinite(b.v) || !isfinite(a.e) || !isfinite(b.e) || a.e > 1e-3 || b.e > 1e-3) return -1;
+	if (!isfinite(a.v) || !isfinite(b.v) || !isfinite(a.e) || !isfinite(b.e)) return -1;
 	if (a.v + a.e <= b.v - b.e) return 1;
 	if (a.v - a.e > b.v + b.e) return 0;
 	return -1;
@@ -2331,7 +2331,7 @@ hot int cf_le (cfv a, cfv b) {
 hot int cf_lt (cfv a, cfv b) {
 	i64 ia, ib;
 	if (cf_whole(a, &ia) && cf_whole(b, &ib)) return ia < ib;
-	if (!isfinite(a.v) || !isfinite(b.v) || !isfinite(a.e) || !isfinite(b.e) || a.e > 1e-3 || b.e > 1e-3) return -1;
+	if (!isfinite(a.v) || !isfinite(b.v) || !isfinite(a.e) || !isfinite(b.e)) return -1;
 	if (a.v + a.e < b.v - b.e) return 1;
 	if (a.v - a.e >= b.v + b.e) return 0;
 	return -1;
