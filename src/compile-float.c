@@ -232,6 +232,21 @@ static int cf_read_before_write (Node *n, int *seen_write) {
 /* Emit the C name of a collected slot. */
 static void cf_put_slot (Buf *buf, int at) { put_text(buf, cf_slot[at]); }
 
+/* Lane suffix for a paired certified region: 0 for the ordinary copy, 'A' or 'B' when two run together. */
+static char cf_lane;
+/* 1 while a paired while is being emitted, so a failed compare stops only that lane. */
+static int cf_pair_step;
+
+/* Emit a certified local name, with the current lane suffix when two regions share a loop. */
+static void cf_put_nm (Buf *buf, const char *base, int at) {
+	put(buf, base);
+	if (cf_lane) {
+		char lane[2] = { cf_lane, 0 };
+		put(buf, lane);
+	}
+	if (at >= 0) put_i64(buf, at);
+}
+
 /* Whether n is a whole-number literal. */
 static int cf_int_lit (Node *n) {
 	n = cf_unwrap_expr(n);
@@ -265,8 +280,7 @@ static void cf_emit_i64 (Buf *buf, Node *n, Node *frame) {
 	}
 	if (n->token == token_identifier) {
 		int at = cf_add_id(n, frame);
-		put(buf, "_cfi");
-		put_i64(buf, at);
+		cf_put_nm(buf, "_cfi", at);
 		return;
 	}
 	if (n->value != token_operator) {
@@ -334,13 +348,12 @@ static void cf_emit_num (Buf *buf, Node *n, Node *frame) {
 	if (n->token == token_identifier) {
 		int at = cf_add_id(n, frame);
 		if (at >= 0 && cf_int[at]) {
-			put(buf, "cf_from_i(_cfi");
-			put_i64(buf, at);
+			put(buf, "cf_from_i(");
+			cf_put_nm(buf, "_cfi", at);
 			put(buf, ")");
 			return;
 		}
-		put(buf, "_cfv");
-		put_i64(buf, at);
+		cf_put_nm(buf, "_cfv", at);
 		return;
 	}
 	if (cf_prefix_arg(n)) {
@@ -383,12 +396,50 @@ static void cf_emit_loop_cond (Buf *buf, Node *n, Node *frame) {
 		cf_emit_cmp(buf, n->child.nodes->items[0], frame);
 		put(buf, ",_cfr=");
 		cf_emit_cmp(buf, n->child.nodes->items[1], frame);
-		put(buf, ";if(_cfl<0||_cfr<0){_cfok=0;break;}if(!_cfl&&!_cfr)break;}");
+		put(buf, ";if(_cfl<0||_cfr<0){");
+		cf_put_nm(buf, "_cfok", -1);
+		put(buf, "=0;");
+		if (cf_pair_step) {
+			put(buf, "_cflive");
+			if (cf_lane) {
+				char lane[2] = { cf_lane, 0 };
+				put(buf, lane);
+			}
+			put(buf, "=0;}else if(!_cfl&&!_cfr)");
+			put(buf, "_cflive");
+			if (cf_lane) {
+				char lane[2] = { cf_lane, 0 };
+				put(buf, lane);
+			}
+			put(buf, "=0;}");
+		} else {
+			cf_put_nm(buf, "_cfok", -1);
+			put(buf, "=0;break;}if(!_cfl&&!_cfr)break;}");
+		}
 		return;
 	}
 	put(buf, "{int _cfc=");
 	cf_emit_cmp(buf, n, frame);
-	put(buf, ";if(_cfc<0){_cfok=0;break;}if(!_cfc)break;}");
+	put(buf, ";if(_cfc<0){");
+	cf_put_nm(buf, "_cfok", -1);
+	put(buf, "=0;");
+	if (cf_pair_step) {
+		put(buf, "_cflive");
+		if (cf_lane) {
+			char lane[2] = { cf_lane, 0 };
+			put(buf, lane);
+		}
+		put(buf, "=0;}else if(!_cfc)");
+		put(buf, "_cflive");
+		if (cf_lane) {
+			char lane[2] = { cf_lane, 0 };
+			put(buf, lane);
+		}
+		put(buf, "=0;}");
+	} else {
+		cf_put_nm(buf, "_cfok", -1);
+		put(buf, "=0;break;}if(!_cfc)break;}");
+	}
 }
 
 /* Emit a certified comparison. */
@@ -455,8 +506,7 @@ static void cf_emit_assign_num (Buf *buf, Node *n, Node *frame) {
 	Node *lhs = n->child.nodes->items[0];
 	int at = cf_add_id(lhs, frame);
 	if (at >= 0 && cf_int[at]) {
-		put(buf, "_cfi");
-		put_i64(buf, at);
+		cf_put_nm(buf, "_cfi", at);
 		if (n->props == token_increment || n->props == token_decrement) {
 			put(buf, n->props == token_increment ? "++;" : "--;");
 			return;
@@ -473,20 +523,19 @@ static void cf_emit_assign_num (Buf *buf, Node *n, Node *frame) {
 		put(buf, ";");
 		return;
 	}
-	put(buf, "_cfv");
-	put_i64(buf, at);
+	cf_put_nm(buf, "_cfv", at);
 	put(buf, "=");
 	if (n->props == token_increment || n->props == token_decrement) {
-		put(buf, n->props == token_increment ? "cf_add(_cfv" : "cf_sub(_cfv");
-		put_i64(buf, at);
+		put(buf, n->props == token_increment ? "cf_add(" : "cf_sub(");
+		cf_put_nm(buf, "_cfv", at);
 		put(buf, ",cf_make(1,0))");
 	} else if (n->props == token_assignment_addition || n->props == token_assignment_subtract
 			|| n->props == token_assignment_multiply || n->props == token_assignment_division) {
 		const char *fn = n->props == token_assignment_addition ? "cf_add" : n->props == token_assignment_subtract ? "cf_sub"
 			: n->props == token_assignment_multiply ? "cf_mul" : "cf_div";
 		put(buf, fn);
-		put(buf, "(_cfv");
-		put_i64(buf, at);
+		put(buf, "(");
+		cf_put_nm(buf, "_cfv", at);
 		put(buf, ",");
 		cf_emit_num(buf, n->child.nodes->items[1], frame);
 		put(buf, ")");
@@ -502,7 +551,9 @@ static void cf_emit_consumer (Buf *buf, Node *n, Node *frame) {
 	if (cf_mentions_shadow(cond)) {
 		put(buf, "({int _cfc=");
 		cf_emit_cmp(buf, cond, frame);
-		put(buf, ";if(_cfc<0)_cfok=0;_cfc>0;})");
+		put(buf, ";if(_cfc<0)");
+		cf_put_nm(buf, "_cfok", -1);
+		put(buf, "=0;_cfc>0;})");
 	} else {
 		cf_emit_exact(buf, cond, frame);
 	}
@@ -539,6 +590,9 @@ static void cf_emit_consumer (Buf *buf, Node *n, Node *frame) {
 	put(buf, "}");
 }
 
+/* Emit one certified region. with_while is 0 when a paired loop already ran the while. */
+static void cf_emit_region (Buf *buf, NodeList *entries, size_t at, size_t end, Node *block, int64_t value, int64_t stack, int in_loop, int with_while);
+
 /* Try a certified while plus following consumers. Returns how many statements it took, or 0. */
 static size_t cf_region (Buf *buf, NodeList *entries, size_t at, Node *block, int64_t value, int64_t stack, int in_loop) {
 	if (!entries || at >= entries->length || !cf_while_ok(entries->items[at])) return 0;
@@ -568,71 +622,434 @@ static size_t cf_region (Buf *buf, NodeList *entries, size_t at, Node *block, in
 	for (int k = 0; k < cf_n; k++) if (!cf_slot[k]) return 0;
 	memcpy(cf_written, loop_written, sizeof loop_written);
 	cf_analyze_ints(loop, block);
+	cf_lane = 0;
+	cf_pair_step = 0;
+	cf_emit_region(buf, entries, at, end, block, value, stack, in_loop, 1);
+	(void)block;
+	return end - at;
+}
 
-	put(buf, "{int _cfok=1;");
+/* 1 while a paired loop declares certified locals in the iteration block. */
+static int cf_flat;
+
+/* Snapshot slots into this lane. */
+static void cf_emit_snapshot (Buf *buf) {
 	for (int k = 0; k < cf_n; k++) {
-		put(buf, "i64 _cfs");
-		put_i64(buf, k);
+		put(buf, "i64 ");
+		cf_put_nm(buf, "_cfs", k);
 		put(buf, "=");
 		cf_put_slot(buf, k);
 		put(buf, ";");
 		put(buf, "if((signed char)");
 		cf_put_slot(buf, k);
-		put(buf, "==-128)_cfok=0;");
+		put(buf, "==-128)");
+		cf_put_nm(buf, "_cfok", -1);
+		put(buf, "=0;");
+	}
+}
+
+/* Convert the current slots into this lane's certified locals. */
+static void cf_emit_convert (Buf *buf) {
+	put(buf, "int ");
+	cf_put_nm(buf, "_cfok", -1);
+	put(buf, "=1;");
+	for (int k = 0; k < cf_n; k++) {
 		if (cf_int[k]) {
-			put(buf, "i64 _cfi");
-			put_i64(buf, k);
+			put(buf, "i64 ");
+			cf_put_nm(buf, "_cfi", k);
 			put(buf, "=0;if(((");
 			cf_put_slot(buf, k);
-			put(buf, ")&255)!=0)_cfok=0;else _cfi");
-			put_i64(buf, k);
+			put(buf, ")&255)!=0)");
+			cf_put_nm(buf, "_cfok", -1);
+			put(buf, "=0;else ");
+			cf_put_nm(buf, "_cfi", k);
 			put(buf, "=(");
 			cf_put_slot(buf, k);
 			put(buf, ")>>8;");
 		} else {
-			put(buf, "cfv _cfv");
-			put_i64(buf, k);
+			put(buf, "cfv ");
+			cf_put_nm(buf, "_cfv", k);
 			put(buf, "=cf_num(");
 			cf_put_slot(buf, k);
 			put(buf, ");");
 		}
 	}
-	put(buf, "if(_cfok){");
+}
+
+/* Snapshot slots into this lane and convert them to certified locals. */
+static void cf_emit_setup (Buf *buf) {
+	if (!cf_flat) put(buf, "{");
+	put(buf, "int ");
+	cf_put_nm(buf, "_cfok", -1);
+	put(buf, "=1;");
+	cf_emit_snapshot(buf);
+	for (int k = 0; k < cf_n; k++) {
+		if (cf_int[k]) {
+			put(buf, "i64 ");
+			cf_put_nm(buf, "_cfi", k);
+			put(buf, "=0;if(((");
+			cf_put_slot(buf, k);
+			put(buf, ")&255)!=0)");
+			cf_put_nm(buf, "_cfok", -1);
+			put(buf, "=0;else ");
+			cf_put_nm(buf, "_cfi", k);
+			put(buf, "=(");
+			cf_put_slot(buf, k);
+			put(buf, ")>>8;");
+		} else {
+			put(buf, "cfv ");
+			cf_put_nm(buf, "_cfv", k);
+			put(buf, "=cf_num(");
+			cf_put_slot(buf, k);
+			put(buf, ");");
+		}
+	}
+}
+
+/* Emit the certified while body for the current lane. */
+static void cf_emit_while_body (Buf *buf, Node *loop, Node *block) {
 	Node *body = cf_core(loop->child.nodes->items[1]);
-	put(buf, "while(_cfok){");
 	cf_emit_loop_cond(buf, loop->child.nodes->items[0], block);
+	if (cf_pair_step) {
+		put(buf, "if(_cflive");
+		if (cf_lane) {
+			char lane[2] = { cf_lane, 0 };
+			put(buf, lane);
+		}
+		put(buf, "){");
+	}
 	for (size_t i = 0; i < body->child.nodes->length; i++) cf_emit_assign_num(buf, body->child.nodes->items[i], block);
-	put(buf, "}");
-	for (size_t i = at + 1; i < end; i++) cf_emit_consumer(buf, entries->items[i], block);
-	put(buf, "}");
-	/* shadows stay unobserved; restore them so a later collection never sees a stale slot.
-	   exact locals written by a consumer keep the certified updates. */
-	put(buf, "if(_cfok){");
+	if (cf_pair_step) put(buf, "}");
+}
+
+/* Restore shadows, or rerun the decimal region when a bound could not decide. */
+static void cf_emit_finish (Buf *buf, NodeList *entries, size_t at, size_t end, Node *block, int64_t value, int64_t stack, int in_loop) {
+	put(buf, "if(");
+	cf_put_nm(buf, "_cfok", -1);
+	put(buf, "){");
 	for (int k = 0; k < cf_n; k++) if (cf_shadow[k]) {
 		cf_put_slot(buf, k);
-		put(buf, "=_cfs");
-		put_i64(buf, k);
+		put(buf, "=");
+		cf_put_nm(buf, "_cfs", k);
 		put(buf, ";");
 	}
 	put(buf, "}else{");
 	for (int k = 0; k < cf_n; k++) {
 		cf_put_slot(buf, k);
-		put(buf, "=_cfs");
-		put_i64(buf, k);
+		put(buf, "=");
+		cf_put_nm(buf, "_cfs", k);
 		put(buf, ";");
 	}
 	cf_plain_fallback = 1;
-	for (size_t i = at; i < end; i++) {
-		if (in_loop || i + 1 < entries->length) discard(entries->items[i]);
-		put(buf, "{");
-		{Buf *emit_saved=emit_sink;emit_sink=buf;compile_dispatch(value, entries->items[i], block, stack, (int64_t)i);emit_sink=emit_saved;}
-		put(buf, "}");
+	{
+		Text *name[CF_NAMES], *slot[CF_NAMES];
+		int shadow[CF_NAMES], written[CF_NAMES], ints[CF_NAMES], n = cf_n;
+		memcpy(name, cf_name, sizeof name);
+		memcpy(slot, cf_slot, sizeof slot);
+		memcpy(shadow, cf_shadow, sizeof shadow);
+		memcpy(written, cf_written, sizeof written);
+		memcpy(ints, cf_int, sizeof ints);
+		for (size_t i = at; i < end; i++) {
+			if (in_loop || i + 1 < entries->length) discard(entries->items[i]);
+			put(buf, "{");
+			{Buf *emit_saved=emit_sink;emit_sink=buf;compile_dispatch(value, entries->items[i], block, stack, (int64_t)i);emit_sink=emit_saved;}
+			put(buf, "}");
+		}
+		memcpy(cf_name, name, sizeof name);
+		memcpy(cf_slot, slot, sizeof slot);
+		memcpy(cf_shadow, shadow, sizeof shadow);
+		memcpy(cf_written, written, sizeof written);
+		memcpy(cf_int, ints, sizeof ints);
+		cf_n = n;
 	}
 	cf_plain_fallback = 0;
 	put(buf, "}");
+	if (!cf_flat) put(buf, "}");
+}
+
+/* Emit one certified region. with_while is 0 when a paired loop already ran the while. */
+static void cf_emit_region (Buf *buf, NodeList *entries, size_t at, size_t end, Node *block, int64_t value, int64_t stack, int in_loop, int with_while) {
+	Node *loop = cf_core(entries->items[at]);
+	cf_emit_setup(buf);
+	put(buf, "if(");
+	cf_put_nm(buf, "_cfok", -1);
+	put(buf, "){");
+	if (with_while) {
+		put(buf, "while(");
+		cf_put_nm(buf, "_cfok", -1);
+		put(buf, "){");
+		cf_emit_while_body(buf, loop, block);
+		put(buf, "}");
+	}
+	for (size_t i = at + 1; i < end; i++) cf_emit_consumer(buf, entries->items[i], block);
 	put(buf, "}");
-	(void)block;
+	cf_emit_finish(buf, entries, at, end, block, value, stack, in_loop);
+}
+
+/* 1 when n reads or writes the name. */
+static int cf_mentions_name (Node *n, Text *name) {
+	if (!n || !name) return 0;
+	if (n->token == token_identifier && n->child.str && text_equal(n->child.str, name)) return 1;
+	if (n->child_kind == CHILD_NODES && n->child.nodes)
+		for (size_t i = 0; i < n->child.nodes->length; i++) if (cf_mentions_name(n->child.nodes->items[i], name)) return 1;
+	return 0;
+}
+
+/* Record identifier names that n reads or writes. Returns 0 when the table is full. */
+static int cf_gather_names (Node *n, Text **out, int *count, int cap) {
+	if (!n) return 1;
+	if (n->token == token_identifier && n->child.str) {
+		for (int i = 0; i < *count; i++) if (text_equal(out[i], n->child.str)) return 1;
+		if (*count >= cap) return 0;
+		out[(*count)++] = n->child.str;
+		return 1;
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes)
+		for (size_t i = 0; i < n->child.nodes->length; i++)
+			if (!cf_gather_names(n->child.nodes->items[i], out, count, cap)) return 0;
+	return 1;
+}
+
+/* 1 when n assigns the name. */
+static int cf_assigns_name (Node *n, Text *name) {
+	if (!n || !name) return 0;
+	if (n->token == token_expression && n->value == token_operator && n->child_kind == CHILD_NODES && n->child.nodes) {
+		Node *lhs = nodes_get(n->child.nodes, 0);
+		int writes = n->props == token_assignment || n->props == token_initialize || n->props == token_increment
+			|| n->props == token_decrement || n->props == token_assignment_addition || n->props == token_assignment_subtract
+			|| n->props == token_assignment_multiply || n->props == token_assignment_division
+			|| n->props == token_assignment_bitwise_or || n->props == token_assignment_bitwise_and
+			|| n->props == token_assignment_shift_arithmetic_right;
+		if (writes && lhs && lhs->token == token_identifier && lhs->child.str && text_equal(lhs->child.str, name)) return 1;
+	}
+	if (n->child_kind == CHILD_NODES && n->child.nodes)
+		for (size_t i = 0; i < n->child.nodes->length; i++) if (cf_assigns_name(n->child.nodes->items[i], name)) return 1;
+	return 0;
+}
+
+/* Analyze a certified while span without emitting it. Returns the span, or 0. */
+static size_t cf_region_span (NodeList *entries, size_t at, Node *block, int in_loop) {
+	if (!entries || at >= entries->length || !cf_while_ok(entries->items[at])) return 0;
+	cf_n = 0;
+	Node *loop = cf_core(entries->items[at]);
+	cf_walk_ids(loop, block, 1);
+	int loop_written[CF_NAMES];
+	memcpy(loop_written, cf_written, sizeof loop_written);
+	for (int k = 0; k < cf_n; k++) if (cf_written[k]) cf_shadow[k] = 1;
+	size_t end = at + 1;
+	while (end < entries->length && cf_consumer_if(entries->items[end])) {
+		if (block == cp_partial_program && (end == cp_partial_start || end == cp_partial_end + 1)) break;
+		cf_walk_ids(entries->items[end], block, 1);
+		end++;
+	}
+	if (end == at + 1) return 0;
+	int shadows = 0;
+	for (int k = 0; k < cf_n; k++) shadows += cf_shadow[k];
+	if (!shadows) return 0;
+	for (size_t i = end; i < entries->length; i++) if (cf_mentions_shadow(entries->items[i])) return 0;
+	if (in_loop) {
+		int seen[CF_NAMES];
+		memset(seen, 0, sizeof seen);
+		for (size_t i = 0; i < at; i++) cf_read_before_write(entries->items[i], seen);
+		for (size_t i = 0; i < at; i++) if (cf_read_before_write(entries->items[i], seen)) return 0;
+	}
+	for (int k = 0; k < cf_n; k++) if (!cf_slot[k]) return 0;
+	memcpy(cf_written, loop_written, sizeof loop_written);
+	cf_analyze_ints(loop, block);
 	return end - at;
+}
+
+/* Spill fast-loop locals into the slots the certified region reads. */
+static void cf_pair_spill (Buf *buf) {
+	for (int k = 0; k < lf_n; k++) {
+		if (lf_array[k] == 1) continue;
+		put_text(buf, lf_place[k]);
+		put_lf_name(buf, "=_lv", k);
+		put(buf, ";");
+	}
+}
+
+/* Reload fast-loop locals from those slots. */
+static void cf_pair_reload (Buf *buf) {
+	for (int k = 0; k < lf_n; k++) {
+		if (lf_array[k] == 1) continue;
+		put_lf_name(buf, "_lv", k);
+		put(buf, "=");
+		put_text(buf, lf_place[k]);
+		put(buf, ";");
+	}
+}
+
+/* Saved pair layout for one counted loop. */
+static Node *cf_pair_loop;
+static NodeList *cf_pair_entries;
+static size_t cf_pair_at, cf_pair_span;
+
+/* Whether a counted fast loop can interleave two certified regions. */
+static int cf_pair_for_ok (Node *n) {
+	cf_pair_loop = NULL;
+	if (!lf_live || !n || n->value != token_for || !n->child.nodes || n->child.nodes->length < 2) return 0;
+	NodeList *head = n->child.nodes->items[0] && n->child.nodes->items[0]->child.nodes
+		? n->child.nodes->items[0]->child.nodes : NULL;
+	if (!head || head->length != 3 || !head->items[2] || head->items[2]->props != token_increment) return 0;
+	lf_find_index(n, n);
+	if (lf_ix < 0) return 0;
+	Node *body = cf_core(n->child.nodes->items[1]);
+	if (!body || body->token != token_subroutine || !body->child.nodes) return 0;
+	NodeList *entries = body->child.nodes;
+	size_t at = entries->length, span = 0;
+	int found = 0;
+	for (size_t i = 0; i < entries->length; i++) {
+		if (!cf_while_ok(entries->items[i])) continue;
+		if (found) return 0;
+		span = cf_region_span(entries, i, body, 1);
+		if (!span) return 0;
+		at = i;
+		found = 1;
+		i += span - 1;
+	}
+	if (!found) return 0;
+	Text *held[64];
+	int n_held = 0;
+	for (size_t i = at + 1; i < entries->length; i++)
+		if (!cf_gather_names(entries->items[i], held, &n_held, 64)) return 0;
+	Text *index = head->items[2]->child.nodes->items[0]->child.str;
+	for (size_t i = 0; i < at; i++) {
+		for (int k = 0; k < n_held; k++) {
+			if (text_equal(held[k], index)) continue;
+			int at_name = cf_find_name(held[k]);
+			if (at_name >= 0 && cf_shadow[at_name]) continue;
+			if (cf_assigns_name(entries->items[i], held[k])) return 0;
+		}
+		for (size_t j = at + span; j < entries->length; j++) {
+			Text *tail[64];
+			int n_tail = 0;
+			if (!cf_gather_names(entries->items[j], tail, &n_tail, 64)) return 0;
+			for (int t = 0; t < n_tail; t++)
+				if (!text_equal(tail[t], index) && cf_mentions_name(entries->items[i], tail[t])
+						&& cf_assigns_name(entries->items[j], tail[t])) return 0;
+		}
+	}
+	cf_pair_loop = n;
+	cf_pair_entries = entries;
+	cf_pair_at = at;
+	cf_pair_span = span;
+	return 1;
+}
+
+/* Emit prefix statements of the paired loop body. */
+static void cf_pair_prefix (Buf *buf, Node *body) {
+	for (size_t i = 0; i < cf_pair_at; i++) put_text(buf, lf_statement(cf_pair_entries->items[i], body));
+}
+
+/* Emit tail statements of the paired loop body. */
+static void cf_pair_tail (Buf *buf, Node *body) {
+	for (size_t i = cf_pair_at + cf_pair_span; i < cf_pair_entries->length; i++)
+		put_text(buf, lf_statement(cf_pair_entries->items[i], body));
+}
+
+/* Consumers and decimal fallback for one lane whose while already ran. */
+static void cf_pair_close (Buf *buf, Node *block, char lane) {
+	cf_lane = lane;
+	cf_pair_step = 0;
+	put(buf, "if(");
+	cf_put_nm(buf, "_cfok", -1);
+	put(buf, "){");
+	for (size_t i = cf_pair_at + 1; i < cf_pair_at + cf_pair_span; i++)
+		cf_emit_consumer(buf, cf_pair_entries->items[i], block);
+	put(buf, "}");
+	cf_emit_finish(buf, cf_pair_entries, cf_pair_at, cf_pair_at + cf_pair_span, block, token_subroutine, lf_stack, 1);
+	cf_pair_reload(buf);
+	cf_lane = 0;
+}
+
+/* Ordinary fast-loop body, used when pairing is refused at emit time. */
+static Text *cf_pair_plain (Node *n) {
+	NodeList *parts = n->child.nodes;
+	NodeList *entries = parts->items[0]->child.nodes;
+	Buf buf = buf_new();
+	put(&buf, "{while(");
+	put_text(&buf, lf_condition(entries->items[entries->length - 2], n));
+	put(&buf, "){");
+	put_text(&buf, lf_body(parts->items[1]));
+	put_text(&buf, lf_statement(entries->items[entries->length - 1], n));
+	put(&buf, "}}");
+	return finish(&buf);
+}
+
+/* Emit a counted fast loop that interleaves two certified regions. */
+static Text *cf_pair_for (Node *n) {
+	if (!cf_pair_for_ok(n) || cf_pair_loop != n) return cf_pair_plain(n);
+	NodeList *head = n->child.nodes->items[0]->child.nodes;
+	Node *body = cf_core(n->child.nodes->items[1]);
+	Node *loop = cf_core(cf_pair_entries->items[cf_pair_at]);
+	Buf buf = buf_new();
+	cf_flat = 1;
+	put(&buf, "{while(");
+	put_text(&buf, lf_condition(head->items[1], n));
+	put(&buf, "){");
+	cf_pair_prefix(&buf, body);
+	cf_lane = 'A';
+	cf_pair_step = 0;
+	cf_pair_spill(&buf);
+	cf_emit_setup(&buf);
+	cf_pair_reload(&buf);
+	put(&buf, "i64 _cfidx=");
+	put_lf_name(&buf, "_lv", lf_ix);
+	put(&buf, ";");
+	put_text(&buf, lf_statement(head->items[2], n));
+	put(&buf, "if(");
+	put_text(&buf, lf_condition(head->items[1], n));
+	put(&buf, "){");
+	cf_pair_prefix(&buf, body);
+	cf_lane = 'B';
+	cf_pair_spill(&buf);
+	cf_emit_convert(&buf);
+	cf_pair_reload(&buf);
+	put(&buf, "int _cfliveA=_cfokA,_cfliveB=_cfokB;while(_cfliveA||_cfliveB){");
+	cf_lane = 'A';
+	cf_pair_step = 1;
+	put(&buf, "if(_cfliveA){");
+	cf_emit_while_body(&buf, loop, body);
+	put(&buf, "}");
+	cf_lane = 'B';
+	put(&buf, "if(_cfliveB){");
+	cf_emit_while_body(&buf, loop, body);
+	put(&buf, "}}");
+	put_lf_name(&buf, "_lv", lf_ix);
+	put(&buf, "=_cfidx;");
+	cf_pair_spill(&buf);
+	cf_pair_close(&buf, body, 'A');
+	cf_pair_tail(&buf, body);
+	put_text(&buf, lf_statement(head->items[2], n));
+	cf_pair_prefix(&buf, body);
+	cf_lane = 'B';
+	cf_pair_spill(&buf);
+	cf_emit_snapshot(&buf);
+	cf_pair_close(&buf, body, 'B');
+	cf_pair_tail(&buf, body);
+	put_text(&buf, lf_statement(head->items[2], n));
+	put(&buf, "}else{");
+	put_lf_name(&buf, "_lv", lf_ix);
+	put(&buf, "=_cfidx;");
+	cf_lane = 'A';
+	cf_pair_step = 0;
+	cf_pair_spill(&buf);
+	put(&buf, "if(_cfokA){while(_cfokA){");
+	cf_emit_while_body(&buf, loop, body);
+	put(&buf, "}");
+	for (size_t i = cf_pair_at + 1; i < cf_pair_at + cf_pair_span; i++)
+		cf_emit_consumer(&buf, cf_pair_entries->items[i], body);
+	put(&buf, "}");
+	cf_emit_finish(&buf, cf_pair_entries, cf_pair_at, cf_pair_at + cf_pair_span, body, token_subroutine, lf_stack, 1);
+	cf_pair_reload(&buf);
+	cf_pair_tail(&buf, body);
+	put_text(&buf, lf_statement(head->items[2], n));
+	put(&buf, "}}}");
+	cf_lane = 0;
+	cf_pair_step = 0;
+	cf_flat = 0;
+	return finish(&buf);
 }
 
 /* ------------------------------------------------------------------ whole numeric program
