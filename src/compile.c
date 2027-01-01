@@ -49,14 +49,42 @@ static Buf buf_new (void) {
 	return buf;
 }
 
-/* Buffers grow on the heap rather than the arena, so outgrown storage is returned instead of kept
- * for the whole compile. A finished Text keeps its storage; nothing appends to a Buf after finish. */
+/* Recycle the two small arena sizes once a fragment has been copied.
+   A fragment returned as Text keeps its storage for the whole compile. */
+enum { BUF_INITIAL = 64, BUF_ARENA_LIMIT = 128 };
+typedef struct BufFree {
+	struct BufFree *next;
+} BufFree;
+static BufFree *buf_free[2];
+
+static unsigned char *buf_small (size_t capacity) {
+	BufFree **list = &buf_free[capacity == BUF_ARENA_LIMIT];
+	BufFree *block = *list;
+	if (!block) return arena_alloc(ally_arena, capacity);
+	*list = block->next;
+	return (unsigned char *)block;
+}
+
+static void buf_recycle (Buf *buf) {
+	if (!buf->capacity) return;
+	BufFree **list = &buf_free[buf->capacity == BUF_ARENA_LIMIT];
+	BufFree *block = (BufFree *)buf->bytes;
+	block->next = *list;
+	*list = block;
+}
+
 static void put_room (Buf *buf, size_t extra) {
 	if (buf->length + extra <= buf->capacity) return;
-	size_t next = buf->capacity ? buf->capacity : 64;
+	size_t next = buf->capacity ? buf->capacity : BUF_INITIAL;
 	while (next < buf->length + extra) next *= 2;
-	unsigned char *bytes = realloc(buf->bytes, next);
+	unsigned char *bytes = next <= BUF_ARENA_LIMIT
+		? buf_small(next)
+		: realloc(buf->capacity > BUF_ARENA_LIMIT ? buf->bytes : NULL, next);
 	if (!bytes) ally_fatal("ally: out of memory");
+	if (buf->capacity && buf->capacity <= BUF_ARENA_LIMIT) {
+		memcpy(bytes, buf->bytes, buf->length);
+		buf_recycle(buf);
+	}
 	buf->bytes = bytes;
 	buf->capacity = next;
 }
@@ -159,7 +187,8 @@ static Text *finish (Buf *buf) {
 			memcpy(emit_sink->bytes + emit_sink->length, buf->bytes, buf->length);
 			emit_sink->length += buf->length;
 		}
-		free(buf->bytes);
+		if (buf->capacity > BUF_ARENA_LIMIT) free(buf->bytes);
+		else buf_recycle(buf);
 		buf->bytes = NULL;
 		buf->length = 0;
 		buf->capacity = 0;
@@ -1855,35 +1884,32 @@ static void cap_hash_clear (void) {
 	cap_obj_mask = cap_arr_mask = 0;
 }
 
-static void cap_hash_build (CapScan *objs, size_t cap, Node **arr_vars, size_t arr_n) {
-	cap_hash_clear();
-	if (cap + arr_n < 8) return;
-	int ot = 16, at = 16;
-	while ((size_t)ot < cap * 2) ot *= 2;
-	while ((size_t)at < arr_n * 2) at *= 2;
-	if (cap) {
-		cap_obj_head = malloc((size_t)ot * sizeof(int));
-		cap_obj_next = malloc((cap ? cap : 1) * sizeof(int));
-		if (!cap_obj_head || !cap_obj_next) ally_fatal("ally: out of memory");
-		for (int i = 0; i < ot; i++) cap_obj_head[i] = -1;
-		cap_obj_mask = ot - 1;
-		for (size_t t = 0; t < cap; t++) {
-			uint32_t slot = cap_var_mix(objs[t].var) & (uint32_t)cap_obj_mask;
-			cap_obj_next[t] = cap_obj_head[slot];
-			cap_obj_head[slot] = (int)t;
-		}
+/* Return the first entry needing insertion. Only a larger bucket array
+   changes the mask and requires rebuilding previously indexed chains. */
+static size_t cap_hash_room (int **head, int **next, int *mask, size_t indexed, size_t count) {
+	if (count * 2 <= (size_t)*mask + 1) return indexed;
+	size_t buckets = 16;
+	while (buckets < count * 2) buckets *= 2;
+	*head = realloc(*head, buckets * sizeof(int));
+	*next = realloc(*next, (buckets / 2) * sizeof(int));
+	if (!*head || !*next) ally_fatal("ally: out of memory");
+	memset(*head, -1, buckets * sizeof(int));
+	*mask = (int)buckets - 1;
+	return 0;
+}
+
+static void cap_hash_extend (CapScan *objs, size_t cap, size_t hashed_cap, Node **arr_vars, size_t arr_n, size_t hashed_arr) {
+	size_t start = cap_hash_room(&cap_obj_head, &cap_obj_next, &cap_obj_mask, hashed_cap, cap);
+	for (size_t t = start; t < cap; t++) {
+		uint32_t slot = cap_var_mix(objs[t].var) & (uint32_t)cap_obj_mask;
+		cap_obj_next[t] = cap_obj_head[slot];
+		cap_obj_head[slot] = (int)t;
 	}
-	if (arr_n) {
-		cap_arr_head = malloc((size_t)at * sizeof(int));
-		cap_arr_next = malloc((arr_n ? arr_n : 1) * sizeof(int));
-		if (!cap_arr_head || !cap_arr_next) ally_fatal("ally: out of memory");
-		for (int i = 0; i < at; i++) cap_arr_head[i] = -1;
-		cap_arr_mask = at - 1;
-		for (size_t t = 0; t < arr_n; t++) {
-			uint32_t slot = cap_var_mix(arr_vars[t]) & (uint32_t)cap_arr_mask;
-			cap_arr_next[t] = cap_arr_head[slot];
-			cap_arr_head[slot] = (int)t;
-		}
+	start = cap_hash_room(&cap_arr_head, &cap_arr_next, &cap_arr_mask, hashed_arr, arr_n);
+	for (size_t t = start; t < arr_n; t++) {
+		uint32_t slot = cap_var_mix(arr_vars[t]) & (uint32_t)cap_arr_mask;
+		cap_arr_next[t] = cap_arr_head[slot];
+		cap_arr_head[slot] = (int)t;
 	}
 }
 
@@ -2060,10 +2086,12 @@ static void cap_apply (Node *n, CapScan *objs, size_t cap, Node **arr_vars, int 
 					int match = objs[t].var == objs[t].obj ? base && base->self && base->target == objs[t].obj : cap_same_var(base, objs[t].var);
 					if (match && !cap_existing(objs[t].obj, key)) cap_add(&objs[t], key);
 				}
-				/* self.x = writes key off the object node, which may not share the variable's hash */
-				for (size_t t = 0; t < cap; t++) {
-					if (objs[t].var != objs[t].obj || objs[t].stopped || objs[t].count >= CAP_KEYS) continue;
-					if (base && base->self && base->target == objs[t].obj && !cap_existing(objs[t].obj, key)) cap_add(&objs[t], key);
+				/* Only self writes can refer directly to an object rather than its variable. */
+				if (base && base->self) {
+					for (size_t t = 0; t < cap; t++) {
+						if (objs[t].var != objs[t].obj || objs[t].stopped || objs[t].count >= CAP_KEYS) continue;
+						if (base->target == objs[t].obj && !cap_existing(objs[t].obj, key)) cap_add(&objs[t], key);
+					}
 				}
 			} else {
 				for (size_t t = 0; t < cap; t++) {
@@ -2082,20 +2110,17 @@ static void cap_apply (Node *n, CapScan *objs, size_t cap, Node **arr_vars, int 
 
 /* One forward pass sizes object capacity and empty-array preallocation for the whole block. */
 static void block_cap_analyze (NodeList *entries) {
-	size_t cap = 0, arr_n = 0, arr_cap = 0, hashed_cap = 0, hashed_arr = 0;
+	size_t cap = 0, obj_cap = 0, arr_n = 0, arr_cap = 0, hashed_cap = 0, hashed_arr = 0;
 	CapScan *objs = NULL;
-	Node **obj_nodes = NULL;
 	Node **arr_vars = NULL;
 	Node **arr_nodes = NULL;
 	int *arr_found = NULL, *arr_stopped = NULL;
 	for (size_t i = 0; i < entries->length; i++) {
 		if (cap || arr_n) {
 			if (cap + arr_n >= 8 && (cap != hashed_cap || arr_n != hashed_arr)) {
-				cap_hash_build(objs, cap, arr_vars, arr_n);
+				cap_hash_extend(objs, cap, hashed_cap, arr_vars, arr_n, hashed_arr);
 				hashed_cap = cap;
 				hashed_arr = arr_n;
-			} else if (cap + arr_n < 8) {
-				cap_hash_clear();
 			}
 			cap_apply(entries->items[i], objs, cap, arr_vars, arr_found, arr_stopped, arr_n);
 		}
@@ -2105,15 +2130,12 @@ static void block_cap_analyze (NodeList *entries) {
 		Node *held = bind_unwrap(rhs);
 		if (var && var->token == token_identifier && held && ((held->token == token_subroutine && held->types == token_subroutine)
 				|| (held->token == token_literal && held->value == token_regex))) {
-			objs = realloc(objs, (cap + 1) * sizeof(CapScan));
-			obj_nodes = realloc(obj_nodes, (cap + 1) * sizeof(Node *));
-			if (!objs || !obj_nodes) ally_fatal("ally: out of memory");
-			/* cap grows by one object at a time; the arrays are released at the end of the block */
-			objs[cap] = (CapScan){0};
-			objs[cap].var = var;
-			objs[cap].obj = held;
-			obj_nodes[cap] = held;
-			cap++;
+			if (cap == obj_cap) {
+				obj_cap = obj_cap ? obj_cap * 2 : 4;
+				objs = realloc(objs, obj_cap * sizeof(CapScan));
+				if (!objs) ally_fatal("ally: out of memory");
+			}
+			objs[cap++] = (CapScan){.var = var, .obj = held};
 		}
 		Node *avar = bind_unwrap(var), *arr = bind_unwrap(rhs);
 		if (avar && avar->token == token_identifier && arr && arr->token == token_membership && !(arr->child.nodes && arr->child.nodes->length)) {
@@ -2132,10 +2154,9 @@ static void block_cap_analyze (NodeList *entries) {
 			arr_n++;
 		}
 	}
-	for (size_t t = 0; t < cap; t++) obj_nodes[t]->extra_cap = objs[t].count;
+	for (size_t t = 0; t < cap; t++) objs[t].obj->extra_cap = objs[t].count;
 	for (size_t t = 0; t < arr_n; t++) if (arr_found[t]) arr_nodes[t]->extra_cap = ARR_EMPTY_CAP;
 	free(objs);
-	free(obj_nodes);
 	free(arr_vars);
 	free(arr_nodes);
 	free(arr_found);
@@ -8560,10 +8581,10 @@ static int flow_same (int at, void *key) {
 	return flow_id[at] == *(Node **)key;
 }
 
-/* Grow every binding record array to hold one more entry. */
-static void bind_room (void) {
-	if (bind_n < bind_cap) return;
-	int old = bind_cap, need = bind_n + 1;
+/* Grow the parallel binding arrays together, including the initial reservation. */
+static void bind_room (int need) {
+	if (need <= bind_cap) return;
+	int old = bind_cap;
 	bind_frame = idx_grow(bind_frame, &bind_cap, need, sizeof(Node *));
 	bind_slot = realloc(bind_slot, (size_t)bind_cap * sizeof(int64_t));
 	bind_fn = realloc(bind_fn, (size_t)bind_cap * sizeof(Node *));
@@ -8595,7 +8616,7 @@ static void bind_room (void) {
 	}
 }
 static void bind_rehash (void) {
-	idx_tab_fit(&bind_tab, &bind_tab_cap, bind_n + 1);
+	idx_tab_fit(&bind_tab, &bind_tab_cap, bind_cap ? bind_cap : 1);
 	for (int i = 0; i < bind_tab_cap; i++) bind_tab[i] = -1;
 	for (int i = 0; i < bind_n; i++) idx_tab_put(bind_tab, bind_tab_cap, idx_mix_slot(bind_frame[i], bind_slot[i]), i);
 }
@@ -8641,7 +8662,7 @@ static int bind_of (Node *id, int create) {
 	int found = idx_tab_get(bind_tab, bind_tab_cap, idx_mix_slot(frame, slot), bind_same, &key);
 	if (found >= 0) return found;
 	if (!create) return -1;
-	bind_room();
+	bind_room(bind_n + 1);
 	int i = bind_n++;
 	bind_frame[i] = frame;
 	bind_slot[i] = slot;
@@ -10655,21 +10676,32 @@ static void factory_host_walk (Node *n, Node *host, int scalar) {
 	if (n->module) factory_host_walk(n->module, host, scalar);
 }
 
+/* A positive binding holds site index + 1. Count once instead of scanning
+   every binding for each site. */
+static int *site_owners (int *bindings, int sites) {
+	int *owners = calloc((size_t)sites, sizeof(int));
+	if (!owners) ally_fatal("ally: out of memory");
+	for (int b = 0; b < bind_n; b++) {
+		if (bindings[b] > 0) owners[bindings[b] - 1]++;
+	}
+	return owners;
+}
+
 /* Fail factory static sites whose callers overlap or keep two results live. */
 static void factory_stat_check (Node *program) {
+	if (!fun_n) return;
 	factory_host_walk(program, NULL, 0);
 	factory_stat_live(program);
+	int *owners = site_owners(stat_bind, stat_n);
 	for (int s = 0; s < stat_n; s++) {
-		if (!stat_ok[s] || !factory_ret_lit(stat_node[s])) continue;
-		int held = 0;
-		for (int b = 0; b < bind_n; b++) if (stat_bind && stat_bind[b] == s + 1) held++;
-		if (held > 1) stat_fail(s);
+		if (stat_ok[s] && owners[s] > 1 && factory_ret_lit(stat_node[s])) stat_fail(s);
 	}
+	free(owners);
 }
 
 /* Fail factory scalar sites whose callers overlap. */
 static void factory_scar_check (Node *program) {
-	factory_host_walk(program, NULL, 1);
+	if (fun_n) factory_host_walk(program, NULL, 1);
 }
 
 /* Whether this literal should fill scalar slots at the current compile site. */
@@ -11159,14 +11191,14 @@ static void scalar_analyze (Node *program) {
 	for (int i = 0; i < bind_n; i++) scar_bind[i] = 0;
 	scar_walk(program, 0, NULL);
 	factory_scar_check(program);
+	int *owners = site_owners(scar_bind, scar_n);
 	for (int s = 0; s < scar_n; s++) {
 		if (!scar_ok[s]) continue;
 		if (scar_frame_value(scar_node[s])) scar_fail(s);
 		if (scar_fn[s] && (stat_fn_overlap(scar_fn[s]) || stat_unknown_call(scar_fn[s], scar_fn[s]))) scar_fail(s);
-		int held = 0;
-		for (int b = 0; b < bind_n; b++) if (scar_bind[b] == s + 1) held++;
-		if (held > 1) scar_fail(s);
+		if (owners[s] > 1) scar_fail(s);
 	}
+	free(owners);
 	Node **keep_node = malloc((size_t)(scar_n ? scar_n : 1) * sizeof(Node *));
 	int64_t *keep_nfields = malloc((size_t)(scar_n ? scar_n : 1) * sizeof(int64_t));
 	Text ***keep_xkey = malloc((size_t)(scar_n ? scar_n : 1) * sizeof(Text **));
@@ -11378,6 +11410,8 @@ static void bind_analyze (Node *program) {
 	memset(flow_dirty, 0, sizeof flow_dirty);
 	if (prim_ready) memset(prim_ready, 0, (size_t)bind_cap);
 	if (prim_global_ok) memset(prim_global_ok, 0, (size_t)bind_cap);
+	/* Verification has already assigned slots to the top-level declarations. */
+	if (program->count > 256) bind_room((int)program->count);
 	bind_rehash();
 	fun_rehash();
 	ready_rehash();

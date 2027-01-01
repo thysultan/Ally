@@ -60,7 +60,7 @@ static long code_or_zero (long i) {
 }
 
 static long *lex_nl;
-static int lex_nl_n, lex_nl_cap;
+static int lex_nl_n = -1, lex_nl_cap; /* -1 until the first non-adjacent jump in this source */
 
 /* Index every newline so a non-adjacent jump can recover line and column without rescanning from the start. */
 static void lex_index_lines (void) {
@@ -81,6 +81,7 @@ static void lex_index_lines (void) {
 
 /* Recompute line and column from the newline index. */
 static void locate_index (long index) {
+	if (lex_nl_n < 0) lex_index_lines();
 	size_t limit = state_value.length;
 	if (index < 0) index = 0;
 	if ((size_t)index > limit) index = (long)limit;
@@ -133,7 +134,7 @@ void lexer_restore_at (long index, long line, long column, long line_start) {
 	state_line = line;
 	state_column = column;
 	state_line_start = line_start;
-	lex_index_lines();
+	lex_nl_n = -1;
 }
 
 long lexer_line_start (void) {
@@ -277,7 +278,7 @@ void lexer_open (Text *value) {
 			if (state_value.units[i] > 127) { state_ascii = 0; break; }
 		}
 	}
-	lex_index_lines();
+	lex_nl_n = -1;
 	state_loaded = 1;
 	if (!entry_path_set && state_path) {
 		entry_path = *state_path;
@@ -1277,19 +1278,14 @@ static uint32_t intern_hash (const uint16_t *units, size_t length) {
 Text *text_intern (const uint16_t *units, size_t length) {
 	intern_fit();
 	uint32_t mask = (uint32_t)intern_cap - 1;
-	for (uint32_t s = intern_hash(units, length) & mask;; s = (s + 1) & mask) {
+	uint32_t s = intern_hash(units, length) & mask;
+	for (; intern_tab[s]; s = (s + 1) & mask) {
 		Text *text = intern_tab[s];
-		if (!text) break;
 		if (text->length == length && (!length || memcmp(text->units, units, length * sizeof(uint16_t)) == 0)) return text;
 	}
-	Text *text = text_make(units, length);
-	for (uint32_t s = intern_hash(units, length) & mask;; s = (s + 1) & mask) {
-		if (!intern_tab[s]) {
-			intern_tab[s] = text;
-			intern_n++;
-			return text;
-		}
-	}
+	intern_tab[s] = text_make(units, length);
+	intern_n++;
+	return intern_tab[s];
 }
 
 static uint32_t intern_hash_bytes (const unsigned char *bytes, size_t length) {
@@ -1335,10 +1331,9 @@ static void intern_fit (void) {
 Text *text_intern_ascii (const unsigned char *bytes, size_t length) {
 	intern_fit();
 	uint32_t mask = (uint32_t)intern_cap - 1;
-	uint32_t h = intern_hash_bytes(bytes, length);
-	for (uint32_t s = h & mask;; s = (s + 1) & mask) {
+	uint32_t s = intern_hash_bytes(bytes, length) & mask;
+	for (; intern_tab[s]; s = (s + 1) & mask) {
 		Text *text = intern_tab[s];
-		if (!text) break;
 		if (intern_same_ascii(text, bytes, length)) return text;
 	}
 	Text *text = arena_alloc(ally_arena, sizeof(Text));
@@ -1347,13 +1342,9 @@ Text *text_intern_ascii (const unsigned char *bytes, size_t length) {
 	text->bytes = (unsigned char *)bytes;
 	text->units = units;
 	text->length = length;
-	for (uint32_t s = h & mask;; s = (s + 1) & mask) {
-		if (!intern_tab[s]) {
-			intern_tab[s] = text;
-			intern_n++;
-			return text;
-		}
-	}
+	intern_tab[s] = text;
+	intern_n++;
+	return text;
 }
 
 /* Copy UTF-16 units into the arena. */
@@ -1424,6 +1415,8 @@ int text_equal (Text *a, Text *b) {
 
 /* JavaScript ToInt32. */
 int32_t to_int32 (double d) {
+	/* Token hashes fit in i64. Truncate and keep the low word directly. */
+	if (d >= -0x1p63 && d < 0x1p63) return (int32_t)(uint32_t)(int64_t)d;
 	if (!isfinite(d)) return 0;
 	d = trunc(d);
 	d = fmod(d, 4294967296.0);

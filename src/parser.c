@@ -11,7 +11,7 @@ static LookHit **look_tab;
 static int look_cap, look_n;
 static void look_reset (void);
 static void look_push (Node *entry, long pos);
-static void const_hash_put (Node *node, int at);
+static void look_pop (NodeList *stack, int64_t count, int64_t limit);
 
 /* ------------------------------------------------------------------ helpers */
 
@@ -199,7 +199,7 @@ static void parse_parameters (int64_t value, Node *child, Node *right, int64_t p
 /* Walk the tree, assign frames and slots, and resolve names. */
 static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count, int64_t state, Node *scope, NodeList *queue);
 /* Find a name on the verify stack and record its slot, frame, and constant flags. */
-static Node *parse_lookup (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count);
+static Node *parse_lookup (int64_t value, Node *child, Node *frame, int64_t index, int64_t count);
 /* Bind super to the enclosing class frame. */
 static Node *parse_super (Node *child, Node *frame);
 /* Export is only valid at module top level. */
@@ -1374,6 +1374,7 @@ static Node *parse_declaring;
 /* Walk the tree, assign frames and slots, and resolve names. */
 static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count, int64_t state, Node *scope, NodeList *queue) {
 	NodeList *items = nodes_req(child);
+	int64_t entered = count;
 	Node *outer_declaring = parse_declaring;
 	Node *declared_here = NULL;
 	for (size_t i = 0; i < items->length; i++) {
@@ -1397,7 +1398,7 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 						entry->superclass->frame = frame;
 						entry->superclass->scope = scope;
 						entry->superclass->state = state;
-						if (!parse_lookup(value, entry->superclass, frame, stack, 0, count)) {
+						if (!parse_lookup(value, entry->superclass, frame, 0, count)) {
 							report_name_at("unknown superclass ", entry->superclass->child_kind == CHILD_STR ? entry->superclass->child.str : text_ascii(""), entry->superclass);
 						}
 					}
@@ -1418,7 +1419,7 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 				if (!entry->types) {
 					if (index && (token_property(child->props) || token_property(-child->props))) {
 						declare = 0;
-					} else if (parse_lookup(value, entry, frame, stack, 0, count)) {
+					} else if (parse_lookup(value, entry, frame, 0, count)) {
 						if (child->types == token_subroutine) {
 							Node *copy = node_copy(entry);
 							copy->index = index;
@@ -1457,7 +1458,7 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 							}
 						}
 					}
-				} else if (parse_lookup(value, entry, frame, stack, child->types == token_subroutine ? frame->stack : count, count)) {
+				} else if (parse_lookup(value, entry, frame, child->types == token_subroutine ? frame->stack : count, count)) {
 					declare = 0;
 				} else {
 					entry->value = value + entry->index;
@@ -1540,6 +1541,8 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 		}
 		parse_declaring = outer_declaring;
 		child->count = count - child->stack;
+		/* Queued functions must see the enclosing declarations until now. */
+		if (state) look_pop(stack, count, entered);
 	} else {
 		child->count = count;
 	}
@@ -1606,15 +1609,24 @@ static void look_push (Node *entry, long pos) {
 	look_n++;
 }
 
+/* Rehashing preserves newest-first order. Unwind in reverse declaration
+   order so each expired entry is the head of its bucket. */
+static void look_pop (NodeList *stack, int64_t count, int64_t limit) {
+	while (count > limit) {
+		Node *entry = stack->items[--count];
+		uint32_t slot = look_hash(entry->props) & (uint32_t)(look_cap - 1);
+		look_tab[slot] = look_tab[slot]->prev;
+		look_n--;
+	}
+}
+
 /* Find a name on the verify stack and record its slot, frame, and constant flags. */
-static Node *parse_lookup (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count) {
-	if (!look_tab || !child) return NULL;
+static Node *parse_lookup (int64_t value, Node *child, Node *frame, int64_t index, int64_t count) {
+	if (index >= count || !look_tab || !child) return NULL;
 	uint32_t slot = look_hash(child->props) & (uint32_t)(look_cap - 1);
 	for (LookHit *hit = look_tab[slot]; hit; hit = hit->prev) {
 		Node *entry = hit->node;
 		if (hit->pos >= count || hit->pos < index) continue;
-		/* A later scope reuses stack slots. The hash still names the old node, but the live stack does not. */
-		if (nodes_get(stack, hit->pos) != entry) continue;
 		if (entry && entry != parse_declaring && child->props == entry->props) {
 			child->types = 0;
 			child->declared = entry->declared;
@@ -1750,24 +1762,9 @@ static void parse_import (Node *child, Node *frame) {
 	child->module_index = idx;
 }
 
-/* Declarations collected while checking that constant bindings stay unchanged. */
-static Node **const_decls;
-static size_t const_decl_n, const_decl_cap;
-
-/* Remember a declaration for the constant-binding check. */
-static void const_decl_add (Node *node) {
-	if (const_decl_n == const_decl_cap) {
-		size_t next = const_decl_cap ? const_decl_cap * 2 : 32;
-		Node **grown = arena_alloc(ally_arena, next * sizeof(Node *));
-		if (const_decl_n) memcpy(grown, const_decls, const_decl_n * sizeof(Node *));
-		const_decls = grown;
-		const_decl_cap = next;
-	}
-	const_decls[const_decl_n++] = node;
-	const_hash_put(node, (int)const_decl_n - 1);
-}
-
-static int *const_tab, const_tab_cap;
+/* Declarations indexed by frame and slot for the constant-binding check. */
+static Node **const_tab;
+static uint32_t const_mask;
 static uint32_t const_mix (Node *decl) {
 	uint64_t x = decl->state == 0 ? (uint64_t)decl->value : (uint64_t)(uintptr_t)decl->frame;
 	x ^= (uint64_t)decl->index * 0x9e3779b97f4a7c15ULL;
@@ -1779,23 +1776,17 @@ static int const_decl_match (Node *decl, Node *use) {
 	if (use->global) return decl->state == 0 && decl->index == use->index && decl->value == use->value;
 	return decl->index == use->index && decl->frame == (use->target ? use->target : use->frame);
 }
-static void const_hash_put (Node *node, int at) {
-	if (!const_tab_cap || (int)const_decl_n * 2 > const_tab_cap) {
-		int next = const_tab_cap ? const_tab_cap * 2 : 64;
-		while ((int)const_decl_n * 2 > next) next *= 2;
-		const_tab = arena_alloc(ally_arena, (size_t)next * sizeof(int));
-		for (int i = 0; i < next; i++) const_tab[i] = -1;
-		const_tab_cap = next;
-		for (size_t i = 0; i + 1 < const_decl_n; i++) {
-			uint32_t mask = (uint32_t)const_tab_cap - 1;
-			for (uint32_t s = const_mix(const_decls[i]) & mask;; s = (s + 1) & mask) {
-				if (const_tab[s] < 0) { const_tab[s] = (int)i; break; }
-			}
-		}
-	}
-	uint32_t mask = (uint32_t)const_tab_cap - 1;
-	for (uint32_t s = const_mix(node) & mask;; s = (s + 1) & mask) {
-		if (const_tab[s] < 0) { const_tab[s] = at; return; }
+/* No lookup is needed until collection finishes. Size the zeroed table once. */
+static void const_index (NodeList *decls) {
+	size_t capacity = 64;
+	while (capacity < 2 * decls->length) capacity *= 2;
+	const_tab = arena_alloc(ally_arena, capacity * sizeof(Node *));
+	const_mask = (uint32_t)(capacity - 1);
+	for (size_t i = 0; i < decls->length; i++) {
+		Node *decl = decls->items[i];
+		uint32_t s = const_mix(decl) & const_mask;
+		while (const_tab[s]) s = (s + 1) & const_mask;
+		const_tab[s] = decl;
 	}
 }
 
@@ -1811,17 +1802,15 @@ static Node *const_unwrap (Node *node) {
 /* Declaration a use refers to, if any. */
 static Node *const_decl_of (Node *use) {
 	if (!use || use->token != token_identifier || !const_tab) return NULL;
-	uint32_t mask = (uint32_t)const_tab_cap - 1;
 	Node key = {0};
 	key.state = use->global ? 0 : 1;
 	key.value = use->value;
 	key.index = use->index;
 	key.frame = use->target ? use->target : use->frame;
-	for (uint32_t s = const_mix(&key) & mask;; s = (s + 1) & mask) {
-		int at = const_tab[s];
-		if (at < 0) return NULL;
-		if (const_decl_match(const_decls[at], use)) return const_decls[at];
+	for (uint32_t s = const_mix(&key) & const_mask; const_tab[s]; s = (s + 1) & const_mask) {
+		if (const_decl_match(const_tab[s], use)) return const_tab[s];
 	}
+	return NULL;
 }
 
 /* Assignment operators that would change a constant binding. */
@@ -1831,6 +1820,7 @@ static int const_writes (int64_t props) {
 }
 
 typedef struct {
+	NodeList decls;
 	NodeList aliases;
 	NodeList uses;
 	NodeList writes;
@@ -1841,7 +1831,7 @@ typedef struct {
 static void const_collect (Node *node, ConstWork *work) {
 	if (!node) return;
 	if (node->token == token_identifier) {
-		if (node->types == TYPE_DECLARED) const_decl_add(node);
+		if (node->types == TYPE_DECLARED) nodes_push(&work->decls, node);
 		else nodes_push(&work->uses, node);
 	}
 	if (node->child_kind == CHILD_NODES && node->child.nodes) {
@@ -1927,13 +1917,15 @@ static void const_check (Node *node) {
 
 /* After verify: collect declarations, propagate aliases, then reject illegal writes. */
 static void parse_constants (Node *child) {
-	const_decls = NULL;
-	const_decl_n = 0;
-	const_decl_cap = 0;
-	const_tab = NULL;
-	const_tab_cap = 0;
 	ConstWork work = {0};
+	/* The live top-level declarations give a lower bound before nested scopes. */
+	if (look_n) {
+		work.decls.capacity = look_n;
+		work.decls.items = arena_alloc(ally_arena, work.decls.capacity * sizeof(Node *));
+	}
 	const_collect(child, &work);
+	const_tab = NULL;
+	if (work.decls.length && (work.uses.length || work.aliases.length)) const_index(&work.decls);
 	while (const_alias_pass(&work.aliases)) {}
 	for (size_t i = 0; i < work.uses.length; i++) {
 		Node *use = work.uses.items[i];
