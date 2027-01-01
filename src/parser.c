@@ -235,6 +235,181 @@ static Node *parse_prev (Node *value) {
 	return lexer_next_set(value);
 }
 
+/* Source unit at i, or 0 outside the file. Does not move the lexer cursor. */
+static long parse_src (long i) {
+	if (i < 0 || (unsigned long)i >= state_value.length) return 0;
+	if (state_value.bytes) return state_value.bytes[i];
+	return state_value.units ? state_value.units[i] : 0;
+}
+
+/* Last index at or before i that is not whitespace. */
+static long parse_back (long i) {
+	while (i >= 0) {
+		long c = parse_src(i);
+		if (c == 9 || c == 10 || c == 32) i--;
+		else break;
+	}
+	return i;
+}
+
+static int parse_ident_unit (long c) {
+	return c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c > 127;
+}
+
+/* First index of the identifier or keyword that ends at i. */
+static long parse_word_start (long i) {
+	while (i > 0 && parse_ident_unit(parse_src(i - 1))) i--;
+	return i;
+}
+
+static int parse_word_eq (long start, long end, const char *word) {
+	long n = end - start + 1;
+	for (long i = 0; i < n; i++) if (parse_src(start + i) != (unsigned char)word[i]) return 0;
+	return word[n] == 0;
+}
+
+/* Statement labels and duplicate checks are scoped to one function. */
+#define PARSE_LABEL_MAX 64
+static Text *parse_label_used[PARSE_LABEL_MAX];
+static int parse_label_used_n;
+static Text *parse_label_vis[PARSE_LABEL_MAX];
+static int parse_label_loop[PARSE_LABEL_MAX];
+static int parse_label_vis_n;
+static int parse_label_used_stack[16];
+static int parse_label_vis_stack[16];
+static int parse_label_scope_n;
+static int parse_in_statement;
+static int parse_after_label;
+
+static int parse_label_same (Text *a, Text *b) {
+	return a && b && text_equal(a, b);
+}
+
+static void parse_label_scope_push (void) {
+	if (parse_label_scope_n < 16) {
+		parse_label_used_stack[parse_label_scope_n] = parse_label_used_n;
+		parse_label_vis_stack[parse_label_scope_n] = parse_label_vis_n;
+		parse_label_scope_n++;
+	}
+	parse_label_used_n = 0;
+	parse_label_vis_n = 0;
+}
+
+static void parse_label_scope_pop (void) {
+	if (!parse_label_scope_n) return;
+	parse_label_scope_n--;
+	parse_label_used_n = parse_label_used_stack[parse_label_scope_n];
+	parse_label_vis_n = parse_label_vis_stack[parse_label_scope_n];
+}
+
+/* A function body starts a new label scope. Control braces stay in the current function. */
+static int parse_brace_function (void) {
+	long i = parse_back(state_index - 2);
+	if (i < 0) return 0;
+	if (parse_src(i) == '>') {
+		long eq = parse_back(i - 1);
+		return eq >= 0 && parse_src(eq) == '=';
+	}
+	if (parse_src(i) == ')') {
+		int depth = 1;
+		long j = i - 1;
+		while (j >= 0 && depth) {
+			long c = parse_src(j);
+			if (c == ')') depth++;
+			else if (c == '(') depth--;
+			j--;
+		}
+		j = parse_back(j);
+		if (j < 0 || !parse_ident_unit(parse_src(j))) return 0;
+		long start = parse_word_start(j);
+		long before = parse_back(start - 1);
+		if (before < 0 || !parse_ident_unit(parse_src(before))) return 0;
+		long kw = parse_word_start(before);
+		return parse_word_eq(kw, before, "fun") || parse_word_eq(kw, before, "def");
+	}
+	if (!parse_ident_unit(parse_src(i))) return 0;
+	long j = i;
+	while (j >= 0) {
+		j = parse_back(j);
+		if (j < 0) return 0;
+		if (parse_ident_unit(parse_src(j))) {
+			long start = parse_word_start(j);
+			if (parse_word_eq(start, j, "fun") || parse_word_eq(start, j, "def")) return 1;
+			if (parse_word_eq(start, j, "while") || parse_word_eq(start, j, "for") || parse_word_eq(start, j, "if")
+					|| parse_word_eq(start, j, "switch") || parse_word_eq(start, j, "catch") || parse_word_eq(start, j, "else")) return 0;
+			j = start - 1;
+			continue;
+		}
+		return 0;
+	}
+	return 0;
+}
+
+/* `{` is a statement block unless the previous token starts an expression. */
+static int parse_brace_block (void) {
+	if (parse_after_label) return 1;
+	long i = parse_back(state_index - 2);
+	if (i < 0) return 1;
+	long c = parse_src(i);
+	if (c == ')' || c == '}' || c == '{' || c == ';' || c == ']') return 1;
+	if (c == '=' || c == '(' || c == '[' || c == ',' || c == ':' || c == '?' || c == '.'
+			|| c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '!' || c == '~'
+			|| c == '&' || c == '|' || c == '^' || c == '<' || c == '>') return 0;
+	if (parse_ident_unit(c)) {
+		long start = parse_word_start(i);
+		if (parse_word_eq(start, i, "return") || parse_word_eq(start, i, "throw")
+				|| parse_word_eq(start, i, "yield") || parse_word_eq(start, i, "await")
+				|| parse_word_eq(start, i, "var") || parse_word_eq(start, i, "dec")
+				|| parse_word_eq(start, i, "flt") || parse_word_eq(start, i, "int")
+				|| parse_word_eq(start, i, "str") || parse_word_eq(start, i, "obj")
+				|| parse_word_eq(start, i, "nil") || parse_word_eq(start, i, "in")
+				|| parse_word_eq(start, i, "keyof")) return 0;
+	}
+	return 1;
+}
+
+/* A label is continuable when its statement, after nested labels, is a loop. */
+static int parse_upcoming_loop (void) {
+	long i = state_index;
+	for (;;) {
+		while (i >= 0 && (unsigned long)i < state_value.length) {
+			long c = parse_src(i);
+			if (c == 9 || c == 10 || c == 32) i++;
+			else break;
+		}
+		if ((unsigned long)i >= state_value.length || !parse_ident_unit(parse_src(i)) || (parse_src(i) >= '0' && parse_src(i) <= '9')) break;
+		long start = i;
+		while ((unsigned long)i < state_value.length && parse_ident_unit(parse_src(i))) i++;
+		long end = i - 1;
+		if (parse_word_eq(start, end, "while") || parse_word_eq(start, end, "for") || parse_word_eq(start, end, "do")) return 1;
+		long colon = i;
+		while ((unsigned long)colon < state_value.length) {
+			long c = parse_src(colon);
+			if (c == 9 || c == 10 || c == 32) colon++;
+			else break;
+		}
+		if ((unsigned long)colon < state_value.length && parse_src(colon) == ':') {
+			i = colon + 1;
+			continue;
+		}
+		return 0;
+	}
+	return 0;
+}
+
+static int parse_label_continuable (Node *stmt) {
+	while (stmt && stmt->token == token_statement && stmt->value == token_label && stmt->child.nodes && stmt->child.nodes->length > 1) {
+		stmt = stmt->child.nodes->items[1];
+	}
+	if (stmt && stmt->token == token_subroutine && stmt->child.nodes && stmt->child.nodes->length == 1) {
+		stmt = stmt->child.nodes->items[0];
+	}
+	return stmt && stmt->token == token_statement
+		&& (stmt->value == token_while || stmt->value == token_for || stmt->value == token_do);
+}
+
+static Node *parse_labeled_statement (Node *name, int64_t props);
+
 /* Dispatch a scanned character to a literal, group, or operator node. */
 static Node *parse_scan (long value) {
 	switch ((int)value) {
@@ -242,17 +417,37 @@ static Node *parse_scan (long value) {
 			return NULL;
 		case 91: case 123: case 40: {
 			lexer_move(value);
+			int saved_stmt = parse_in_statement;
+			int block = value == 123 && parse_brace_block();
+			int fn = block && parse_brace_function();
+			parse_in_statement = block;
+			if (fn) parse_label_scope_push();
 			Node *node = parse_collection((int64_t)value);
+			if (fn) parse_label_scope_pop();
+			parse_in_statement = saved_stmt;
 			lexer_move(0);
 			return node;
 		}
+		case 36:
+			if (lexer_look(1) == 123) {
+				/* `${expr}` is a grouped expression inside a template literal. */
+				lexer_move(36);
+				lexer_move(123);
+				int saved_stmt = parse_in_statement;
+				parse_in_statement = 0;
+				Node *node = parse_collection(40);
+				parse_in_statement = saved_stmt;
+				lexer_move(0);
+				return node;
+			}
+			break;
 		case 64:
 			lexer_move(value);
 			return parse_node();
 		case 9: case 10: case 32:
 			lexer_whitespace(lexer_move(value));
 			return parse_scan(lexer_char(0));
-		case 34: case 39: case -34: case -39: {
+		case 34: case 39: case 96: case -34: case -39: case -96: {
 			long delim = value < 0 ? -value : lexer_move(value);
 			long start = state_index;
 			TextList *parts = texts_new();
@@ -277,7 +472,7 @@ static Node *parse_scan (long value) {
 				state_caret = 0;
 				return parse_number(lexer_number(0), start);
 			}
-			if (lexer_word(value)) {
+			if (lexer_ident_start(value)) {
 				long start = state_index;
 				double hash = lexer_identity(0, start, 0);
 				return parse_identity(hash, (double)start, (double)state_index);
@@ -339,7 +534,7 @@ static Node *parse_template (double value, double props, TextList *child) {
 /* Identifier, keyword, or type keyword from a hashed name. */
 static Node *parse_identity (double value, double props, double child) {
 	int64_t hash = (int64_t)value;
-	return lexer_node_str(token_identity(hash), token_identifier, token_identify(hash), lexer_subs((long)props, (long)child));
+	return lexer_node_str(token_identity(hash), token_identifier, token_identify(hash), lexer_ident_text());
 }
 
 /* Operator token. */
@@ -402,7 +597,12 @@ Node *parse_program (int64_t value, Node *child) {
 	LookHit **saved_tab = look_tab;
 	int saved_cap = look_cap, saved_n = look_n;
 	look_reset();
+	parse_label_used_n = 0;
+	parse_label_vis_n = 0;
+	parse_label_scope_n = 0;
+	parse_in_statement = 1;
 	child = parse_collection(token_subroutine);
+	parse_in_statement = 0;
 	child = parse_verify(value, child, child, list0(), 0, 0, 0, child, list0());
 	parse_constants(child);
 	look_tab = saved_tab;
@@ -633,8 +833,42 @@ static Node *parse_property (int64_t value, Node *child) {
 	return child;
 }
 
+/* `name: statement` when a colon follows an identifier in statement position. */
+static Node *parse_labeled_statement (Node *name, int64_t props) {
+	parse_next();
+	if (!name->child.str) report_node("keyword syntax", name);
+	for (int i = 0; i < parse_label_used_n; i++) {
+		if (parse_label_same(parse_label_used[i], name->child.str)) report_node("duplicate label", name);
+	}
+	if (parse_label_used_n < PARSE_LABEL_MAX) parse_label_used[parse_label_used_n++] = name->child.str;
+	name->types = token_label;
+	int slot = parse_label_vis_n;
+	if (parse_label_vis_n < PARSE_LABEL_MAX) {
+		parse_label_vis[parse_label_vis_n] = name->child.str;
+		parse_label_loop[parse_label_vis_n] = 0;
+		parse_label_vis_n++;
+	}
+	if (slot < PARSE_LABEL_MAX) parse_label_loop[slot] = parse_upcoming_loop();
+	parse_after_label = 1;
+	Node *stmt = parse_next();
+	parse_after_label = 0;
+	if (stmt) stmt = parse_dispatch(token_keyword, stmt, token_keyword);
+	if (slot < PARSE_LABEL_MAX) parse_label_loop[slot] = parse_label_continuable(stmt);
+	if (parse_label_vis_n) parse_label_vis_n--;
+	Node *labeled = parse_statement(token_label, token_label, list2(name, stmt));
+	labeled->declared = parse_label_continuable(stmt);
+	(void)props;
+	return labeled;
+}
+
 /* Parse one child, then climb precedence. */
 static Node *parse_dispatch (int64_t value, Node *child, int64_t props) {
+	if (child && child->token == token_identifier && (props == token_keyword || (parse_in_statement && (props == token_subroutine || props == 123)))) {
+		Node *peek = parse_peek();
+		if (peek && peek->token == token_operator && peek->props == token_initialize) {
+			return parse_labeled_statement(child, props);
+		}
+	}
 	Node *inner = parse_children(value, child, props);
 	return parse_priority(value, inner, parse_peek(), props);
 }
@@ -743,6 +977,22 @@ static Node *parse_priority (int64_t value, Node *child, Node *right, int64_t pr
 		case 2:
 			if (token_priority(props) > token_priority(value) || (token_priority(props) == token_priority(value) && token_rightward(props))) {
 				Node *op = parse_next();
+				Node *peek = parse_peek();
+				if (props == token_properties_optional && peek && peek->token == token_expression) {
+					Node *args = parse_next();
+					Node *call = parse_invocation(child, args);
+					call->props = token_call_optional;
+					return parse_dispatch(value, call, props);
+				}
+				if (props == token_properties_optional && peek && peek->token == token_membership) {
+					Node *indexes = parse_next();
+					Node *acc = child;
+					NodeList *items = nodes_req(indexes);
+					for (size_t i = 0; i < items->length; i++) {
+						acc = parse_operation(i ? token_membership : token_membership_optional, list2(acc, items->items[i]));
+					}
+					return parse_dispatch(value, acc, props);
+				}
 				Node *rhs = op ? parse_dispatch(props, parse_property(props, parse_next()), token_expression) : NULL;
 				return parse_dispatch(value, parse_operation(props, list2(child, rhs)), props);
 			}
@@ -933,7 +1183,24 @@ static Node *parse_keywords (int64_t value, Node *child, Node *right, int64_t pr
 			if (child == right) {
 				return parse_statement(value, value, list0());
 			}
-			return parse_statement(value, value, list1(parse_dispatch(token_expression, parse_next(), token_expression)));
+			{
+				Node *operand = parse_next();
+				int labeled = 0;
+				if (operand && operand->token == token_identifier && operand->child.str) {
+					for (int i = parse_label_vis_n - 1; i >= 0; i--) {
+						if (!parse_label_same(parse_label_vis[i], operand->child.str)) continue;
+						if (value == token_continue && !parse_label_loop[i]) report_node("continue label is not a loop", operand);
+						operand->types = token_label;
+						labeled = 1;
+						break;
+					}
+				}
+				if (labeled) {
+					Node *jump = parse_statement(value, token_label, list1(operand));
+					return jump;
+				}
+				return parse_statement(value, value, list1(parse_dispatch(token_expression, operand, token_expression)));
+			}
 	}
 	report_node("keyword syntax", child ? child : right);
 	return NULL;
@@ -992,6 +1259,16 @@ static Node *parse_identifier (int64_t value, Node *child, Node *right, int64_t 
 	return child;
 }
 
+/* A destructuring right-hand side that names a binding, a nested pattern, or a defaulted name. */
+static int parse_binding_target (Node *child) {
+	if (!child) return 0;
+	if (child->token == token_identifier || child->token == token_membership || child->token == token_subroutine) return 1;
+	if (child->token == token_expression && (child->value == token_membership || child->value == token_subroutine)) return 1;
+	if (child->token == token_expression && (child->props == token_iterable || child->props == token_initialize
+			|| child->props == token_assignment || child->props == token_assignment_optional)) return 1;
+	return 0;
+}
+
 /* Mark a binding target: name, rest, default, or destructuring pattern. */
 static Node *parse_identifiee (int64_t value, Node *child, Node *right, int64_t props) {
 	node_req(child);
@@ -1000,6 +1277,7 @@ static Node *parse_identifiee (int64_t value, Node *child, Node *right, int64_t 
 		case token_subroutine:
 			child->token = token_expression;
 			child->types = 0;
+			child->declared = token_variable;
 			parse_parameters(value, child, child, props);
 			break;
 		case token_identifier:
@@ -1019,9 +1297,32 @@ static Node *parse_identifiee (int64_t value, Node *child, Node *right, int64_t 
 					break;
 				}
 				case token_initialize:
-				case token_assignment:
+					if (parse_binding_target(node_at(child, 1))) {
+						/* `{a: b}`, `{a: {b}}`, and `{a: b = 1}` bind the right-hand side. */
+						parse_identifiee(value, node_at(child, 1), right, props);
+						break;
+					}
 					child->props = token_assignment_optional;
-					/* fall through */
+					parse_identifiee(value, node_at(child, 0), right, props);
+					break;
+				case token_assignment:
+				case token_assignment_optional: {
+					Node *pair = node_at(child, 0);
+					if (pair && pair->token == token_expression && pair->props == token_initialize) {
+						/* `a: d = 1` parses as `(a: d) = 1`; bind it as `a: (d = 1)`. */
+						Node *target = node_at(pair, 1);
+						Node *fallback = node_at(child, 1);
+						Node *optional = parse_operation(token_assignment_optional, list2(target, fallback));
+						child->props = token_initialize;
+						nodes_set(child->child.nodes, 0, node_at(pair, 0));
+						nodes_set(child->child.nodes, 1, optional);
+						parse_identifiee(value, optional, right, props);
+						break;
+					}
+					if (child->props == token_assignment) child->props = token_assignment_optional;
+					parse_identifiee(value, node_at(child, 0), right, props);
+					break;
+				}
 				default:
 					if (token_assignee(child->props)) {
 						parse_identifiee(value, node_at(child, 0), right, props);
@@ -1109,6 +1410,9 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 						}
 					} else if (entry->child_kind == CHILD_STR && text_eq(entry->child.str, "super") && parse_super(entry, frame)) {
 						declare = 0;
+					} else if (child->props == token_initialize && index == 0 && parse_binding_target(node_at(child, 1))) {
+						/* `{a: b}` keeps `a` as the property key. */
+						declare = 0;
 					} else {
 						if (!index && (child->props == token_for_in || child->props == token_for_of || child->props == token_initialize || child->props == token_assignment)) {
 							entry->value = value + entry->index;
@@ -1170,7 +1474,13 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 					case token_assignment:
 					case token_assignment_optional: {
 						Node *first = node_req(node_at(entry, 0));
-						if (first->value == token_membership || first->value == token_subroutine) {
+						if (entry->props == token_initialize
+								&& (child->types == token_subroutine || child->declared)
+								&& (first->token == token_membership || first->value == token_membership)) {
+							/* `{[expr]: value}` is a computed key. A destructure pattern keeps the colon
+							   so `{[k]: name}` binds `name` from that key. */
+							break;
+						} else if (first->value == token_membership || first->value == token_subroutine) {
 							entry->value = entry->props;
 							parse_identifiee(0, first, child, entry->value);
 						} else if (first->value == token_identifier && child->types == token_subroutine && !first->types) {

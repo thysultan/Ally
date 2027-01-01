@@ -117,6 +117,9 @@
 #define token_assignment_shift_logical_left TOKEN_H4('<','<','<','=')
 #define token_assignment_shift_logical_right TOKEN_H4('>','>','>','=')
 #define token_assignment_optional TOKEN_H2('?','=')
+#define token_assignment_logical_and TOKEN_H3('&','&','=')
+#define token_assignment_logical_or TOKEN_H3('|','|','=')
+#define token_assignment_logical_null TOKEN_H3('?','?','=')
 #define token_assignment_membership (-91LL)
 #define token_assignment_properties (-TOKEN_H1('.'))
 #define token_assignment_properties_optional (-TOKEN_H2('?','.'))
@@ -151,8 +154,11 @@
 #define token_decrement TOKEN_H2('-','-')
 #define token_properties TOKEN_H1('.')
 #define token_properties_optional TOKEN_H2('?','.')
+#define token_membership_optional TOKEN_H3('?','[',']')
+#define token_call_optional TOKEN_H3('?','(',')')
 #define token_generate TOKEN_H2('.','.')
 #define token_iterable TOKEN_H3('.','.','.')
+#define token_label (-TOKEN_H5('l','a','b','e','l'))
 
 /* Allocations for the whole compile (KTD7), in chunks of `chunk` bytes. Nothing is freed until the
  * process exits. base, used and capacity describe the current chunk. */
@@ -325,6 +331,7 @@ struct Node {
 	int64_t scalar_id; /* emit index of those slots, or 0 */
 	unsigned char constant; /* binding cannot be reassigned: import, fun declaration, or class */
 	unsigned char frozen; /* import object: properties cannot be written */
+	unsigned char subtree_flags; /* syntax present in this subtree, collected by dead_analyze */
 	long module_index;
 };
 
@@ -459,6 +466,10 @@ double lexer_hexadecimal (double value);
 Text *lexer_regex (Text **flags);
 /* String or template body, collecting pieces and escape rewrites. */
 double lexer_template (long value, long index, TextList *props);
+/* Whether value can start an identifier, including a `\u` escape. */
+long lexer_ident_start (long value);
+/* Decoded text of the identifier just scanned. */
+Text *lexer_ident_text (void);
 /* Hash an identifier or keyword as it is scanned. */
 double lexer_identity (double value, long index, double props);
 /* Hash an operator, stopping at the longest token the table knows. */

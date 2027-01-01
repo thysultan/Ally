@@ -1,0 +1,9 @@
+import sys as {console}
+console.print(`hi`)
+dec n = 3
+console.print(`x${n}y`)
+console.print(`a${n + 1}b${n}c`)
+console.print(`${n}`)
+console.print(`sum ${1 + 2}`)
+console.print(`dollar $ and \${kept}`)
+console.print("hi @(n)")

@@ -1,0 +1,2 @@
+exit 1
+tests/parity/errors/logical_constant.ally:3:5: ally: constant binding cannot be reassigned

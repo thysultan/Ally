@@ -1,0 +1,2 @@
+exit 1
+tests/parity/errors/destructure_rest.ally:2:11: ally: rest must be last

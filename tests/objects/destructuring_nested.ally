@@ -1,0 +1,18 @@
+import sys as {console}
+var {a: {b}} = {a: {b: 3}}
+var {a: c} = {a: 6}
+var {a: d = 1} = {}
+var [e, [f]] = [1, [2]]
+var [head, ...tail] = [1, 2, 3]
+var [...all] = [4, 5]
+var {g} = null
+var {h: {i}} = {}
+var {j = 1} = {}
+console.print(b, c, d, e, f, head, tail, all, g, i, j)
+fun rest var [h, ...t] {
+	return [h, t]
+}
+console.print(rest([7, 8, 9]))
+for var [x, ...y] of [[10, 11, 12]] {
+	console.print(x, y)
+}

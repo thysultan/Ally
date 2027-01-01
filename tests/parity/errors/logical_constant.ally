@@ -1,0 +1,4 @@
+import sys as {console}
+import math as math
+math ||= 1
+console.print(math)

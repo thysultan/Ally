@@ -1,0 +1,2 @@
+exit 1
+tests/parity/errors/unicode_keyword.ally:1:12: ally: invalid variable

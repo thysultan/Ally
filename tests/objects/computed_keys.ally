@@ -1,0 +1,10 @@
+import sys as {console}
+var k = 'age'
+var o = {[k]: 27}
+console.print(o, o.age, o[k])
+var n = {[1]: 'one'}
+console.print(n[1], n['1'])
+var m = {[k]: 1, b: 2}
+console.print(m.age, m.b)
+var d = {['x', 1]}
+console.print(d, d['x'])
