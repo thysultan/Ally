@@ -20,27 +20,36 @@ static NodeList *list0 (void) {
 	return nodes_new();
 }
 
+/* Keep fixed-arity children next to the list header. Later pushes can still
+   grow the list through nodes_reserve. */
+static NodeList *small_list (size_t length) {
+	NodeList *list = arena_alloc(ally_arena, sizeof(NodeList) + length * sizeof(Node *));
+	list->items = (Node **)(list + 1);
+	list->length = list->capacity = length;
+	return list;
+}
+
 /* Node list of one child. */
 static NodeList *list1 (Node *a) {
-	NodeList *list = nodes_new();
-	nodes_push(list, a);
+	NodeList *list = small_list(1);
+	list->items[0] = a;
 	return list;
 }
 
 /* Node list of two children. */
 static NodeList *list2 (Node *a, Node *b) {
-	NodeList *list = nodes_new();
-	nodes_push(list, a);
-	nodes_push(list, b);
+	NodeList *list = small_list(2);
+	list->items[0] = a;
+	list->items[1] = b;
 	return list;
 }
 
 /* Node list of three children. */
 static NodeList *list3 (Node *a, Node *b, Node *c) {
-	NodeList *list = nodes_new();
-	nodes_push(list, a);
-	nodes_push(list, b);
-	nodes_push(list, c);
+	NodeList *list = small_list(3);
+	list->items[0] = a;
+	list->items[1] = b;
+	list->items[2] = c;
 	return list;
 }
 
@@ -994,7 +1003,20 @@ static Node *parse_priority (int64_t value, Node *child, Node *right, int64_t pr
 					return parse_dispatch(value, acc, props);
 				}
 				Node *rhs = op ? parse_dispatch(props, parse_property(props, parse_next()), token_expression) : NULL;
-				return parse_dispatch(value, parse_operation(props, list2(child, rhs)), props);
+				NodeList *operands = list2(child, rhs);
+				/* A consumed punctuation token has no other owner. Give it the
+				   same end position as a newly built operation. */
+				if (op && op->token == token_operator && op->value == token_operator) {
+					op->token = token_expression;
+					op->child_kind = CHILD_NODES;
+					op->child.nodes = operands;
+					op->caret = state_index;
+					op->line = state_line;
+					op->column = state_column;
+				} else {
+					op = parse_operation(props, operands);
+				}
+				return parse_dispatch(value, op, props);
 			}
 			break;
 	}
@@ -1808,26 +1830,49 @@ static int const_writes (int64_t props) {
 		|| props == token_for_in || props == token_for_of;
 }
 
-/* Collect declarations before checking writes. */
-static void const_collect (Node *node) {
+typedef struct {
+	NodeList aliases;
+	NodeList uses;
+	NodeList writes;
+} ConstWork;
+
+/* Collect in tree order so diagnostics still report the first illegal write.
+   A declaration can introduce an alias but cannot reassign its own name. */
+static void const_collect (Node *node, ConstWork *work) {
 	if (!node) return;
-	if (node->token == token_identifier && node->types == TYPE_DECLARED) const_decl_add(node);
-	if (node->child_kind == CHILD_NODES && node->child.nodes) {
-		for (size_t i = 0; i < node->child.nodes->length; i++) const_collect(node->child.nodes->items[i]);
+	if (node->token == token_identifier) {
+		if (node->types == TYPE_DECLARED) const_decl_add(node);
+		else nodes_push(&work->uses, node);
 	}
-	if (node->superclass) const_collect(node->superclass);
+	if (node->child_kind == CHILD_NODES && node->child.nodes) {
+		NodeList *items = node->child.nodes;
+		int write = node->props == token_for_in || node->props == token_for_of
+			|| node->value == token_for_in || node->value == token_for_of;
+		if (items->length && node->token == token_expression && node->value == token_operator) {
+			Node *lhs = items->items[0];
+			if (items->length > 1 && (node->props == token_initialize || node->props == token_assignment)) {
+				Node *rhs = const_unwrap(items->items[1]);
+				if (rhs && rhs->token == token_identifier) nodes_push(&work->aliases, node);
+			}
+			if (!lhs || lhs->token != token_identifier || lhs->types != TYPE_DECLARED) {
+				write |= const_writes(node->props) || node->props == token_assignment_properties
+					|| node->props == token_assignment_properties_optional || node->props == token_assignment_membership;
+			}
+		}
+		if (write && items->length) nodes_push(&work->writes, node);
+		for (size_t i = 0; i < items->length; i++) const_collect(items->items[i], work);
+	}
+	if (node->superclass) const_collect(node->superclass, work);
 }
 
 /* One pass that copies constant flags through aliases. Returns 1 when something changed. */
-static int const_alias_pass (Node *node) {
+static int const_alias_pass (NodeList *aliases) {
 	int changed = 0;
-	if (!node) return 0;
-	if (node->token == token_expression && node->value == token_operator && node->child_kind == CHILD_NODES
-			&& node->child.nodes && node->child.nodes->length > 1
-			&& (node->props == token_initialize || node->props == token_assignment)) {
+	for (size_t i = 0; i < aliases->length; i++) {
+		Node *node = aliases->items[i];
 		Node *lhs = const_unwrap(node->child.nodes->items[0]);
 		Node *rhs = const_unwrap(node->child.nodes->items[1]);
-		if (lhs && lhs->token == token_identifier && rhs && rhs->token == token_identifier && rhs->frozen) {
+		if (lhs && lhs->token == token_identifier && rhs->frozen) {
 			Node *decl = lhs->types == TYPE_DECLARED ? lhs : const_decl_of(lhs);
 			if (decl && !decl->frozen) {
 				decl->frozen = 1;
@@ -1835,24 +1880,7 @@ static int const_alias_pass (Node *node) {
 			}
 		}
 	}
-	if (node->child_kind == CHILD_NODES && node->child.nodes) {
-		for (size_t i = 0; i < node->child.nodes->length; i++) changed |= const_alias_pass(node->child.nodes->items[i]);
-	}
-	if (node->superclass) changed |= const_alias_pass(node->superclass);
 	return changed;
-}
-
-/* Copy frozen onto uses of a frozen import. */
-static void const_copy_frozen (Node *node) {
-	if (!node) return;
-	if (node->token == token_identifier && node->types != TYPE_DECLARED) {
-		Node *decl = const_decl_of(node);
-		if (decl && decl->frozen) node->frozen = 1;
-	}
-	if (node->child_kind == CHILD_NODES && node->child.nodes) {
-		for (size_t i = 0; i < node->child.nodes->length; i++) const_copy_frozen(node->child.nodes->items[i]);
-	}
-	if (node->superclass) const_copy_frozen(node->superclass);
 }
 
 /* Report a write to a constant or frozen binding. */
@@ -1884,30 +1912,17 @@ static void const_reject_write (Node *lhs) {
 	}
 }
 
-/* Walk the tree and reject writes to constant bindings. */
+/* Check one recorded assignment or loop head. */
 static void const_check (Node *node) {
-	if (!node) return;
-	if (node->token == token_expression && node->value == token_operator && node->child_kind == CHILD_NODES && node->child.nodes
-			&& node->child.nodes->length) {
-		Node *lhs = node->child.nodes->items[0];
-		if (const_writes(node->props) || node->props == token_assignment_properties
-				|| node->props == token_assignment_properties_optional || node->props == token_assignment_membership) {
-			const_reject_write(lhs);
-		}
-	}
-	if ((node->props == token_for_in || node->props == token_for_of || node->value == token_for_in || node->value == token_for_of)
-			&& node->child_kind == CHILD_NODES && node->child.nodes && node->child.nodes->length) {
-		Node *head = node->child.nodes->items[0];
+	Node *head = node->child.nodes->items[0];
+	if (node->token == token_expression && node->value == token_operator) const_reject_write(head);
+	if (node->props == token_for_in || node->props == token_for_of || node->value == token_for_in || node->value == token_for_of) {
 		if (head && head->child_kind == CHILD_NODES && head->child.nodes && head->child.nodes->length) {
 			const_reject_id(head->child.nodes->items[0], "constant binding cannot be reassigned");
 		} else {
 			const_reject_id(head, "constant binding cannot be reassigned");
 		}
 	}
-	if (node->child_kind == CHILD_NODES && node->child.nodes) {
-		for (size_t i = 0; i < node->child.nodes->length; i++) const_check(node->child.nodes->items[i]);
-	}
-	if (node->superclass) const_check(node->superclass);
 }
 
 /* After verify: collect declarations, propagate aliases, then reject illegal writes. */
@@ -1917,10 +1932,15 @@ static void parse_constants (Node *child) {
 	const_decl_cap = 0;
 	const_tab = NULL;
 	const_tab_cap = 0;
-	const_collect(child);
-	while (const_alias_pass(child)) {}
-	const_copy_frozen(child);
-	const_check(child);
+	ConstWork work = {0};
+	const_collect(child, &work);
+	while (const_alias_pass(&work.aliases)) {}
+	for (size_t i = 0; i < work.uses.length; i++) {
+		Node *use = work.uses.items[i];
+		Node *decl = const_decl_of(use);
+		if (decl && decl->frozen) use->frozen = 1;
+	}
+	for (size_t i = 0; i < work.writes.length; i++) const_check(work.writes.items[i]);
 }
 
 /* Turn a builtin module name into a string literal typed as a builtin. */

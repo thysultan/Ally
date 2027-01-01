@@ -467,7 +467,8 @@ static void put_scalar_externs (Buf *buf);
 /* Remove unused literals and summarize syntax in the same traversal. */
 enum {
 	HAS_LABEL = 1, HAS_TRY = 2, HAS_LOOP_EXIT = 4, HAS_RETURN = 8,
-	HAS_OBJECT = 16, HAS_FUNCTION = 32, HAS_REGEX = 64, HAS_AWAIT = 128
+	HAS_OBJECT = 16, HAS_FUNCTION = 32, HAS_REGEX = 64, HAS_AWAIT = 128,
+	HAS_ARRAY = 256, HAS_ADD_ASSIGN = 512, HAS_METHOD = 1024, HAS_CALL = 2048
 };
 static unsigned dead_analyze (Node *n);
 /* The reserved index of a function literal, or -1 when it has none. */
@@ -2359,6 +2360,13 @@ static unsigned dead_analyze (Node *n) {
 		if (n->value == token_regex) flags |= HAS_REGEX;
 	} else if (n->token == token_subroutine && n->types == token_subroutine) {
 		flags |= HAS_OBJECT;
+	} else if (n->token == token_membership) {
+		flags |= HAS_ARRAY;
+	} else if (n->token == token_method) {
+		flags |= HAS_METHOD;
+	} else if (n->token == token_expression && n->value == token_operator) {
+		if (n->props == token_assignment_addition) flags |= HAS_ADD_ASSIGN;
+		if (n->props == token_expression) flags |= HAS_CALL;
 	}
 	if (n->props == token_await || n->value == token_await || n->token == token_await) flags |= HAS_AWAIT;
 	if (n->child_kind == CHILD_NODES && n->child.nodes) {
@@ -2367,9 +2375,10 @@ static unsigned dead_analyze (Node *n) {
 	/* Main's return check excludes imported modules and nested functions.
 	   Await and literal analyses also inspect superclass expressions. */
 	if (n->module) flags |= dead_analyze(n->module) & ~HAS_RETURN;
-	if (n->superclass) flags |= dead_analyze(n->superclass) & (HAS_AWAIT | HAS_OBJECT | HAS_REGEX);
+	if (n->superclass) flags |= dead_analyze(n->superclass) & ~HAS_RETURN;
 	if (n->token == token_literal && n->value == token_function) flags &= ~HAS_RETURN;
 	n->subtree_flags = flags;
+	if (!(flags & (HAS_ARRAY | HAS_OBJECT))) return flags;
 	/* the variables of a def body are fields of its instance, so those blocks are left alone */
 	if (n->types == token_subroutine || n->child_kind != CHILD_NODES || !n->child.nodes) return flags;
 	if (n->token == token_subroutine) dead_block(n, n);
@@ -2389,7 +2398,7 @@ static Text *compile_children_iterator (int64_t value, Node *child, int64_t stac
 	size_t fast = in_loop && value != token_parameters && value != token_membership && child->types != token_subroutine
 		? fast_suffix(entries, child) : entries->length;
 	int64_t exit = in_loop && child == vl_body ? vl_body_exit : -1;
-	if (value != token_membership && value != token_parameters) {
+	if (value != token_membership && value != token_parameters && (child->subtree_flags & (HAS_ARRAY | HAS_OBJECT | HAS_REGEX))) {
 		block_cap_analyze(entries);
 	}
 	for (size_t i = 0; i < entries->length; i++) {
@@ -9001,7 +9010,7 @@ static int prop_written (int b, Text *key) {
 
 /* Whether the tree contains a call. Nested function literals are not entered. */
 static int hold_has_call (Node *n) {
-	if (!n) return 0;
+	if (!n || !(n->subtree_flags & HAS_CALL)) return 0;
 	if (n->token == token_expression && n->value == token_operator && n->props == token_expression) return 1;
 	if (n->token == token_literal && n->value == token_function) return 0;
 	if (n->child_kind == CHILD_NODES && n->child.nodes) {
@@ -9504,7 +9513,7 @@ static void bind_use_walk (Node *n, int at, int bodies) {
 
 /* Mark calls inside a function that cannot start until the callee has been stored. */
 static void bind_late_ready (Node *n, int owner) {
-	if (!n) return;
+	if (!n || !(n->subtree_flags & HAS_CALL)) return;
 	if (owner < 0 && n->token == token_expression && n->value == token_operator
 			&& (n->props == token_initialize || n->props == token_assignment)
 			&& n->child_kind == CHILD_NODES && n->child.nodes && n->child.nodes->length > 1) {
@@ -10163,7 +10172,7 @@ static void rex_id_walk (Node *n, int safe) {
 
 /* Clear intern on every regex literal stored in a binding whose identity was observed. */
 static void rex_id_clear (Node *n) {
-	if (!n) return;
+	if (!n || !(n->subtree_flags & HAS_REGEX)) return;
 	if (n->token == token_literal && n->value == token_regex && n->literal_coef) {
 		int b = (int)n->literal_coef - 1;
 		if (b >= 0 && rex_bad && rex_bad[b]) n->literal_exact = 0;
@@ -10176,7 +10185,7 @@ static void rex_id_clear (Node *n) {
 
 /* Start every regex literal as internable. */
 static void rex_id_seed (Node *n) {
-	if (!n) return;
+	if (!n || !(n->subtree_flags & HAS_REGEX)) return;
 	if (n->token == token_literal && n->value == token_regex) {
 		n->literal_exact = 1;
 		n->literal_coef = 0;
@@ -10285,7 +10294,7 @@ static int stat_object_runtime (Node *lit) {
 }
 
 static void stat_seed_walk (Node *n, Node *fn, int in_loop) {
-	if (!n) return;
+	if (!n || !(n->subtree_flags & (HAS_OBJECT | HAS_REGEX))) return;
 	if (n->token == token_literal && n->value == token_function) {
 		if (n->child_kind == CHILD_NODES && n->child.nodes) {
 			for (size_t i = 0; i < n->child.nodes->length; i++) stat_seed_walk(n->child.nodes->items[i], n, 0);
@@ -10919,7 +10928,7 @@ static int scar_site_walk (Node *n) {
 }
 
 static void scar_seed_walk (Node *n, Node *fn) {
-	if (!n) return;
+	if (!n || !(n->subtree_flags & (HAS_OBJECT | HAS_REGEX))) return;
 	if (n->token == token_literal && n->value == token_function) {
 		if (n->child_kind == CHILD_NODES && n->child.nodes) {
 			for (size_t i = 0; i < n->child.nodes->length; i++) scar_seed_walk(n->child.nodes->items[i], n);
@@ -11301,39 +11310,14 @@ static void put_scalar_externs (Buf *buf) {
 	}
 }
 
-/* Analyze bindings, shapes and which functions can be inlined. */
-static void bind_analyze (Node *program) {
-	bind_n = 0;
-	fun_n = 0;
-	ready_n = 0;
-	flow_n = 0;
-	prop_n = 0;
-	if (prop_any) memset(prop_any, 0, (size_t)prop_any_cap);
-	for (int i = 0; i < prop_head_cap; i++) prop_head[i] = prop_tail[i] = -1;
-	if (prop_tab) for (int i = 0; i < prop_tab_cap; i++) prop_tab[i] = -1;
-	memset(flow_now, 0, sizeof flow_now);
-	memset(flow_dirty, 0, sizeof flow_dirty);
-	if (prim_ready) memset(prim_ready, 0, (size_t)bind_cap);
-	if (prim_global_ok) memset(prim_global_ok, 0, (size_t)bind_cap);
-	bind_rehash();
-	fun_rehash();
-	ready_rehash();
-	flow_rehash();
-	fun_reserve(program);
-	bind_scan(program);
-	for (int i = 0; i < bind_n; i++) {
-		bind_stable[i] = bind_fn[i] && bind_stores[i] == 1 && !bind_bad[i];
-		bind_init_at[i] = -1;
+/* Establish call order and which globals are initialized on function entry. */
+static void bind_call_order (Node *program) {
+	if (program->subtree_flags & HAS_CALL) {
+		unsigned char *ready = calloc((size_t)(bind_n ? bind_n : 1), 1);
+		if (!ready) ally_fatal("ally: out of memory");
+		init_walk(program, ready);
+		free(ready);
 	}
-	bind_resolve();
-	if (str_shared) memset(str_shared, 0, (size_t)(bind_n ? bind_n : 1));
-	str_share_walk(program);
-	hold_escape(program, NULL, 0);
-	hold_props(program);
-	bind_share_aliases();
-	unsigned char *ready = calloc((size_t)(bind_n ? bind_n : 1), 1);
-	if (!ready) ally_fatal("ally: out of memory");
-	init_walk(program, ready);
 	if (program && program->child_kind == CHILD_NODES && program->child.nodes) {
 		int first = -1;
 		for (int b = 0; b < bind_n; b++) bind_enter_at[b] = 1000000000;
@@ -11377,7 +11361,47 @@ static void bind_analyze (Node *program) {
 			if (bind_fixed(b) && !bind_frame[b] && bind_init_at[b] >= 0) prim_global_ok[b] = 1;
 		}
 	}
-	flow_walk(program);
+	if (program->subtree_flags & HAS_CALL) flow_walk(program);
+}
+
+/* Analyze bindings, shapes and which functions can be inlined. */
+static void bind_analyze (Node *program) {
+	bind_n = 0;
+	fun_n = 0;
+	ready_n = 0;
+	flow_n = 0;
+	prop_n = 0;
+	if (prop_any) memset(prop_any, 0, (size_t)prop_any_cap);
+	for (int i = 0; i < prop_head_cap; i++) prop_head[i] = prop_tail[i] = -1;
+	if (prop_tab) for (int i = 0; i < prop_tab_cap; i++) prop_tab[i] = -1;
+	memset(flow_now, 0, sizeof flow_now);
+	memset(flow_dirty, 0, sizeof flow_dirty);
+	if (prim_ready) memset(prim_ready, 0, (size_t)bind_cap);
+	if (prim_global_ok) memset(prim_global_ok, 0, (size_t)bind_cap);
+	bind_rehash();
+	fun_rehash();
+	ready_rehash();
+	flow_rehash();
+	fun_reserve(program);
+	bind_scan(program);
+	for (int i = 0; i < bind_n; i++) {
+		bind_stable[i] = bind_fn[i] && bind_stores[i] == 1 && !bind_bad[i];
+		bind_init_at[i] = -1;
+	}
+	bind_resolve();
+	unsigned flags = program->subtree_flags;
+	/* Once a candidate exists, uses and aliases anywhere in the program
+	   can invalidate it. Only the site discovery walks can prune subtrees. */
+	if (flags & HAS_ADD_ASSIGN) {
+		if (str_shared) memset(str_shared, 0, (size_t)(bind_n ? bind_n : 1));
+		str_share_walk(program);
+	}
+	if (flags & (HAS_OBJECT | HAS_REGEX)) {
+		hold_escape(program, NULL, 0);
+		hold_props(program);
+		bind_share_aliases();
+	}
+	if (flags & HAS_FUNCTION) bind_call_order(program);
 	fun_cycle_analyze();
 	shape_analyze(program);
 	if (fun_n) {
@@ -11394,7 +11418,6 @@ static void bind_analyze (Node *program) {
 	rex_intern_analyze(program);
 	static_analyze(program);
 	scalar_analyze(program);
-	free(ready);
 }
 
 static Node shape_bad;
@@ -11544,7 +11567,7 @@ static void shape_analyze (Node *program) {
 	if (bind_shape) memset(bind_shape, 0, (size_t)bind_n * sizeof(Node *));
 	if (bind_elem) memset(bind_elem, 0, (size_t)bind_n * sizeof(Node *));
 	shape_depth = 0;
-	if (!bind_n) return;
+	if (!bind_n || !(program->subtree_flags & HAS_OBJECT)) return;
 	for (int pass = 0; pass < 4; pass++) {
 		shape_changed = 0;
 		shape_scan(program);

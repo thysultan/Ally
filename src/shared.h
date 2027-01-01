@@ -331,7 +331,7 @@ struct Node {
 	int64_t scalar_id; /* emit index of those slots, or 0 */
 	unsigned char constant; /* binding cannot be reassigned: import, fun declaration, or class */
 	unsigned char frozen; /* import object: properties cannot be written */
-	unsigned char subtree_flags; /* syntax present in this subtree, collected by dead_analyze */
+	uint16_t subtree_flags; /* syntax present in this subtree, collected by dead_analyze */
 	long module_index;
 };
 
