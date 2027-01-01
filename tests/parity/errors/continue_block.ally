@@ -1,5 +1,0 @@
-import sys as {console}
-block: {
-	continue block
-}
-console.print(1)

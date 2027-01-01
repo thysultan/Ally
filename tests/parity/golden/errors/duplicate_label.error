@@ -1,2 +1,0 @@
-exit 1
-tests/parity/errors/duplicate_label.ally:4:6: ally: duplicate label

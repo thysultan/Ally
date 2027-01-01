@@ -1,0 +1,82 @@
+import sys as {console}
+var hits = 0
+for dec i = 0, i < 3, i++ {
+	for dec j = 0, j < 3, j++ {
+		if j == 1 { continue.continue }
+		hits += 1
+	}
+}
+console.print(hits)
+var n = 0
+while n < 5 {
+	n += 1
+	while true {
+		n += 10
+		break.break
+	}
+}
+console.print(n)
+var outer = 20
+var r = while true { break outer }
+console.print(r)
+var result = while true {
+	while true {
+		break.break 42
+	}
+}
+console.print(result)
+fun trail {
+	while true {
+		try {
+			break
+		} finally {
+			console.print('finally')
+		}
+	}
+	console.print('after')
+	return 1
+}
+console.print(trail())
+var s = 0
+while s < 3 {
+	s += 1
+	while true {
+		switch s {
+			case 1 => continue.continue
+			case 2 => break.break.break
+		}
+		break
+	}
+}
+console.print(s)
+var ofs = 0
+for item of [1, 2, 3] {
+	if item == 2 { continue }
+	ofs += item
+}
+console.print(ofs)
+var t = 0
+while t < 3 {
+	t += 1
+	try {
+		if t == 2 { continue }
+	} finally {
+		console.print('f' + t)
+	}
+}
+console.print('t' + t)
+fun escape {
+	int sum = 0
+	int step = 0
+	while step < 3 {
+		step += 1
+		console.print(step)
+		for int i = 0, i < 10, i++ {
+			sum += i
+			if i == 3 { break.break }
+		}
+		sum = -100
+	}
+	return sum
+}
+console.print(escape())

@@ -341,14 +341,8 @@ static Text *compile_for_epilogue (int64_t value, NodeList *child, Node *frame, 
 static Text *compile_for_condition (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
 /* Compile the step of a C-style for, if the head has one. */
 static Text *compile_for_iteration (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
-/* Compile an optional break value, then break. */
-static Text *compile_break (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
-/* Compile an optional continue value, then continue. */
-static Text *compile_continue (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
-/* Compile a labeled statement and place its break label after the body. */
-static Text *compile_label (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
-static int take_loop_pending (int64_t *out);
-static void put_loop_continues (Buf *buf, int64_t *ids, int n, const char *suffix);
+/* Compile an optional operand and jump to the verified destination. */
+static Text *compile_jump (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
 /* Compile a return value and return it, or jump to the inline-call exit. */
 static Text *compile_return (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
 /* Compile a throw value and raise it. */
@@ -495,7 +489,7 @@ static void put_scalars (Buf *buf, const char *linkage);
 static void put_scalar_externs (Buf *buf);
 /* Remove unused literals and summarize syntax in the same traversal. */
 enum {
-	HAS_LABEL = 1, HAS_TRY = 2, HAS_LOOP_EXIT = 4, HAS_RETURN = 8,
+	HAS_LOOP_EXIT = 4, HAS_RETURN = 8,
 	HAS_OBJECT = 16, HAS_FUNCTION = 32, HAS_REGEX = 64, HAS_AWAIT = 128,
 	HAS_ARRAY = 256, HAS_ADD_ASSIGN = 512, HAS_METHOD = 1024, HAS_CALL = 2048
 };
@@ -644,28 +638,9 @@ static int cf_pair_for_ok (Node *n);
 /* Emit a counted fast loop that interleaves two certified regions. */
 static Text *cf_pair_for (Node *n);
 
-/* Nonzero while a labeled statement is being compiled, so loop copies stay single. */
-static int label_depth;
-typedef struct {
-	Text *name;
-	int64_t id;
-	int64_t try_depth;
-	int loop;
-} LabelOpen;
-static LabelOpen label_open[64];
-static int label_open_n;
-static int64_t label_serial;
-static int64_t loop_pending[32];
-static int loop_pending_n;
-static int64_t loop_here[32];
-static int loop_here_n;
-/* Labels and loop exits through try need jump state in the generated C. */
-static int label_live;
-
-static int needs_jump_state (Node *n) {
-	unsigned flags = n->subtree_flags;
-	return (flags & HAS_LABEL) || ((flags & HAS_TRY) && (flags & HAS_LOOP_EXIT));
-}
+/* Labels belong to emitted copies, not syntax nodes. A loop can be emitted
+   several times in one C function, including both arms of a for-of. */
+static int jump_serial;
 
 /* Analyze the program, compile its body, wrap it when the certified path fits, and assemble the C file. */
 Text *compile_program (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index) {
@@ -679,12 +654,7 @@ Text *compile_program (int64_t value, Node *child, Node *frame, int64_t stack, i
 	await_analyze(child);
 	bind_analyze(child);
 	call_tmp = 0;
-	label_open_n = 0;
-	label_serial = 0;
-	loop_pending_n = 0;
-	loop_here_n = 0;
-	label_depth = 0;
-	label_live = needs_jump_state(child);
+	jump_serial = 0;
 	shape_setup = buf_new();
 	shape_count = 0;
 	if (!state_stack) state_stack = texts_new();
@@ -789,9 +759,8 @@ static Text *compile_statement (int64_t value, NodeList *child, Node *frame, int
 		case token_do: return compile_loop(compile_do, value, child, frame, stack, index);
 		case token_while: return compile_loop(compile_while, value, child, frame, stack, index);
 		case token_for: return compile_loop(compile_for, value, child, frame, stack, index);
-		case token_break: return compile_break(value, child, frame, stack, index);
-		case token_continue: return compile_continue(value, child, frame, stack, index);
-		case token_label: return compile_label(value, child, frame, stack, index);
+		case token_break:
+		case token_continue: return compile_jump(value, child, frame, stack, index);
 		case token_return: return compile_return(value, child, frame, stack, index);
 		case token_throw: return compile_throw(value, child, frame, stack, index);
 		case token_try: return compile_try(value, child, frame, stack, index);
@@ -1434,26 +1403,78 @@ static int state_try;
    finally still runs. */
 static int64_t state_try_depth;
 static const char *const local_registers = "i64 rax=0;p64 pax=0;i08 eax=0;";
-typedef struct {
-	int64_t try_depth;
-	int loop;
+typedef struct JumpCleanup JumpCleanup;
+typedef struct JumpTarget {
+	Node *stmt;
+	struct JumpTarget *outer;
+	JumpCleanup *cleanup;
+	int exit, step;
 } JumpTarget;
-static JumpTarget jump_target[32];
-static int jump_target_n;
 
-static void jump_target_push (int loop) {
-	if (jump_target_n < 32) {
-		jump_target[jump_target_n].try_depth = state_try_depth;
-		jump_target[jump_target_n].loop = loop;
-		jump_target_n++;
-	}
+/* Only destinations actually reached through this try need dispatch cases. */
+typedef struct JumpRoute {
+	int id;
+	JumpCleanup *stop;
+	struct JumpRoute *next;
+} JumpRoute;
+
+struct JumpCleanup {
+	JumpCleanup *outer;
+	JumpRoute *routes;
+	int id;
+};
+
+static JumpTarget *jump_target;
+static JumpCleanup *jump_cleanup;
+
+static void jump_enter (JumpTarget *target, Node *stmt) {
+	*target = (JumpTarget){stmt, jump_target, jump_cleanup};
+	jump_target = target;
 }
 
-static JumpTarget *jump_target_find (int cont) {
-	for (int i = jump_target_n - 1; i >= 0; i--) {
-		if (!cont || jump_target[i].loop) return &jump_target[i];
+static void put_fmt (Buf *buf, const char *fmt, ...);
+
+static void jump_step (Buf *buf, JumpTarget *target) {
+	if (target->step) put_fmt(buf, "_j%d:;", target->step);
+}
+
+static void jump_leave (Buf *buf, JumpTarget *target) {
+	if (target->exit) put_fmt(buf, "_j%d:;", target->exit);
+	jump_target = target->outer;
+}
+
+/* A jump that crosses a try enters its cleanup, never its catch. The next
+   cleanup is selected at compile time, and finally may supersede the jump. */
+static void jump_route (Buf *buf, int id, JumpCleanup *stop) {
+	if (jump_cleanup == stop) {
+		put_fmt(buf, "goto _j%d;", id);
+		return;
 	}
-	return NULL;
+	JumpCleanup *c = jump_cleanup;
+	JumpRoute *route = c->routes;
+	while (route && route->id != id) route = route->next;
+	if (!route) {
+		route = arena_alloc(ally_arena, sizeof *route);
+		*route = (JumpRoute){id, stop, c->routes};
+		c->routes = route;
+	}
+	put_fmt(buf, "_jd%d=%d;goto _ju%d;", c->id, id, c->id);
+}
+
+static void put_jump (Buf *buf, Node *stmt, int fast) {
+	JumpTarget *target = jump_target;
+	while (target && target->stmt != stmt->target) target = target->outer;
+	if (!target) ally_fatal("ally: missing verified jump target");
+	int cont = stmt->value == token_continue;
+	/* A C continue would skip a for step or a do condition. */
+	if (!fast && target == jump_target && target->cleanup == jump_cleanup
+			&& (!cont || target->stmt->value == token_while)) {
+		put(buf, cont ? "continue;" : "break;");
+		return;
+	}
+	int *id = cont ? &target->step : &target->exit;
+	if (!*id) *id = ++jump_serial;
+	jump_route(buf, *id, target->cleanup);
 }
 
 /* Emit the C body of a function, wrapping generators, async functions and raw entries. */
@@ -1467,27 +1488,14 @@ static Text *compile_function_iterator (int64_t value, Node *child, Node *frame,
 	int outer_try = state_try;
 	int64_t outer_depth = state_try_depth;
 	int outer_nest = loop_nest;
-	int outer_label_n = label_open_n, outer_pending_n = loop_pending_n, outer_here_n = loop_here_n, outer_label_depth = label_depth, outer_label_live = label_live;
-	int outer_jump_n = jump_target_n;
-	int64_t outer_serial = label_serial;
-	LabelOpen outer_labels[64];
-	JumpTarget outer_jumps[32];
-	int64_t outer_pending[32], outer_here[32];
-	for (int i = 0; i < label_open_n; i++) outer_labels[i] = label_open[i];
-	for (int i = 0; i < loop_pending_n; i++) outer_pending[i] = loop_pending[i];
-	for (int i = 0; i < loop_here_n; i++) outer_here[i] = loop_here[i];
-	for (int i = 0; i < jump_target_n; i++) outer_jumps[i] = jump_target[i];
+	JumpTarget *outer_target = jump_target;
+	JumpCleanup *outer_cleanup = jump_cleanup;
 	state_try = 0;
 	state_try_depth = 0;
 	state_function_depth++;
 	loop_nest = 0;
-	jump_target_n = 0;
-	label_open_n = 0;
-	loop_pending_n = 0;
-	loop_here_n = 0;
-	label_depth = 0;
-	label_serial = 0;
-	label_live = needs_jump_state(child);
+	jump_target = NULL;
+	jump_cleanup = NULL;
 	Node *outer_tail_fn = tail_fn;
 	int64_t outer_tail_label = tail_label;
 	int outer_tail_here = tail_here, outer_tail_done = tail_done, outer_tail_self = tail_self_ok, outer_tail_direct = tail_direct;
@@ -1532,7 +1540,6 @@ static Text *compile_function_iterator (int64_t value, Node *child, Node *frame,
 		put(&head, "_i(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);");
 	}
 	if (!state_try) put(&head, local_registers);
-	if (label_live) put(&head, "i64 ljc=0;i64 ljt=0;");
 	put(&head, "do{");
 	put_text(&head, finish(&buf));
 	if (node_yields(child) || node_suspends(child)) {
@@ -1599,17 +1606,8 @@ static Text *compile_function_iterator (int64_t value, Node *child, Node *frame,
 	state_try |= outer_try;
 	state_try_depth = outer_depth;
 	loop_nest = outer_nest;
-	jump_target_n = outer_jump_n;
-	label_open_n = outer_label_n;
-	loop_pending_n = outer_pending_n;
-	loop_here_n = outer_here_n;
-	label_depth = outer_label_depth;
-	label_serial = outer_serial;
-	label_live = outer_label_live;
-	for (int i = 0; i < label_open_n; i++) label_open[i] = outer_labels[i];
-	for (int i = 0; i < loop_pending_n; i++) loop_pending[i] = outer_pending[i];
-	for (int i = 0; i < loop_here_n; i++) loop_here[i] = outer_here[i];
-	for (int i = 0; i < jump_target_n; i++) jump_target[i] = outer_jumps[i];
+	jump_target = outer_target;
+	jump_cleanup = outer_cleanup;
 	tail_fn = outer_tail_fn;
 	tail_label = outer_tail_label;
 	tail_here = outer_tail_here;
@@ -2372,8 +2370,6 @@ static unsigned dead_analyze (Node *n) {
 	if (!n) return 0;
 	unsigned flags = 0;
 	if (n->token == token_statement) {
-		if (n->value == token_label) flags |= HAS_LABEL;
-		if (n->value == token_try) flags |= HAS_TRY;
 		if (n->value == token_break || n->value == token_continue) flags |= HAS_LOOP_EXIT;
 		if (n->value == token_return) flags |= HAS_RETURN;
 	} else if (n->token == token_literal) {
@@ -5016,6 +5012,9 @@ static int dg_seq;
 static int64_t lf_site;
 static int lf_bool[LOOP_VARS];
 static Text *lf_dispatch;
+/* The loop whose fast copy is being emitted, and whether that copy holds coefficients in _lc. */
+static Node *lf_fast_root;
+static int lf_boxed;
 
 /* Collect the named stack frames used inside a loop. */
 static void lf_collect_frames (Node *n) {
@@ -5061,8 +5060,9 @@ typedef struct {
 	Text *place[LOOP_VARS];
 	int array[LOOP_VARS], inner[LOOP_VARS], boolean[LOOP_VARS];
 	int64_t frames[LOOP_FRAMES];
-	int n, nframes, full, live, raw;
+	int n, nframes, full, live, raw, boxed;
 	int64_t id, stack, site;
+	Node *root;
 } LfSave;
 
 /* Copy the fast-loop tables so a nested certified region can restore them. */
@@ -5073,6 +5073,7 @@ static void lf_save (LfSave *s) {
 	memcpy(s->boolean, lf_bool, sizeof lf_bool);
 	memcpy(s->frames, lf_frames, sizeof lf_frames);
 	s->n = lf_n; s->nframes = lf_nframes; s->full = lf_full; s->live = lf_live; s->raw = lf_raw;
+	s->boxed = lf_boxed; s->root = lf_fast_root;
 	s->id = lf_id; s->stack = lf_stack; s->site = lf_site;
 }
 
@@ -5084,6 +5085,7 @@ static void lf_restore (LfSave *s) {
 	memcpy(lf_bool, s->boolean, sizeof lf_bool);
 	memcpy(lf_frames, s->frames, sizeof lf_frames);
 	lf_n = s->n; lf_nframes = s->nframes; lf_full = s->full; lf_live = s->live; lf_raw = s->raw;
+	lf_boxed = s->boxed; lf_fast_root = s->root;
 	lf_id = s->id; lf_stack = s->stack; lf_site = s->site;
 }
 
@@ -5349,9 +5351,21 @@ static int lf_body_ok (Node *body);
 /* while set, a loop with writes the float fast block can take does not count as an lf loop */
 static int lf_exclude_float;
 
+static int loop_jump (Node *n) {
+	return n->token == token_statement && (n->value == token_break || n->value == token_continue);
+}
+
 /* Whether a statement fits a fast loop. */
 static int lf_statement_ok (Node *n, Node *frame) {
 	if (!n) return 0;
+	if (loop_jump(n)) {
+		/* A bare single break can return the preceding statement's value,
+		   which this copy does not materialize. */
+		Node *operand = nodes_get(n->child.nodes, 0);
+		if (!operand) return n->value == token_continue || n->jump_depth > 1;
+		return (operand->token == token_literal || operand->token == token_identifier)
+			&& lf_value_ok(operand, frame);
+	}
 	if (n->token == token_statement && n->value == token_if) {
 		if (n->child_kind != CHILD_NODES || !n->child.nodes || n->child.nodes->length < 2) return 0;
 		Node *otherwise = nodes_get(n->child.nodes, 2);
@@ -5402,7 +5416,6 @@ static int lf_body_ok (Node *body) {
 /* a while or for statement that fits */
 static int lf_loop_ok (Node *n) {
 	if (!n || n->token != token_statement || n->child_kind != CHILD_NODES || !n->child.nodes) return 0;
-	if (label_depth || (n->subtree_flags & HAS_LABEL)) return 0;
 	NodeList *parts = n->child.nodes;
 	if (parts->length < 2 || (parts->length > 2 && parts->items[2])) return 0;
 	if (n->value == token_while) return lf_value_ok(parts->items[0], n) && lf_body_ok(parts->items[1]);
@@ -6133,10 +6146,62 @@ static Text *lf_raw_write (Buf *buf, int k, const char *i, const char *x, Node *
 	return emit_leave(emit_saved, finish(buf));
 }
 
+/* A jump stays in this fast copy when its destination is the copied loop or a loop nested in it. */
+static int lf_jump_escapes (Node *dest) {
+	if (!lf_fast_root) return 0;
+	for (JumpTarget *target = jump_target; target; target = target->outer) {
+		if (target->stmt == dest) return 0;
+		if (target->stmt == lf_fast_root) return 1;
+	}
+	return 1;
+}
+
+/* Write cached locals back before a jump leaves this fast copy. */
+static void lf_escape_writeback (Buf *buf) {
+	if (lf_boxed) {
+		for (int k = 0; k < lf_n; k++) {
+			if (lf_array[k] != 2 || (lf_raw && lf_bool[k])) continue;
+			put_lf_name(buf, "_lv", k);
+			put(buf, "=");
+			put_lf_name(buf, "_lc", k);
+			put(buf, "<<8;");
+		}
+	}
+	for (int k = 0; k < lf_n; k++) {
+		if (lf_array[k] == 1 || lf_inner[k]) continue;
+		put_text(buf, lf_place[k]);
+		put_lf_name(buf, "=_lv", k);
+		put(buf, ";");
+	}
+}
+
+/* Keep jumps inside the selected loop copy. A jump that leaves the copy
+   writes cached locals back first, including unboxed indexes and coefficients. */
+static Text *lf_jump (Node *n, Node *frame) {
+	Buf buf = buf_new();
+	Node *operand = nodes_get(n->child.nodes, 0);
+	if (operand) {
+		put(&buf, "rax=");
+		put_text(&buf, lf_value(operand, frame));
+		put(&buf, ";");
+	} else if (n->value == token_break) put(&buf, "rax=null;");
+	if (lf_jump_escapes(n->target)) lf_escape_writeback(&buf);
+	put_jump(&buf, n, 1);
+	return finish(&buf);
+}
+
+static void lf_loop_end (Buf *buf, JumpTarget *target) {
+	put(buf, "}");
+	if (target->exit) put(buf, "rax=false;");
+	jump_leave(buf, target);
+	put(buf, "}");
+}
+
 /* Compile one statement of a fast loop. */
 static Text *lf_statement (Node *n, Node *frame) {
 	Buf *emit_saved = emit_sink;
 	emit_sink = NULL;
+	if (loop_jump(n)) return emit_leave(emit_saved, lf_jump(n, frame));
 	if (n->token == token_statement && n->value == token_if) {
 		Node *otherwise = nodes_get(n->child.nodes, 2);
 		Buf buf = buf_new();
@@ -6724,6 +6789,7 @@ static Text *lf_whole_condition (Node *n, Node *frame) {
 
 /* A statement in the whole-number copy. */
 static Text *lf_whole_statement (Node *n, Node *frame) {
+	if (loop_jump(n)) return lf_jump(n, frame);
 	if (n->token == token_statement && n->value == token_if) {
 		Node *otherwise = nodes_get(n->child.nodes, 2);
 		Buf buf = buf_new();
@@ -6770,13 +6836,16 @@ static Text *lf_whole_statement (Node *n, Node *frame) {
 static Text *lf_whole_loop (Node *n) {
 	NodeList *parts = n->child.nodes;
 	Buf buf = buf_new();
+	JumpTarget target;
+	jump_enter(&target, n);
 	put(&buf, "{");
 	if (n->value == token_while) {
 		put(&buf, "while(");
 		put_text(&buf, lf_whole_condition(parts->items[0], n));
 		put(&buf, "){");
 		put_text(&buf, lf_whole_statement(parts->items[1], n));
-		put(&buf, "}}");
+		jump_step(&buf, &target);
+		lf_loop_end(&buf, &target);
 		return finish(&buf);
 	}
 	NodeList *entries = parts->items[0]->child.nodes;
@@ -6785,8 +6854,9 @@ static Text *lf_whole_loop (Node *n) {
 	put_text(&buf, lf_whole_condition(entries->items[entries->length - 2], n));
 	put(&buf, "){");
 	put_text(&buf, lf_whole_statement(parts->items[1], n));
+	jump_step(&buf, &target);
 	put_text(&buf, lf_whole_statement(entries->items[entries->length - 1], n));
-	put(&buf, "}}");
+	lf_loop_end(&buf, &target);
 	return finish(&buf);
 }
 
@@ -6816,6 +6886,7 @@ static Node *lf_const_return (Node *fn) {
 /* A scalar loop stays on integer coefficients when every literal is a whole number, every operator is +, - or *, and every call returns a constant whole number. */
 static int lf_whole_ok (Node *n) {
 	if (!n) return 1;
+	if (loop_jump(n)) return !n->child.nodes->length;
 	if (n->token == token_method) return 0;
 	if (n->token == token_statement && (n->value == token_while || n->value == token_for)) return 0;
 	if (n->token == token_literal) {
@@ -6876,6 +6947,7 @@ static int lf_num_cond_ok (Node *n) {
 /* Whether a loop can run in the number copy. */
 static int lf_num_ok (Node *n) {
 	if (!n) return 0;
+	if (loop_jump(n)) return !n->child.nodes->length;
 	if (n->token == token_statement && n->value == token_if) {
 		if (n->child_kind != CHILD_NODES || !n->child.nodes || n->child.nodes->length < 2) return 0;
 		Node *otherwise = nodes_get(n->child.nodes, 2);
@@ -7051,6 +7123,7 @@ static Text *lf_num_condition (Node *n, Node *frame) {
 
 /* A statement in the number copy of a fast loop. */
 static Text *lf_num_statement (Node *n, Node *frame) {
+	if (loop_jump(n)) return lf_jump(n, frame);
 	if (n->token == token_statement && n->value == token_if) {
 		Node *otherwise = nodes_get(n->child.nodes, 2);
 		Buf buf = buf_new();
@@ -7106,13 +7179,16 @@ static Text *lf_num_statement (Node *n, Node *frame) {
 static Text *lf_num_loop (Node *n) {
 	NodeList *parts = n->child.nodes;
 	Buf buf = buf_new();
+	JumpTarget target;
+	jump_enter(&target, n);
 	put(&buf, "{");
 	if (n->value == token_while) {
 		put(&buf, "while(");
 		put_text(&buf, lf_num_condition(parts->items[0], n));
 		put(&buf, "){");
 		put_text(&buf, lf_num_statement(parts->items[1], n));
-		put(&buf, "}}");
+		jump_step(&buf, &target);
+		lf_loop_end(&buf, &target);
 		return finish(&buf);
 	}
 	NodeList *entries = parts->items[0]->child.nodes;
@@ -7125,6 +7201,7 @@ static Text *lf_num_loop (Node *n) {
 	} else put_text(&buf, lf_num_condition(entries->items[entries->length - 2], n));
 	put(&buf, "){");
 		put_text(&buf, lf_num_statement(parts->items[1], n));
+		jump_step(&buf, &target);
 		if (n == lf_ix_for) {
 			int down = entries->items[entries->length - 1]->props == token_decrement;
 			put(&buf, "if(_li");
@@ -7140,7 +7217,7 @@ static Text *lf_num_loop (Node *n) {
 			put(&buf, ";}");
 			put(&buf, down ? "_li--;" : "_li++;");
 		} else put_text(&buf, lf_num_statement(entries->items[entries->length - 1], n));
-	put(&buf, "}}");
+	lf_loop_end(&buf, &target);
 	return finish(&buf);
 }
 
@@ -7149,13 +7226,16 @@ static Text *lf_loop_body (Node *n) {
 	NodeList *parts = n->child.nodes;
 	if (n->value != token_while && cf_pair_for_ok(n)) return cf_pair_for(n);
 	Buf buf = buf_new();
+	JumpTarget target;
+	jump_enter(&target, n);
 	put(&buf, "{");
 	if (n->value == token_while) {
 		put(&buf, "while(");
 		put_text(&buf, lf_condition(parts->items[0], n));
 		put(&buf, "){");
 		put_text(&buf, lf_body(parts->items[1]));
-		put(&buf, "}}");
+		jump_step(&buf, &target);
+		lf_loop_end(&buf, &target);
 		return finish(&buf);
 	}
 	NodeList *entries = parts->items[0]->child.nodes;
@@ -7163,8 +7243,9 @@ static Text *lf_loop_body (Node *n) {
 	put_text(&buf, lf_condition(entries->items[entries->length - 2], n));
 	put(&buf, "){");
 	put_text(&buf, lf_body(parts->items[1]));
+	jump_step(&buf, &target);
 	put_text(&buf, lf_statement(entries->items[entries->length - 1], n));
-	put(&buf, "}}");
+	lf_loop_end(&buf, &target);
 	return finish(&buf);
 }
 
@@ -7636,6 +7717,7 @@ static int lf_icoef_cond (Node *n, Node *frame) {
 /* Whether a coefficient-copy statement fits. */
 static int lf_icoef_stmt (Node *n, Node *frame) {
 	if (!n) return 0;
+	if (loop_jump(n)) return !n->child.nodes->length;
 	if (n->token == token_statement && n->value == token_if) {
 		Node *otherwise = nodes_get(n->child.nodes, 2);
 		return lf_icoef_cond(nodes_get(n->child.nodes, 0), frame) && lf_icoef_stmt(nodes_get(n->child.nodes, 1), frame)
@@ -7785,6 +7867,7 @@ static Text *lf_icoef_condition (Node *n, Node *frame) {
 static Text *lf_icoef_statement (Node *n, Node *frame) {
 	Buf *emit_saved = emit_sink;
 	emit_sink = NULL;
+	if (loop_jump(n)) return emit_leave(emit_saved, lf_jump(n, frame));
 	if (n->token == token_statement && n->value == token_if) {
 		Node *otherwise = nodes_get(n->child.nodes, 2);
 		Buf buf = buf_new();
@@ -7898,13 +7981,16 @@ static Text *lf_icoef_statement (Node *n, Node *frame) {
 static Text *lf_icoef_loop (Node *n) {
 	NodeList *parts = n->child.nodes;
 	Buf buf = buf_new();
+	JumpTarget target;
+	jump_enter(&target, n);
 	put(&buf, "{");
 	if (n->value == token_while) {
 		put(&buf, "while(");
 		put_text(&buf, lf_icoef_condition(parts->items[0], n));
 		put(&buf, "){");
 		put_text(&buf, lf_icoef_statement(parts->items[1], n));
-		put(&buf, "}}");
+		jump_step(&buf, &target);
+		lf_loop_end(&buf, &target);
 		return finish(&buf);
 	}
 	NodeList *entries = parts->items[0]->child.nodes;
@@ -7913,8 +7999,9 @@ static Text *lf_icoef_loop (Node *n) {
 	put_text(&buf, lf_icoef_condition(entries->items[entries->length - 2], n));
 	put(&buf, "){");
 	put_text(&buf, lf_icoef_statement(parts->items[1], n));
+	jump_step(&buf, &target);
 	put_text(&buf, lf_icoef_statement(entries->items[entries->length - 1], n));
-	put(&buf, "}}");
+	lf_loop_end(&buf, &target);
 	return finish(&buf);
 }
 
@@ -7937,7 +8024,11 @@ static Text *compile_fast_loop_copy (Node *n, Text *general) {
 	lf_collect_frames(n);
 	if (lf_full || !lf_loop_ok(n)) return general;
 	int live = lf_live;
+	Node *outer_root = lf_fast_root;
+	int outer_boxed = lf_boxed;
 	lf_live = 1;
+	lf_fast_root = n;
+	lf_boxed = 0;
 	int arrays = 0;
 	for (int k = 0; k < lf_n; k++) arrays += lf_array[k] == 1;
 	lf_id = lf_counter++;
@@ -7979,7 +8070,9 @@ static Text *compile_fast_loop_copy (Node *n, Text *general) {
 				put_lf_name(&buf, "_lv", k);
 				put(&buf, ">>8;");
 			}
+			lf_boxed = 1;
 			put_text(&buf, lf_whole_loop(n));
+			lf_boxed = 0;
 			for (int k = 0; k < lf_n; k++) {
 				if (lf_array[k] != 2) continue;
 				put_lf_name(&buf, "_lv", k);
@@ -8017,6 +8110,8 @@ static Text *compile_fast_loop_copy (Node *n, Text *general) {
 		}
 		put(&buf, "}");
 		lf_live = live;
+		lf_fast_root = outer_root;
+		lf_boxed = outer_boxed;
 		return finish(&buf);
 	}
 	Buf buf = buf_new();
@@ -8074,7 +8169,9 @@ static Text *compile_fast_loop_copy (Node *n, Text *general) {
 			put_lf_name(&buf, "_lv", k);
 			put(&buf, ">>8;");
 		}
+		lf_boxed = 1;
 		put_text(&buf, lf_icoef_loop(n));
+		lf_boxed = 0;
 		for (int k = 0; k < lf_n; k++) {
 			if (lf_array[k] != 2 || lf_bool[k]) continue;
 			put_lf_name(&buf, "_lv", k);
@@ -8106,10 +8203,12 @@ static Text *compile_fast_loop_copy (Node *n, Text *general) {
 		put_lf_name(&buf, "=_lv", k);
 		put(&buf, ";");
 	}
-	put(&buf, "rax=false;}else{");
+	put(&buf, n->has_break ? "}else{" : "rax=false;}else{");
 	put_text(&buf, general);
 	put(&buf, "}}");
 	lf_live = live;
+	lf_fast_root = outer_root;
+	lf_boxed = outer_boxed;
 	return finish(&buf);
 }
 
@@ -8148,6 +8247,8 @@ static Text *compile_fast_loop (Node *n, Text *general) {
 static Text *compile_fast_loop_try (Node *n, Text *general) {
 	Buf *emit_saved = emit_sink;
 	emit_sink = NULL;
+	/* A stand-alone copy cannot jump past its own writeback. The enclosing
+	   loop may still compile the entire nest as one fast region. */
 	if (cf_plain_fallback) return emit_leave(emit_saved, general);
 	int floats = lf_float_writes(n, n);
 	if (!floats) return emit_leave(emit_saved, compile_fast_loop_copy(n, general));
@@ -8219,8 +8320,7 @@ static int vl_prefix (Node *n) {
 /* whether the loop with this body gets a fast copy */
 static int vl_fits (Node *loop, Node *body) {
 	if (vl_off || !body || body->token != token_subroutine || body->child_kind != CHILD_NODES || !body->child.nodes) return 0;
-	if (label_depth || (body->subtree_flags & HAS_LABEL) || (loop && (loop->subtree_flags & HAS_LABEL))) return 0;
-	if (body->types == token_subroutine || !hoist_pure(loop) || frame_has(body, token_continue)) return 0;
+	if (body->types == token_subroutine || !hoist_pure(loop) || loop->has_continue) return 0;
 	LfSave saved;
 	int held = lf_live;
 	if (held) lf_save(&saved);
@@ -13426,7 +13526,8 @@ static Text *compile_if (int64_t value, NodeList *child, Node *frame, int64_t st
 /* Compile a switch: evaluate the value, then the cases, and leave null if none matched. */
 static Text *compile_switch (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
-	jump_target_push(0);
+	JumpTarget target;
+	jump_enter(&target, frame);
 	put(&buf, "switch(0){default:");
 	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 0), frame, stack, index);emit_sink=emit_inner;}
 	put(&buf, "i64 zfg=0;i64 cfg=0;i64 sfg=rax;");
@@ -13434,7 +13535,7 @@ static Text *compile_switch (int64_t value, NodeList *child, Node *frame, int64_
 	put(&buf, "if(!zfg)rax=null;");
 	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 2), frame, stack, index);emit_sink=emit_inner;}
 	put(&buf, "}");
-	if (jump_target_n) jump_target_n--;
+	jump_leave(&buf, &target);
 	return finish(&buf);
 }
 
@@ -13459,65 +13560,30 @@ static Text *compile_range (void) {
 	return emit_done(text_ascii("if(!cfg){i64 rbp=any_to_plain(rax);p64 rsp=mem_to_get(rbp,p64);i64 rdi=len_to_get(rbp,i64);i64 rbx=sfg;for(i64 rsi=0;rsi<rdi;rsi++){if(cfg)break;rax=rsp[rsi];rax=any_to_cmp(rbx,rax);if(rax==true)zfg=cfg=1;}}"));
 }
 
-/* A loop body sits in its own block, since a body frame on the chain rebinds art for the rest of its
-   block. When the body has a continue, the do-while condition and the for step run at the top of the
-   next pass, behind lfg, so that continue reaches them. */
-static Text *compile_do_in (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index);
-
-/* Compile a do loop, nesting it so an outer versioned loop does not jump back into its fast copy. */
+/* Keep the body in its own block. A continue goes straight to the test. */
 static Text *compile_do (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
-	Buf *emit_saved = emit_sink;
-	emit_sink = NULL;
-	loop_nest++;
-	jump_target_push(1);
-	Text *code = compile_do_in(value, child, frame, stack, index);
-	if (jump_target_n) jump_target_n--;
-	loop_nest--;
-	return emit_leave(emit_saved, code);
-}
-
-/* Emit a do loop. When the body can continue, the condition runs at the top of the next pass. */
-static Text *compile_do_in (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
-	int outer_here = loop_here_n;
-	int64_t outer_ids[32];
-	for (int i = 0; i < loop_here_n; i++) outer_ids[i] = loop_here[i];
-	loop_here_n = take_loop_pending(loop_here);
-	if (!frame_has(nodes_get(child, 0), token_continue)) {
-		put(&buf, "while(1){{");
-		{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 0), frame, stack, index);emit_sink=emit_inner;}
-		put(&buf, "}");
-		put_loop_continues(&buf, loop_here, loop_here_n, NULL);
-		{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 1), frame, stack, index);emit_sink=emit_inner;}
-		put(&buf, "i64 zfg=any_to_bit(rax,i64);if(!zfg)break;");
-		{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 2), frame, stack, index);emit_sink=emit_inner;}
-		put(&buf, "}");
-		loop_here_n = outer_here;
-		for (int i = 0; i < outer_here; i++) loop_here[i] = outer_ids[i];
-		return finish(&buf);
-	}
-	put(&buf, "{i64 lfg=0;while(1){");
-	put_loop_continues(&buf, loop_here, loop_here_n, NULL);
-	put(&buf, "if(lfg){");
+	JumpTarget target;
+	jump_enter(&target, frame);
+	loop_nest++;
+	put(&buf, "while(1){{");
+	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 0), frame, stack, index);emit_sink=emit_inner;}
+	put(&buf, "}");
+	jump_step(&buf, &target);
 	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 1), frame, stack, index);emit_sink=emit_inner;}
 	put(&buf, "i64 zfg=any_to_bit(rax,i64);if(!zfg)break;");
 	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 2), frame, stack, index);emit_sink=emit_inner;}
-	put(&buf, "}lfg=1;{");
-	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 0), frame, stack, index);emit_sink=emit_inner;}
-	put(&buf, "}}}");
-		loop_here_n = outer_here;
-		for (int i = 0; i < outer_here; i++) loop_here[i] = outer_ids[i];
+	put(&buf, "}");
+	loop_nest--;
+	jump_leave(&buf, &target);
 	return finish(&buf);
 }
 
 /* Emit one while loop: test the condition, then run the body. */
 static Text *compile_while_copy (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
-	int outer_here = loop_here_n;
-	int64_t outer_ids[32];
-	for (int i = 0; i < loop_here_n; i++) outer_ids[i] = loop_here[i];
-	loop_here_n = take_loop_pending(loop_here);
-	put_loop_continues(&buf, loop_here, loop_here_n, NULL);
+	JumpTarget target;
+	jump_enter(&target, frame);
 	put(&buf, "while(1){");
 	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 0), frame, stack, index);emit_sink=emit_inner;}
 	put(&buf, "i64 zfg=any_to_bit(rax,i64);if(!zfg)break;{");
@@ -13527,9 +13593,9 @@ static Text *compile_while_copy (int64_t value, NodeList *child, Node *frame, in
 	loop_body = outer_body;
 	put(&buf, "}");
 	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 2), frame, stack, index);emit_sink=emit_inner;}
+	jump_step(&buf, &target);
 	put(&buf, "}");
-	loop_here_n = outer_here;
-	for (int i = 0; i < outer_here; i++) loop_here[i] = outer_ids[i];
+	jump_leave(&buf, &target);
 	return finish(&buf);
 }
 
@@ -13550,16 +13616,12 @@ static Text *compile_for_of_bind (int64_t value, Node *head, Node *frame, int64_
 static Text *compile_for_of_copy (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Node *head = node_req(nodes_get(child, 0));
 	Buf buf = buf_new();
-	int outer_here = loop_here_n;
-	int64_t outer_ids[32];
-	for (int i = 0; i < loop_here_n; i++) outer_ids[i] = loop_here[i];
-	loop_here_n = take_loop_pending(loop_here);
+	JumpTarget target;
+	jump_enter(&target, frame);
 	put(&buf, "{{");
 	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, node_at(head, 1), frame, stack, index);emit_sink=emit_inner;}
 	put(&buf, "}rsi=rax;}");
-	if (loop_here_n) put(&buf, "i64 _ljk=any_is_gen(rsi);");
 	put(&buf, "if(any_is_gen(rsi)){while(1){");
-	put_loop_continues(&buf, loop_here, loop_here_n, "g");
 	put(&buf, "if(!gen_to_step(rsi,&rax))break;");
 	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_for_of_bind(value, head, frame, stack, index);emit_sink=emit_inner;}
 	put(&buf, "{");
@@ -13569,8 +13631,11 @@ static Text *compile_for_of_copy (int64_t value, NodeList *child, Node *frame, i
 	loop_body = outer_body;
 	put(&buf, "}");
 	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 2), frame, stack, index);emit_sink=emit_inner;}
-	put(&buf, "}}else{rbp=any_to_plain(rsi);while(1){");
-	put_loop_continues(&buf, loop_here, loop_here_n, "a");
+	jump_step(&buf, &target);
+	put(&buf, "}");
+	jump_leave(&buf, &target);
+	jump_enter(&target, frame);
+	put(&buf, "}else{rbp=any_to_plain(rsi);while(1){");
 	put(&buf, "if(rdi>=len_to_get(rbp,i64))break;rax=key_of_obj(rbp,rdi++,rsi);");
 	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_for_of_bind(value, head, frame, stack, index);emit_sink=emit_inner;}
 	put(&buf, "{");
@@ -13579,26 +13644,10 @@ static Text *compile_for_of_copy (int64_t value, NodeList *child, Node *frame, i
 	loop_body = outer_body;
 	put(&buf, "}");
 	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 2), frame, stack, index);emit_sink=emit_inner;}
-	put(&buf, "}}");
-	if (loop_here_n) {
-		put(&buf, "goto _lje");
-		put_i64(&buf, loop_here[0]);
-		put(&buf, ";");
-		for (int i = 0; i < loop_here_n; i++) {
-			put(&buf, "_ljc");
-			put_i64(&buf, loop_here[i]);
-			put(&buf, ":;if(_ljk)goto _ljc");
-			put_i64(&buf, loop_here[i]);
-			put(&buf, "g;goto _ljc");
-			put_i64(&buf, loop_here[i]);
-			put(&buf, "a;");
-		}
-		put(&buf, "_lje");
-		put_i64(&buf, loop_here[0]);
-		put(&buf, ":;");
-	}
-	loop_here_n = outer_here;
-	for (int i = 0; i < outer_here; i++) loop_here[i] = outer_ids[i];
+	jump_step(&buf, &target);
+	put(&buf, "}");
+	jump_leave(&buf, &target);
+	put(&buf, "}");
 	return finish(&buf);
 }
 
@@ -13607,17 +13656,13 @@ static Text *compile_for_copy (int64_t value, NodeList *child, Node *frame, int6
 	Node *first = nodes_get(child, 0);
 	if (first && first->props == token_for_of) return compile_for_of_copy(value, child, frame, stack, index);
 	Buf buf = buf_new();
-	int outer_here = loop_here_n;
-	int64_t outer_ids[32];
-	for (int i = 0; i < loop_here_n; i++) outer_ids[i] = loop_here[i];
-	loop_here_n = take_loop_pending(loop_here);
-	put_loop_continues(&buf, loop_here, loop_here_n, NULL);
+	JumpTarget target;
+	jump_enter(&target, frame);
 	put(&buf, "while(1){");
 	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_for_epilogue(value, child, frame, stack, 0);emit_sink=emit_inner;}
-	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 2), frame, stack, index);emit_sink=emit_inner;}
+	if (!frame->has_continue) {Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 2), frame, stack, index);emit_sink=emit_inner;}
 	put(&buf, "}");
-	loop_here_n = outer_here;
-	for (int i = 0; i < outer_here; i++) loop_here[i] = outer_ids[i];
+	jump_leave(&buf, &target);
 	return finish(&buf);
 }
 
@@ -13971,10 +14016,8 @@ static Text *compile_while (int64_t value, NodeList *child, Node *frame, int64_t
 	int hoisting = hoist_begin(frame);
 	int64_t exit = vl_fits(frame, nodes_get(child, 1)) ? vl_counter++ : -1;
 	loop_nest++;
-	jump_target_push(1);
 	lf_stack = stack;
 	Text *code = compile_fast_loop(frame, vl_versions(exit, compile_while_copy, value, child, frame, stack, index));
-	if (jump_target_n) jump_target_n--;
 	loop_nest--;
 	return emit_leave(emit_saved, hoisting ? hoist_end(code) : code);
 }
@@ -13989,11 +14032,8 @@ static Text *compile_for (int64_t value, NodeList *child, Node *frame, int64_t s
 	Buf buf = buf_new();
 	put(&buf, "{");
 	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_for_prologue(value, nodes_get(child, 0), frame, stack);emit_sink=emit_inner;}
-	if (frame_has(nodes_get(child, 1), token_continue)) put(&buf, "i64 lfg=0;");
 	loop_nest++;
-	jump_target_push(1);
 	put_text(&buf, vl_versions(exit, compile_for_copy, value, child, frame, stack, index));
-	if (jump_target_n) jump_target_n--;
 	loop_nest--;
 	put(&buf, "}");
 	lf_stack = stack;
@@ -14026,15 +14066,11 @@ static Text *compile_for_epilogue (int64_t value, NodeList *child, Node *frame, 
 		put(&buf, "{");
 		{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 1), frame, stack, index);emit_sink=emit_inner;}
 		put(&buf, "}");
+		if (frame->has_continue) {Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 2), frame, stack, index);emit_sink=emit_inner;}
+		jump_step(&buf, jump_target);
 		return finish(&buf);
 	}
 	Buf buf = buf_new();
-	int resumes = frame_has(nodes_get(child, 1), token_continue);
-	if (resumes) {
-		put(&buf, "if(lfg){");
-		{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_for_iteration(value, first, frame, stack, index);emit_sink=emit_inner;}
-		put(&buf, "}lfg=1;");
-	}
 	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_for_condition(value, first, frame, stack, index);emit_sink=emit_inner;}
 	put(&buf, "{");
 	Node *outer_body = loop_body;
@@ -14042,7 +14078,9 @@ static Text *compile_for_epilogue (int64_t value, NodeList *child, Node *frame, 
 	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 1), frame, stack, index);emit_sink=emit_inner;}
 	loop_body = outer_body;
 	put(&buf, "}");
-	if (!resumes) {Buf *emit_inner=emit_sink;emit_sink=&buf;compile_for_iteration(value, first, frame, stack, index);emit_sink=emit_inner;}
+	if (frame->has_continue) {Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 2), frame, stack, index);emit_sink=emit_inner;}
+	jump_step(&buf, jump_target);
+	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_for_iteration(value, first, frame, stack, index);emit_sink=emit_inner;}
 	return finish(&buf);
 }
 
@@ -14067,124 +14105,16 @@ static Text *compile_for_iteration (int64_t value, Node *child, Node *frame, int
 	return compile_dispatch(value, nodes_get(entries, (long)entries->length - 1), frame, stack, index);
 }
 
-static LabelOpen *label_find (Text *name) {
-	for (int i = label_open_n - 1; i >= 0; i--) {
-		if (label_open[i].name && name && text_equal(label_open[i].name, name)) return &label_open[i];
-	}
-	return NULL;
-}
-
-/* Jump to a label, leaving each enclosing try so finally still runs. */
-static void put_label_jump (Buf *buf, LabelOpen *lab, int cont) {
-	if (state_try_depth > lab->try_depth) {
-		put(buf, "ljc=");
-		put_i64(buf, lab->id * 2 + cont);
-		put(buf, ";ljt=");
-		put_i64(buf, lab->try_depth);
-		put(buf, ";ally_longjmp(tj");
-		put_i64(buf, state_try_depth);
-		put(buf, ",2);");
-	} else {
-		put(buf, cont ? "goto _ljc" : "goto _ljb");
-		put_i64(buf, lab->id);
-		put(buf, ";");
-	}
-}
-
-/* Unlabeled break or continue that leaves a try still runs finally. */
-static void put_plain_jump (Buf *buf, int cont) {
-	JumpTarget *target = jump_target_find(cont);
-	if (target && state_try_depth > target->try_depth) {
-		put(buf, "ljc=");
-		put_i64(buf, cont ? 4 : 3);
-		put(buf, ";ljt=");
-		put_i64(buf, target->try_depth);
-		put(buf, ";ally_longjmp(tj");
-		put_i64(buf, state_try_depth);
-		put(buf, cont ? ",4);" : ",3);");
-	} else {
-		put(buf, cont ? "continue;" : "break;");
-	}
-}
-
-static int take_loop_pending (int64_t *out) {
-	int n = loop_pending_n;
-	for (int i = 0; i < n; i++) out[i] = loop_pending[i];
-	loop_pending_n = 0;
-	return n;
-}
-
-static void put_loop_continues (Buf *buf, int64_t *ids, int n, const char *suffix) {
-	for (int i = 0; i < n; i++) {
-		put(buf, "_ljc");
-		put_i64(buf, ids[i]);
-		if (suffix) put(buf, suffix);
-		put(buf, ":;");
-	}
-}
-
-/* Compile a labeled statement and place its break label after the body. */
-static Text *compile_label (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
-	(void)value;
-	Node *name = nodes_get(child, 0);
-	Node *stmt = nodes_get(child, 1);
-	int64_t id = ++label_serial;
-	if (label_open_n < 64) {
-		label_open[label_open_n].name = name ? name->child.str : NULL;
-		label_open[label_open_n].id = id;
-		label_open[label_open_n].try_depth = state_try_depth;
-		label_open[label_open_n].loop = frame && frame->declared;
-		label_open_n++;
-	}
-	int continuable = frame && frame->declared;
-	if (continuable && loop_pending_n < 32) loop_pending[loop_pending_n++] = id;
-	label_depth++;
+/* Evaluate the operand exactly once before any intervening finally runs. */
+static Text *compile_jump (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	Buf buf = buf_new();
-	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, stmt, frame, stack, index);emit_sink=emit_inner;}
-	label_depth--;
-	if (continuable) {
-		for (int i = 0; i < loop_pending_n; i++) {
-			if (loop_pending[i] == id) {
-				loop_pending[i] = loop_pending[--loop_pending_n];
-				break;
-			}
-		}
-	}
-	put(&buf, "_ljb");
-	put_i64(&buf, id);
-	put(&buf, ":;");
-	if (label_open_n) label_open_n--;
-	return finish(&buf);
-}
-
-/* Compile an optional break value, then break. */
-static Text *compile_break (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
-	Buf buf = buf_new();
-	if (frame && frame->props == token_label) {
-		Node *name = nodes_get(child, 0);
-		LabelOpen *lab = name ? label_find(name->child.str) : NULL;
-		put(&buf, "rax=null;");
-		if (lab) put_label_jump(&buf, lab, 0);
-		else put_plain_jump(&buf, 0);
-		return finish(&buf);
-	}
-	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 0), frame, stack, index);emit_sink=emit_inner;}
-	put_plain_jump(&buf, 0);
-	return finish(&buf);
-}
-
-/* Compile an optional continue value, then continue. */
-static Text *compile_continue (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
-	Buf buf = buf_new();
-	if (frame && frame->props == token_label) {
-		Node *name = nodes_get(child, 0);
-		LabelOpen *lab = name ? label_find(name->child.str) : NULL;
-		if (lab) put_label_jump(&buf, lab, 1);
-		else put_plain_jump(&buf, 1);
-		return finish(&buf);
-	}
-	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 0), frame, stack, index);emit_sink=emit_inner;}
-	put_plain_jump(&buf, 1);
+	if (child->length) {
+		Buf *saved = emit_sink;
+		emit_sink = &buf;
+		compile_dispatch(value, child->items[0], frame, stack, index);
+		emit_sink = saved;
+	} else if (frame->jump_depth > 1) put(&buf, "rax=null;");
+	put_jump(&buf, frame, 0);
 	return finish(&buf);
 }
 
@@ -14234,6 +14164,8 @@ static void put_try_return (Buf *buf, int64_t depth) {
 static Text *compile_try (int64_t value, NodeList *child, Node *frame, int64_t stack, int64_t index) {
 	state_try = 1;
 	int64_t depth = ++state_try_depth;
+	JumpCleanup cleanup = {jump_cleanup, NULL, 0};
+	jump_cleanup = &cleanup;
 	Buf buf = buf_new();
 	Node *handler = nodes_get(child, 1);
 	int catches = handler && handler->props == token_catch;
@@ -14248,10 +14180,14 @@ static Text *compile_try (int64_t value, NodeList *child, Node *frame, int64_t s
 	put(&buf, "=call_recv_get();switch(ally_setjmp(tj");
 	put_i64(&buf, depth);
 	put(&buf, ")){case -1:tfg=-1;break;case 0:tfg=0;break;case 1:tfg=1;");
-	if (label_live) put(&buf, "case 2:tfg=2;break;case 3:tfg=3;break;case 4:tfg=4;break;");
 	put(&buf, "}if(tfg)call_recv_set(tcr");
 	put_i64(&buf, depth);
-	put(&buf, ");if(!tst){tst=1;if(!tfg){");
+	put(&buf, ");");
+	if (frame->subtree_flags & HAS_LOOP_EXIT) {
+		cleanup.id = ++jump_serial;
+		put_fmt(&buf, "i64 _jd%d=0;", cleanup.id);
+	}
+	put(&buf, "if(!tst){tst=1;if(!tfg){");
 	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 0), frame, stack, index);emit_sink=emit_inner;}
 	put(&buf, "}}");
 	if (catches) {
@@ -14259,36 +14195,20 @@ static Text *compile_try (int64_t value, NodeList *child, Node *frame, int64_t s
 		{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, handler, frame, stack, index);emit_sink=emit_inner;}
 		put(&buf, "}");
 	}
+	jump_cleanup = cleanup.outer;
 	state_try_depth--;
 	put_try_return(&buf, depth - 1);
+	if (cleanup.routes) {
+		put_fmt(&buf, "_ju%d:;i64 _jv%d=rax;if(_jd%d)call_recv_set(tcr%lld);",
+			cleanup.id, cleanup.id, cleanup.id, (long long)depth);
+	}
 	put(&buf, "ally_jmp=tjp;");
 	if (!catches) {Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, handler, frame, stack, index);emit_sink=emit_inner;}
 	{Buf *emit_inner=emit_sink;emit_sink=&buf;compile_dispatch(value, nodes_get(child, 2), frame, stack, index);emit_sink=emit_inner;}
-	if (label_live) {
-		put(&buf, "if(tfg==2){if(ljt<");
-		put_i64(&buf, state_try_depth);
-		put(&buf, ")ally_longjmp(*ally_jmp,2);else switch(ljc){");
-		for (int i = 0; i < label_open_n; i++) {
-			put(&buf, "case ");
-			put_i64(&buf, label_open[i].id * 2);
-			put(&buf, ":goto _ljb");
-			put_i64(&buf, label_open[i].id);
-			put(&buf, ";");
-			if (label_open[i].loop) {
-				put(&buf, "case ");
-				put_i64(&buf, label_open[i].id * 2 + 1);
-				put(&buf, ":goto _ljc");
-				put_i64(&buf, label_open[i].id);
-				put(&buf, ";");
-			}
-		}
-		put(&buf, "}}");
-		put(&buf, "if(tfg==3){if(ljt<");
-		put_i64(&buf, state_try_depth);
-		put(&buf, ")ally_longjmp(*ally_jmp,3);else break;}");
-		put(&buf, "if(tfg==4){if(ljt<");
-		put_i64(&buf, state_try_depth);
-		put(&buf, ")ally_longjmp(*ally_jmp,4);else continue;}");
+	for (JumpRoute *r = cleanup.routes; r; r = r->next) {
+		put_fmt(&buf, "if(_jd%d==%d){rax=_jv%d;", cleanup.id, r->id, cleanup.id);
+		jump_route(&buf, r->id, r->stop);
+		put(&buf, "}");
 	}
 	put(&buf, "if(tfg>0)ally_throw(ally_err);if(tfg<0){rax=rcx;");
 	if (!state_function_depth && state_main_return) put(&buf, "goto _mx;");
@@ -14561,7 +14481,6 @@ static void put_main (Buf *buf, Text *body) {
 	put(buf, "\n#include \"runtime-noinline.h\"\n");
 	put(buf, "int main(int argc, char** argv){");
 	if (!state_try) put(buf, local_registers);
-	if (label_live) put(buf, "i64 ljc=0;i64 ljt=0;");
 	put(buf, "_argc=argc;_argv=argv;art=(p64)_re;ars=(p64)_rs;ars_end=ars+sizeof(_rs)/sizeof(i64);are=(p64)_re;arv=ars+");
 	put_i64(buf, state_count);
 	put(buf, ";");

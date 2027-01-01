@@ -1,0 +1,2 @@
+exit 1
+tests/parity/errors/jump_mix.ally:2:16: ally: cannot mix break and continue

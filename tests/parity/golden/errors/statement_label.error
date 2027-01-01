@@ -1,0 +1,2 @@
+exit 1
+tests/parity/errors/statement_label.ally:1:6: ally: statement labels are not supported

@@ -229,16 +229,22 @@ if condition {
 }
 ```
 
-### Labels
+### Break and Continue
 
-A statement may carry a label. `break name` and `continue name` jump to that label when `name` is a visible label. Otherwise the operand stays a value, so `break outer` still yields a live `outer`. A labeled `break` used as a loop result yields `null`. `continue` needs a loop label. A labeled jump that leaves `try` runs `finally` before the jump completes. An unlabeled `break` or `continue` that leaves `try` also runs `finally`.
+`break` leaves the nearest loop or switch. `continue` starts the next iteration of the nearest loop. Repeat the keyword after a dot to leave or continue further out: `break.break` leaves two breakable scopes, and `continue.continue` continues two loops. A switch counts for `break` and is skipped by `continue`. `if`, `try`, and a bare block do not count. A jump cannot cross a function boundary.
+
+`break` and `continue` may take a value. `break outer` still yields a live `outer`. A nested `break` with no operand yields `null`. A jump that leaves `try` runs `finally` before the jump completes.
 
 ```
-outer: for dec i = 0, i < 3, i++ {
-	if i == 1 { continue outer }
+for dec i = 0, i < 3, i++ {
+	for dec j = 0, j < 3, j++ {
+		if j == 1 { continue.continue }
+	}
 }
-block: {
-	break block
+while true {
+	while true {
+		break.break
+	}
 }
 ```
 

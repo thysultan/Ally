@@ -1,0 +1,2 @@
+exit 1
+tests/parity/errors/continue_outside.ally:1:9: ally: continue outside loop

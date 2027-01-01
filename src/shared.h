@@ -158,8 +158,6 @@
 #define token_call_optional TOKEN_H3('?','(',')')
 #define token_generate TOKEN_H2('.','.')
 #define token_iterable TOKEN_H3('.','.','.')
-#define token_label (-TOKEN_H5('l','a','b','e','l'))
-
 /* Allocations for the whole compile (KTD7), in chunks of `chunk` bytes. Nothing is freed until the
  * process exits. base, used and capacity describe the current chunk. */
 typedef struct Arena {
@@ -333,6 +331,9 @@ struct Node {
 	unsigned char scalar; /* 1: this object literal is replaced by scalar field slots */
 	unsigned char constant; /* binding cannot be reassigned: import, fun declaration, or class */
 	unsigned char frozen; /* import object: properties cannot be written */
+	int jump_depth; /* 1 for break or continue, 2 for break.break, and so on */
+	unsigned char has_continue; /* a continue targets this loop */
+	unsigned char has_break; /* a break targets this loop or switch */
 };
 
 /* Lists */

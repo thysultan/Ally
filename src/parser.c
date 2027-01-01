@@ -197,7 +197,7 @@ static Node *parse_identifiee (int64_t value, Node *child, Node *right, int64_t 
 /* Mark every parameter in a list as a binding. */
 static void parse_parameters (int64_t value, Node *child, Node *right, int64_t props);
 /* Walk the tree, assign frames and slots, and resolve names. */
-static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count, int64_t state, Node *scope, NodeList *queue);
+static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count, int64_t state, Node *scope, NodeList *queue, Node *jumps);
 /* Find a name on the verify stack and record its slot, frame, and constant flags. */
 static Node *parse_lookup (int64_t value, Node *child, Node *frame, int64_t index, int64_t count);
 /* Bind super to the enclosing class frame. */
@@ -244,181 +244,6 @@ static Node *parse_prev (Node *value) {
 	return lexer_next_set(value);
 }
 
-/* Source unit at i, or 0 outside the file. Does not move the lexer cursor. */
-static long parse_src (long i) {
-	if (i < 0 || (unsigned long)i >= state_value.length) return 0;
-	if (state_value.bytes) return state_value.bytes[i];
-	return state_value.units ? state_value.units[i] : 0;
-}
-
-/* Last index at or before i that is not whitespace. */
-static long parse_back (long i) {
-	while (i >= 0) {
-		long c = parse_src(i);
-		if (c == 9 || c == 10 || c == 32) i--;
-		else break;
-	}
-	return i;
-}
-
-static int parse_ident_unit (long c) {
-	return c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c > 127;
-}
-
-/* First index of the identifier or keyword that ends at i. */
-static long parse_word_start (long i) {
-	while (i > 0 && parse_ident_unit(parse_src(i - 1))) i--;
-	return i;
-}
-
-static int parse_word_eq (long start, long end, const char *word) {
-	long n = end - start + 1;
-	for (long i = 0; i < n; i++) if (parse_src(start + i) != (unsigned char)word[i]) return 0;
-	return word[n] == 0;
-}
-
-/* Statement labels and duplicate checks are scoped to one function. */
-#define PARSE_LABEL_MAX 64
-static Text *parse_label_used[PARSE_LABEL_MAX];
-static int parse_label_used_n;
-static Text *parse_label_vis[PARSE_LABEL_MAX];
-static int parse_label_loop[PARSE_LABEL_MAX];
-static int parse_label_vis_n;
-static int parse_label_used_stack[16];
-static int parse_label_vis_stack[16];
-static int parse_label_scope_n;
-static int parse_in_statement;
-static int parse_after_label;
-
-static int parse_label_same (Text *a, Text *b) {
-	return a && b && text_equal(a, b);
-}
-
-static void parse_label_scope_push (void) {
-	if (parse_label_scope_n < 16) {
-		parse_label_used_stack[parse_label_scope_n] = parse_label_used_n;
-		parse_label_vis_stack[parse_label_scope_n] = parse_label_vis_n;
-		parse_label_scope_n++;
-	}
-	parse_label_used_n = 0;
-	parse_label_vis_n = 0;
-}
-
-static void parse_label_scope_pop (void) {
-	if (!parse_label_scope_n) return;
-	parse_label_scope_n--;
-	parse_label_used_n = parse_label_used_stack[parse_label_scope_n];
-	parse_label_vis_n = parse_label_vis_stack[parse_label_scope_n];
-}
-
-/* A function body starts a new label scope. Control braces stay in the current function. */
-static int parse_brace_function (void) {
-	long i = parse_back(state_index - 2);
-	if (i < 0) return 0;
-	if (parse_src(i) == '>') {
-		long eq = parse_back(i - 1);
-		return eq >= 0 && parse_src(eq) == '=';
-	}
-	if (parse_src(i) == ')') {
-		int depth = 1;
-		long j = i - 1;
-		while (j >= 0 && depth) {
-			long c = parse_src(j);
-			if (c == ')') depth++;
-			else if (c == '(') depth--;
-			j--;
-		}
-		j = parse_back(j);
-		if (j < 0 || !parse_ident_unit(parse_src(j))) return 0;
-		long start = parse_word_start(j);
-		long before = parse_back(start - 1);
-		if (before < 0 || !parse_ident_unit(parse_src(before))) return 0;
-		long kw = parse_word_start(before);
-		return parse_word_eq(kw, before, "fun") || parse_word_eq(kw, before, "def");
-	}
-	if (!parse_ident_unit(parse_src(i))) return 0;
-	long j = i;
-	while (j >= 0) {
-		j = parse_back(j);
-		if (j < 0) return 0;
-		if (parse_ident_unit(parse_src(j))) {
-			long start = parse_word_start(j);
-			if (parse_word_eq(start, j, "fun") || parse_word_eq(start, j, "def")) return 1;
-			if (parse_word_eq(start, j, "while") || parse_word_eq(start, j, "for") || parse_word_eq(start, j, "if")
-					|| parse_word_eq(start, j, "switch") || parse_word_eq(start, j, "catch") || parse_word_eq(start, j, "else")) return 0;
-			j = start - 1;
-			continue;
-		}
-		return 0;
-	}
-	return 0;
-}
-
-/* `{` is a statement block unless the previous token starts an expression. */
-static int parse_brace_block (void) {
-	if (parse_after_label) return 1;
-	long i = parse_back(state_index - 2);
-	if (i < 0) return 1;
-	long c = parse_src(i);
-	if (c == ')' || c == '}' || c == '{' || c == ';' || c == ']') return 1;
-	if (c == '=' || c == '(' || c == '[' || c == ',' || c == ':' || c == '?' || c == '.'
-			|| c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '!' || c == '~'
-			|| c == '&' || c == '|' || c == '^' || c == '<' || c == '>') return 0;
-	if (parse_ident_unit(c)) {
-		long start = parse_word_start(i);
-		if (parse_word_eq(start, i, "return") || parse_word_eq(start, i, "throw")
-				|| parse_word_eq(start, i, "yield") || parse_word_eq(start, i, "await")
-				|| parse_word_eq(start, i, "var") || parse_word_eq(start, i, "dec")
-				|| parse_word_eq(start, i, "flt") || parse_word_eq(start, i, "int")
-				|| parse_word_eq(start, i, "str") || parse_word_eq(start, i, "obj")
-				|| parse_word_eq(start, i, "nil") || parse_word_eq(start, i, "in")
-				|| parse_word_eq(start, i, "keyof")) return 0;
-	}
-	return 1;
-}
-
-/* A label is continuable when its statement, after nested labels, is a loop. */
-static int parse_upcoming_loop (void) {
-	long i = state_index;
-	for (;;) {
-		while (i >= 0 && (unsigned long)i < state_value.length) {
-			long c = parse_src(i);
-			if (c == 9 || c == 10 || c == 32) i++;
-			else break;
-		}
-		if ((unsigned long)i >= state_value.length || !parse_ident_unit(parse_src(i)) || (parse_src(i) >= '0' && parse_src(i) <= '9')) break;
-		long start = i;
-		while ((unsigned long)i < state_value.length && parse_ident_unit(parse_src(i))) i++;
-		long end = i - 1;
-		if (parse_word_eq(start, end, "while") || parse_word_eq(start, end, "for") || parse_word_eq(start, end, "do")) return 1;
-		long colon = i;
-		while ((unsigned long)colon < state_value.length) {
-			long c = parse_src(colon);
-			if (c == 9 || c == 10 || c == 32) colon++;
-			else break;
-		}
-		if ((unsigned long)colon < state_value.length && parse_src(colon) == ':') {
-			i = colon + 1;
-			continue;
-		}
-		return 0;
-	}
-	return 0;
-}
-
-static int parse_label_continuable (Node *stmt) {
-	while (stmt && stmt->token == token_statement && stmt->value == token_label && stmt->child.nodes && stmt->child.nodes->length > 1) {
-		stmt = stmt->child.nodes->items[1];
-	}
-	if (stmt && stmt->token == token_subroutine && stmt->child.nodes && stmt->child.nodes->length == 1) {
-		stmt = stmt->child.nodes->items[0];
-	}
-	return stmt && stmt->token == token_statement
-		&& (stmt->value == token_while || stmt->value == token_for || stmt->value == token_do);
-}
-
-static Node *parse_labeled_statement (Node *name, int64_t props);
-
 /* Dispatch a scanned character to a literal, group, or operator node. */
 static Node *parse_scan (long value) {
 	switch ((int)value) {
@@ -426,14 +251,7 @@ static Node *parse_scan (long value) {
 			return NULL;
 		case 91: case 123: case 40: {
 			lexer_move(value);
-			int saved_stmt = parse_in_statement;
-			int block = value == 123 && parse_brace_block();
-			int fn = block && parse_brace_function();
-			parse_in_statement = block;
-			if (fn) parse_label_scope_push();
 			Node *node = parse_collection((int64_t)value);
-			if (fn) parse_label_scope_pop();
-			parse_in_statement = saved_stmt;
 			lexer_move(0);
 			return node;
 		}
@@ -442,10 +260,7 @@ static Node *parse_scan (long value) {
 				/* `${expr}` is a grouped expression inside a template literal. */
 				lexer_move(36);
 				lexer_move(123);
-				int saved_stmt = parse_in_statement;
-				parse_in_statement = 0;
 				Node *node = parse_collection(40);
-				parse_in_statement = saved_stmt;
 				lexer_move(0);
 				return node;
 			}
@@ -606,13 +421,8 @@ Node *parse_program (int64_t value, Node *child) {
 	LookHit **saved_tab = look_tab;
 	int saved_cap = look_cap, saved_n = look_n;
 	look_reset();
-	parse_label_used_n = 0;
-	parse_label_vis_n = 0;
-	parse_label_scope_n = 0;
-	parse_in_statement = 1;
 	child = parse_collection(token_subroutine);
-	parse_in_statement = 0;
-	child = parse_verify(value, child, child, list0(), 0, 0, 0, child, list0());
+	child = parse_verify(value, child, child, list0(), 0, 0, 0, child, list0(), NULL);
 	parse_constants(child);
 	look_tab = saved_tab;
 	look_cap = saved_cap;
@@ -842,42 +652,8 @@ static Node *parse_property (int64_t value, Node *child) {
 	return child;
 }
 
-/* `name: statement` when a colon follows an identifier in statement position. */
-static Node *parse_labeled_statement (Node *name, int64_t props) {
-	parse_next();
-	if (!name->child.str) report_node("keyword syntax", name);
-	for (int i = 0; i < parse_label_used_n; i++) {
-		if (parse_label_same(parse_label_used[i], name->child.str)) report_node("duplicate label", name);
-	}
-	if (parse_label_used_n < PARSE_LABEL_MAX) parse_label_used[parse_label_used_n++] = name->child.str;
-	name->types = token_label;
-	int slot = parse_label_vis_n;
-	if (parse_label_vis_n < PARSE_LABEL_MAX) {
-		parse_label_vis[parse_label_vis_n] = name->child.str;
-		parse_label_loop[parse_label_vis_n] = 0;
-		parse_label_vis_n++;
-	}
-	if (slot < PARSE_LABEL_MAX) parse_label_loop[slot] = parse_upcoming_loop();
-	parse_after_label = 1;
-	Node *stmt = parse_next();
-	parse_after_label = 0;
-	if (stmt) stmt = parse_dispatch(token_keyword, stmt, token_keyword);
-	if (slot < PARSE_LABEL_MAX) parse_label_loop[slot] = parse_label_continuable(stmt);
-	if (parse_label_vis_n) parse_label_vis_n--;
-	Node *labeled = parse_statement(token_label, token_label, list2(name, stmt));
-	labeled->declared = parse_label_continuable(stmt);
-	(void)props;
-	return labeled;
-}
-
 /* Parse one child, then climb precedence. */
 static Node *parse_dispatch (int64_t value, Node *child, int64_t props) {
-	if (child && child->token == token_identifier && (props == token_keyword || (parse_in_statement && (props == token_subroutine || props == 123)))) {
-		Node *peek = parse_peek();
-		if (peek && peek->token == token_operator && peek->props == token_initialize) {
-			return parse_labeled_statement(child, props);
-		}
-	}
 	Node *inner = parse_children(value, child, props);
 	return parse_priority(value, inner, parse_peek(), props);
 }
@@ -1180,49 +956,44 @@ static Node *parse_keywords (int64_t value, Node *child, Node *right, int64_t pr
 				}
 			}
 			break;
-		case token_throw:
 		case token_break:
-		case token_return:
 		case token_continue:
-			if (lexer_whitespace(value) == value) {
-				if ((child = parse_peek()) != NULL) {
-					if (child->token == token_keyword) {
-						if (child->props == token_else || child->props == token_case || child->props == token_catch || child->props == token_finally) {
-							child = right;
-						}
-					} else if (child->token == token_operator) {
-						if (child->props == token_terminate || child->props == token_separator) {
-							child = right;
-							parse_next();
-						} else if (child->props == token_properties) {
-							parse_next();
-						}
-					}
-				} else {
-					child = right;
+		case token_throw:
+		case token_return: {
+			int jump = value == token_break || value == token_continue;
+			int64_t depth = 1;
+			Node *operand = NULL;
+			while (lexer_whitespace(value) == value) {
+				Node *next = parse_peek();
+				if (!next) break;
+				if (next->token == token_keyword && (next->props == token_else || next->props == token_case
+						|| next->props == token_catch || next->props == token_finally)) break;
+				if (next->token == token_operator && (next->props == token_terminate || next->props == token_separator)) {
+					parse_next();
+					break;
 				}
-			}
-			if (child == right) {
-				return parse_statement(value, value, list0());
-			}
-			{
-				Node *operand = parse_next();
-				int labeled = 0;
-				if (operand && operand->token == token_identifier && operand->child.str) {
-					for (int i = parse_label_vis_n - 1; i >= 0; i--) {
-						if (!parse_label_same(parse_label_vis[i], operand->child.str)) continue;
-						if (value == token_continue && !parse_label_loop[i]) report_node("continue label is not a loop", operand);
-						operand->types = token_label;
-						labeled = 1;
-						break;
+				if (next->token == token_operator && next->props == token_properties) {
+					parse_next();
+					if (jump) {
+						Node *part = lexer_whitespace(value) == value ? parse_next() : NULL;
+						if (!part || part->token != token_keyword || (part->props != token_break && part->props != token_continue))
+							report_node("expected break or continue after dot", next);
+						if (part->props != value) report_node("cannot mix break and continue", part);
+						depth++;
+						continue;
 					}
 				}
-				if (labeled) {
-					Node *jump = parse_statement(value, token_label, list1(operand));
-					return jump;
-				}
-				return parse_statement(value, value, list1(parse_dispatch(token_expression, operand, token_expression)));
+				operand = parse_dispatch(token_expression, parse_next(), token_expression);
+				break;
 			}
+			Node *stmt = parse_statement(value, value, operand ? list1(operand) : list0());
+			if (jump) {
+				stmt->jump_depth = depth;
+				stmt->line = right->line;
+				stmt->column = right->column;
+			}
+			return stmt;
+		}
 	}
 	report_node("keyword syntax", child ? child : right);
 	return NULL;
@@ -1371,8 +1142,41 @@ static void parse_parameters (int64_t value, Node *child, Node *right, int64_t p
    their frame, so a function can still name the binding it initializes. */
 static Node *parse_declaring;
 
-/* Walk the tree, assign frames and slots, and resolve names. */
-static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count, int64_t state, Node *scope, NodeList *queue) {
+/* The active loops and switches link through target only during verification.
+   A queued function starts a fresh chain, even when declared inside a loop. */
+static void resolve_jump (Node *jump, Node *dest) {
+	int cont = jump->value == token_continue;
+	int64_t left = jump->jump_depth;
+	for (; dest; dest = dest->target) {
+		if ((!cont || dest->value != token_switch) && !--left) {
+			jump->target = dest;
+			if (cont) dest->has_continue = 1;
+			else dest->has_break = 1;
+			return;
+		}
+	}
+	if (jump->jump_depth == 1)
+		report_node(cont ? "continue outside loop" : "break outside loop or switch", jump);
+	char message[128];
+	snprintf(message, sizeof message, "%s depth %lld exceeds %lld enclosing %s",
+		cont ? "continue" : "break", (long long)jump->jump_depth, (long long)(jump->jump_depth - left),
+		cont ? "loops" : "breakable scopes");
+	report_node(message, jump);
+}
+
+/* Walk the tree, assign frames and slots, and resolve names and jumps. */
+static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *stack, int64_t index, int64_t count, int64_t state, Node *scope, NodeList *queue, Node *jumps) {
+	if (child->token == token_statement) {
+		switch (child->value) {
+			case token_while: case token_for: case token_do: case token_switch:
+				child->target = jumps;
+				jumps = child;
+				break;
+			case token_break: case token_continue:
+				resolve_jump(child, jumps);
+				break;
+		}
+	}
 	NodeList *items = nodes_req(child);
 	int64_t entered = count;
 	Node *outer_declaring = parse_declaring;
@@ -1482,7 +1286,7 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 						&& (index > 0 || child->value == token_do || child->value == token_else))) {
 					entry->stack = frame->stack;
 				}
-				parse_verify(value, entry, entry, stack, 0, count, state + 1, scope, list0());
+				parse_verify(value, entry, entry, stack, 0, count, state + 1, scope, list0(), jumps);
 				break;
 			default:
 				switch (entry->props) {
@@ -1497,6 +1301,10 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 					case token_assignment:
 					case token_assignment_optional: {
 						Node *first = node_req(node_at(entry, 0));
+						if (entry->props == token_initialize && first->token == token_identifier && !first->types
+								&& child->token == token_subroutine && child->types != token_subroutine && !child->declared) {
+							report_node("statement labels are not supported", first);
+						}
 						if (entry->props == token_initialize
 								&& (child->types == token_subroutine || child->declared)
 								&& (first->token == token_membership || first->value == token_membership)) {
@@ -1525,7 +1333,7 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 						}
 						break;
 				}
-				count = parse_verify(value, entry, frame, stack, 0, count, state, scope, queue)->count;
+				count = parse_verify(value, entry, frame, stack, 0, count, state, scope, queue, jumps)->count;
 				break;
 		}
 		index++;
@@ -1537,7 +1345,7 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 		for (size_t i = 0; i < queue->length; i++) {
 			Node *fn = queue->items[i];
 			fn->stack = count;
-			parse_verify(value, fn, fn, stack, 0, count, state + 1, fn, list0());
+			parse_verify(value, fn, fn, stack, 0, count, state + 1, fn, list0(), NULL);
 		}
 		parse_declaring = outer_declaring;
 		child->count = count - child->stack;
@@ -1546,6 +1354,7 @@ static Node *parse_verify (int64_t value, Node *child, Node *frame, NodeList *st
 	} else {
 		child->count = count;
 	}
+	if (jumps == child) child->target = NULL;
 	return child;
 }
 
