@@ -2794,6 +2794,9 @@ i64 any_to_key_wide (i64 key, i64 container, p64 *slot, p64 obj, i64 *pos, i64 h
 	return IS_NIL;
 }
 
+// Interned "then" key used by thenable lookup and by the shape flag.
+static i64 then_key (void);
+
 // interned shapes: a heap block of [count, keys...], found by the hash of its keys
 static p64 *shapes;
 static i64 shape_mask = -1, shape_count;
@@ -2839,7 +2842,13 @@ static i64 sub_shape (p64 obj) {
 	p64 shape = new_to_get(n + 1, sizeof(i64));
 	blk_kind_set(shape, KIND_SHAPE);
 	shape[0] = n;
-	for (i64 i = 0; i < n; i++) shape[i + 1] = keys[i];
+	/* shape[-1] is 1 when this shape has a then key, so await can skip the lookup. */
+	shape[-1] = 0;
+	i64 then = then_key();
+	for (i64 i = 0; i < n; i++) {
+		shape[i + 1] = keys[i];
+		if (val_eq(then, key_raw(keys[i]))) shape[-1] = 1;
+	}
 	shape_insert(shape);
 	shape_count++;
 	return obj[0] = (i64)shape | 1;
@@ -5625,7 +5634,7 @@ typedef struct promise_state {
 
 typedef struct promise_task {
 	promise_reaction *reaction;
-	i64 promise;
+	i64 promise, thenable, then_fn;
 	struct promise_task *link;
 } promise_task;
 
@@ -5662,6 +5671,8 @@ static void promise_scan (void) {
 	}
 	for (promise_task *t = tasks; t; t = t->link) {
 		gc_mark(t->promise);
+		gc_mark(t->thenable);
+		gc_mark(t->then_fn);
 		if (t->reaction) {
 			gc_mark(t->reaction->on_ok);
 			gc_mark(t->reaction->on_err);
@@ -5745,8 +5756,63 @@ static void promise_enqueue (i64 promise, promise_reaction *reaction) {
 static i64 promise_make (void);
 // Settles a pending promise and wakes its reactions and awaiters.
 static void promise_settle (i64 promise, int status, i64 value);
+// Named field of an object, or null when container is not an object or the field is absent.
+static i64 obj_field (i64 container, const char *name);
+// Queues a reaction to run after the current turn.
+static void promise_enqueue (i64 promise, promise_reaction *reaction);
 
-// Fulfills promise with value, or adopts value when it is itself a promise; a cycle rejects.
+static i64 then_key_word;
+
+// Interned "then" key used by thenable lookup.
+static i64 then_key (void) {
+	if (!then_key_word) then_key_word = const_str("then");
+	return then_key_word;
+}
+
+// True when value is an object with a then function, and not a runtime promise.
+static int thenable_get (i64 value, i64 *then_fn) {
+	if (!any_is_sub(value) || any_is_promise(value)) return 0;
+	i64 key = then_key();
+	p64 obj = any_to_val(value, p64);
+	i64 then = IS_NIL;
+	if (obj[0] & 1) {
+		i64 at = pc_find(obj[0], key);
+		if (at < 0) return 0;
+		then = mem_to_get(obj, p64)[at >> 1];
+		if (at & 1) then = flt_to_any(bits_to_f64(then));
+	} else {
+		p64 mem = mem_to_get(obj, p64);
+		i64 n = len_to_get(obj, i64), i;
+		if (!mem) return 0;
+		p64 keys = sub_keys(mem);
+		for (i = 0; i < n; i++) {
+			i64 held = key_raw(keys[i]);
+			if (held == key || key_eq(key, held)) {
+				then = mem[i];
+				if (key_is_flt(keys[i])) then = flt_to_any(bits_to_f64(then));
+				break;
+			}
+		}
+		if (i == n) return 0;
+	}
+	if (!any_is_fun(then)) return 0;
+	if (then_fn) *then_fn = then;
+	return 1;
+}
+
+// Queues thenable assimilation for promise.
+static void thenable_enqueue (i64 promise, i64 thenable, i64 then_fn) {
+	promise_task *task = calloc(1, sizeof *task);
+	if (!task) ally_fail("out of memory");
+	task->promise = promise;
+	task->thenable = thenable;
+	task->then_fn = then_fn;
+	if (tasks_tail) tasks_tail->link = task;
+	else tasks = task;
+	tasks_tail = task;
+}
+
+// Fulfills promise with value, adopts a runtime promise, or assimilates a thenable; a cycle rejects.
 static void promise_resolve (i64 promise, i64 value) {
 	if (value == promise) {
 		promise_settle(promise, PROMISE_REJECTED, mkcstr("promise cycle"));
@@ -5760,6 +5826,11 @@ static void promise_resolve (i64 promise, i64 value) {
 		reaction->next = promise;
 		if (inner->status == PROMISE_PENDING) promise_link(inner, reaction);
 		else promise_enqueue(value, reaction);
+		return;
+	}
+	i64 then_fn;
+	if (thenable_get(value, &then_fn)) {
+		thenable_enqueue(promise, value, then_fn);
 		return;
 	}
 	promise_settle(promise, PROMISE_FULFILLED, value);
@@ -5794,6 +5865,47 @@ static i64 promise_bound (i64 promise, x64 native) {
 	env_to_set(f, promise);
 	fun_to_set(f, native);
 	return fun_to_any(f);
+}
+
+// Thenable resolve callback: assimilate the settled value into the wrapper promise.
+static i64 thenable_resolve (i64 arc, p64 arv, p64 art) {
+	promise_resolve(env_to_get(art, i64), arc > 0 ? arv[0] : null);
+	return null;
+}
+
+// Thenable reject callback: reject the wrapper promise.
+static i64 thenable_reject (i64 arc, p64 arv, p64 art) {
+	promise_settle(env_to_get(art, i64), PROMISE_REJECTED, arc > 0 ? arv[0] : null);
+	return null;
+}
+
+// Calls thenable.then(resolve, reject) for a queued assimilation.
+static void thenable_call (i64 promise, i64 thenable, i64 then_fn) {
+	promise_state *state = promise_find(promise);
+	if (!state || state->status != PROMISE_PENDING) return;
+	i64 resolve = promise_bound(promise, thenable_resolve);
+	i64 reject = promise_bound(promise, thenable_reject);
+	p64 obj = any_to_obj(then_fn, 0);
+	x64 native = fun_to_get(obj, x64);
+	i64 raw[2] = {resolve, reject};
+	p64 argv = ally_call_slot(2, raw);
+	i64 recv = call_recv_get();
+	call_recv_set(thenable);
+	j64 jmp, *prev = ally_jmp;
+	ally_jmp = &jmp;
+	int threw = 0;
+	i64 err = null;
+	if (ally_setjmp(jmp) == 0) native(2, argv, obj);
+	else {
+		threw = 1;
+		err = ally_err;
+	}
+	ally_jmp = prev;
+	call_recv_set(recv);
+	if (threw) {
+		state = promise_find(promise);
+		if (state && state->status == PROMISE_PENDING) promise_settle(promise, PROMISE_REJECTED, err);
+	}
 }
 
 // promise.then: a new promise settled from the callbacks.
@@ -5855,8 +5967,15 @@ static i64 promise_catch (i64 arc, p64 arv, p64 art) {
 	return promise_then(2, argv, art);
 }
 
-// Runs one queued reaction and settles the promise it produced.
+// Calls thenable.then(resolve, reject) for a queued assimilation.
+static void thenable_call (i64 promise, i64 thenable, i64 then_fn);
+
+// Runs one queued reaction or thenable assimilation and settles the promise it produced.
 static void promise_run_task (promise_task *task) {
+	if (!task->reaction) {
+		thenable_call(task->promise, task->thenable, task->then_fn);
+		return;
+	}
 	promise_state *state = promise_find(task->promise);
 	if (!state || state->status == PROMISE_PENDING) return;
 	promise_reaction *reaction = task->reaction;
@@ -5978,7 +6097,8 @@ struct fiber {
 	p64 rs, frame;
 	x64 body;
 	i64 arc, promise, result;
-	int threw, done, gen, started, yielded;
+	int threw, done, gen, started, yielded, busy, resume_kind, close_pending;
+	i64 resume_value, close_value;
 	fiber_regs regs;
 	fiber *await_link, *resume_link, *link;
 };
@@ -6283,9 +6403,18 @@ static void await_top (i64 value) {
 	}
 }
 
-// Waits for a promise and returns its value; a rejection is thrown. A non-promise is returned as is.
+// Waits for a promise or thenable and returns its value; a rejection is thrown. Any other value is returned as is.
 i64 any_to_await (i64 value) {
-	if (!any_is_promise(value)) return value;
+	if (!any_is_promise(value)) {
+		i64 then_fn;
+		if (!thenable_get(value, &then_fn)) {
+			return value;
+		}
+		i64 wrapped = promise_make();
+		thenable_enqueue(wrapped, value, then_fn);
+		promise_flush();
+		value = wrapped;
+	}
 	promise_state *state = promise_find(value);
 	if (!state) return value;
 	if (state->status == PROMISE_PENDING) {
@@ -6355,14 +6484,106 @@ static void fiber_jump (fiber *item, int fresh) {
 	if (done) fiber_finish(item);
 }
 
+enum { GEN_NEXT = 0, GEN_RETURN = 1, GEN_THROW = 2 };
+
+// Fiber stored on a generator object.
+static fiber *gen_fiber (i64 gen) {
+	if (!any_is_gen(gen)) ally_fail("not a generator");
+	return (fiber *)env_to_get(any_to_val(gen, p64), i64);
+}
+
+// Waits until item yields, finishes, or has no remaining await work.
+static void gen_wait (fiber *item) {
+	while (!item->done && !item->yielded) {
+		promise_flush();
+		if (item->done || item->yielded) break;
+		loop_step(jobs ? -1 : 0);
+		promise_flush();
+		if (!jobs && !tasks && !resume_head && !item->done && !item->yielded) break;
+	}
+}
+
+// Resumes item with kind and arg, then waits out any await.
+static void gen_resume (fiber *item, int kind, i64 arg) {
+	if (item->busy) ally_fail("generator already running");
+	item->busy = 1;
+	item->resume_kind = kind;
+	item->resume_value = arg;
+	item->yielded = 0;
+	fiber_jump(item, !item->started);
+	item->started = 1;
+	gen_wait(item);
+	item->busy = 0;
+}
+
+// Iterator result {value, done}.
+static i64 gen_result (i64 value, int done) {
+	p64 obj = json_object();
+	obj_put(obj, const_str("value"), value);
+	obj_put(obj, const_str("done"), var_to_any(done ? 1 : 0));
+	return sub_to_any(obj);
+}
+
+// Result after a resume: throw, a yielded value, or the completed return value.
+static i64 gen_after (fiber *item) {
+	if (item->threw) ally_throw(item->result);
+	if (item->yielded) return gen_result(item->result, 0);
+	return gen_result(item->result, 1);
+}
+
+// generator.next: start or resume, delivering arg to the waiting yield.
+static i64 gen_next (i64 arc, p64 arv, p64 art) {
+	fiber *item = gen_fiber(env_to_get(art, i64));
+	i64 arg = arc > 0 ? arv[0] : null;
+	if (!item || item->done) return gen_result(null, 1);
+	gen_resume(item, GEN_NEXT, arg);
+	return gen_after(item);
+}
+
+// generator.return: complete with arg, running finally at a waiting yield.
+static i64 gen_return (i64 arc, p64 arv, p64 art) {
+	fiber *item = gen_fiber(env_to_get(art, i64));
+	i64 arg = arc > 0 ? arv[0] : null;
+	if (!item || item->done) return gen_result(arg, 1);
+	if (!item->started) {
+		item->done = 1;
+		item->result = arg;
+		return gen_result(arg, 1);
+	}
+	gen_resume(item, GEN_RETURN, arg);
+	return gen_after(item);
+}
+
+// generator.throw: raise arg at a waiting yield, or to the caller before the body starts.
+static i64 gen_throw (i64 arc, p64 arv, p64 art) {
+	fiber *item = gen_fiber(env_to_get(art, i64));
+	i64 arg = arc > 0 ? arv[0] : null;
+	if (!item || item->done || !item->started) {
+		if (item) {
+			item->done = 1;
+			item->threw = 1;
+			item->result = arg;
+		}
+		ally_throw(arg);
+	}
+	gen_resume(item, GEN_THROW, arg);
+	return gen_after(item);
+}
+
 // Generator object that runs body when stepped.
 i64 ally_gen (x64 body, i64 arc_in, p64 arv_in, p64 art_in) {
 	fiber *item = fiber_make(body, arc_in, arv_in, art_in);
 	item->gen = 1;
-	p64 obj = new_to_get(4, sizeof(i64));
+	item->resume_value = null;
+	item->close_value = null;
+	p64 obj = json_object();
 	env_to_set(obj, (i64)item);
 	fun_to_set(obj, GEN_MARK);
-	return sub_to_any(obj);
+	i64 gen = sub_to_any(obj);
+	obj_put(obj, const_str("next"), promise_bound(gen, gen_next));
+	obj_put(obj, const_str("return"), promise_bound(gen, gen_return));
+	obj_put(obj, const_str("throw"), promise_bound(gen, gen_throw));
+	return gen;
 }
 
 // Yields value from the running generator.
@@ -6372,24 +6593,34 @@ i64 any_to_yield (i64 value) {
 	fiber_now->result = value;
 	fiber_suspend();
 	fiber_now->yielded = 0;
-	return null;
+	int kind = fiber_now->resume_kind;
+	i64 sent = fiber_now->resume_value;
+	fiber_now->resume_kind = GEN_NEXT;
+	if (kind == GEN_THROW) ally_throw(sent);
+	if (kind == GEN_RETURN) {
+		fiber_now->close_pending = 1;
+		fiber_now->close_value = sent;
+	}
+	return sent;
+}
+
+// True when generator.return asked this yield to complete; clears that request.
+int gen_close_pending (void) {
+	if (!fiber_now || !fiber_now->close_pending) return 0;
+	fiber_now->close_pending = 0;
+	return 1;
+}
+
+// The value generator.return passed, used after gen_close_pending.
+i64 gen_close_value (void) {
+	return fiber_now ? fiber_now->close_value : null;
 }
 
 // Steps gen: stores a yielded value in *out and returns 1, or returns 0 when it is done.
 i64 gen_to_step (i64 gen, i64 *out) {
-	if (!any_is_gen(gen)) ally_fail("not a generator");
-	fiber *item = (fiber *)env_to_get(any_to_val(gen, p64), i64);
+	fiber *item = gen_fiber(gen);
 	if (!item || item->done) return 0;
-	item->yielded = 0;
-	fiber_jump(item, !item->started);
-	item->started = 1;
-	while (!item->done && !item->yielded) {
-		promise_flush();
-		if (item->done || item->yielded) break;
-		loop_step(jobs ? -1 : 0);
-		promise_flush();
-		if (!jobs && !tasks && !resume_head && !item->done && !item->yielded) break;
-	}
+	gen_resume(item, GEN_NEXT, null);
 	if (item->threw) ally_throw(item->result);
 	if (item->yielded) {
 		if (out) *out = item->result;

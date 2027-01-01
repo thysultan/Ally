@@ -1,0 +1,87 @@
+import sys as {console}
+
+var sync = {
+	then: fun (resolve, reject) {
+		resolve(4)
+	}
+}
+console.print(await sync)
+
+var nested = {
+	then: fun (resolve, reject) {
+		resolve({
+			then: fun (resolve2, reject2) {
+				resolve2(6)
+			}
+		})
+	}
+}
+console.print(await nested)
+
+var plain = {n: 4, then: 1}
+console.print(await plain)
+
+var bad = {
+	then: fun (resolve, reject) {
+		reject('no')
+	}
+}
+try {
+	console.print(await bad)
+} catch var e {
+	console.print(e)
+}
+
+var boom = {
+	then: fun (resolve, reject) {
+		throw 'boom'
+	}
+}
+try {
+	console.print(await boom)
+} catch var e {
+	console.print(e)
+}
+
+fun load {
+	return {
+		then: fun (resolve, reject) {
+			resolve(9)
+		}
+	}
+}
+console.print(await load())
+
+fun local {
+	var held = {
+		then: fun (resolve, reject) {
+			resolve(11)
+		}
+	}
+	return held
+}
+console.print(await local())
+
+var stored = null
+fun store {
+	stored = {
+		then: fun (resolve, reject) {
+			resolve(12)
+		}
+	}
+}
+store()
+console.print(await stored)
+
+var later = {n: 1}
+later.then = fun (resolve, reject) {
+	resolve(13)
+}
+console.print(await later)
+
+var alias = {n: 1}
+var other = alias
+other.then = fun (resolve, reject) {
+	resolve(14)
+}
+console.print(await alias)

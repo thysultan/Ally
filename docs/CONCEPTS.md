@@ -21,7 +21,7 @@ On that path, addition, subtraction, and comparison work on the coefficients as 
 
 A paused Ally call stack that `await` or `yield` can suspend and later resume on the same thread.
 
-A generator and a function that awaits both run on a fiber. Suspending saves that stack and returns to the resumer. The next pull, or the awaited value becoming ready, switches back. A `yield` outside a generator fails. A pending `await` with no live fiber fails. `await` of a non-promise returns that value.
+A generator and a function that awaits both run on a fiber. Suspending saves that stack and returns to the resumer. The next pull, or the awaited value becoming ready, switches back. A `yield` outside a generator fails. A pending `await` with no live fiber fails. `await` of a thenable assimilates it through `then` into a runtime promise and waits for that promise. `await` of any other non-promise returns that value.
 
 ## Regex
 
@@ -50,4 +50,4 @@ The compiler does this when every use is a known-key field read or a local field
 
 A function whose body contains `yield`. Calling it returns a generator and does not run the body.
 
-`for ... of` pulls each yielded value and resumes the generator until the function returns. A bare `yield` produces `null`. A nested function that contains `yield` is its own generator.
+The generator object has `next`, `return`, and `throw`. `next(value)` starts or resumes the body and returns `{value, done}`. A waiting `yield` evaluates to the value passed to `next`, or to `null` when `next` is called with no argument. `return(value)` completes the generator with `value` and runs `finally` at a waiting `yield`. `throw(error)` raises `error` at a waiting `yield`. `for ... of` pulls each yielded value with `next` and resumes until the function returns. A bare `yield` produces `null`. A nested function that contains `yield` is its own generator.

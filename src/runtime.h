@@ -1628,10 +1628,22 @@ i64 any_to_sat (i64 src, p64 obj);
 i64 any_to_rst (i64 src, p64 keys, i64 n);
 // Yield a from a generator; b is unused.
 i64 any_to_jmp (i64 a, i64 b);
-// If value is a pending promise, suspend until it settles, then return the result or throw the rejection; otherwise return value.
+// If value is a pending promise or a thenable, suspend until it settles, then return the result or throw the rejection; otherwise return value.
 i64 any_to_await (i64 value);
-// Suspend the current generator, publishing value, and return null when it is resumed.
+// Await value. A shaped object whose shape has no then key is returned as is.
+hot i64 any_await (i64 value) {
+	if (!any_is_sub(value)) return value;
+	p64 obj = any_to_val(value, p64);
+	i64 tagged = obj[0];
+	if ((tagged & 1) && !((p64)(tagged & ~1LL))[-1]) return value;
+	return any_to_await(value);
+}
+// Suspend the current generator, publishing value, and return the value passed to next when it is resumed.
 i64 any_to_yield (i64 value);
+// True when generator.return asked this yield to complete; clears that request.
+int gen_close_pending (void);
+// The value generator.return passed, used after gen_close_pending.
+i64 gen_close_value (void);
 // Start an async function body on a fiber and return its result, or a promise if it awaits.
 i64 ally_async (x64 body, i64 arc, p64 arv, p64 art);
 // Create a generator object whose body runs when the generator is stepped.

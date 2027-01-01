@@ -1,0 +1,24 @@
+object
+generator
+function
+1 false
+2 false
+3 true
+null true
+1
+got 9
+9
+1
+finally
+8 true
+1
+caught bad
+2
+outer out
+4 true
+true
+pre pre
+true
+1
+2 false
+7 true

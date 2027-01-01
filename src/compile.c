@@ -275,7 +275,7 @@ static Text *compile_children_epilogue (int64_t value, Node *child);
 static Text *compile_children_iterator (int64_t value, Node *child, int64_t stack);
 /* Compile one child as a parameter, array element, object entry, or ordinary node. */
 static Text *compile_children_dispatch (int64_t value, Node *child, Node *frame, int64_t stack, int64_t index);
-/* Whether a value cannot be a promise, so an await of it need not suspend. */
+/* Whether a value cannot be a promise or thenable, so an await of it need not suspend. */
 static int never_promise (Node *node);
 /* Whether the tree awaits a value that may be a promise. Nested functions are skipped when asked. */
 static int suspends_in (Node *node, int skip_functions);
@@ -4640,7 +4640,22 @@ static int primitive_op (int64_t op) {
 	}
 }
 
-/* Values that cannot be a promise. */
+/* True when a name is the then key. */
+static int text_is_then (Text *name) {
+	return name && name->length == 4 && text_ch(name, 0) == 't' && text_ch(name, 1) == 'h' && text_ch(name, 2) == 'e' && text_ch(name, 3) == 'n';
+}
+
+/* True when an object literal has a then key, a computed key, or another entry that may add then. */
+static int object_may_then (Node *n) {
+	if (!n || n->token != token_subroutine || n->types != token_subroutine || n->child_kind != CHILD_NODES || !n->child.nodes) return 1;
+	for (size_t i = 0; i < n->child.nodes->length; i++) {
+		Text *name = lit_entry_name(n->child.nodes->items[i]);
+		if (!name || text_is_then(name)) return 1;
+	}
+	return 0;
+}
+
+/* Values that cannot be a promise or thenable. Objects, calls, and names may hold a then method. */
 static int never_promise (Node *n) {
 	n = await_unwrap(n);
 	if (!n) return 0;
@@ -4651,7 +4666,7 @@ static int never_promise (Node *n) {
 		if (kind == token_identifier || kind == token_variable) kind = n->props;
 		if (kind == token_string || kind == token_regex || kind == token_null || kind == token_true || kind == token_false || kind == token_function) return 1;
 	}
-	if (n->token == token_membership || n->token == token_subroutine) return 1;
+	if (n->token == token_subroutine && n->types == token_subroutine) return !object_may_then(n);
 	if (n->token == token_identifier) {
 		int b = -1;
 		if (is_int_id(n) || is_flt_id(n)) return 1;
@@ -4760,14 +4775,17 @@ static int body_returns_promise (Node *fn) {
 /* Mark bindings that are stored a value that may be a promise. */
 static void await_stores (Node *n, int skip_functions) {
 	if (!n) return;
-	if (skip_functions && n->token == token_literal && n->value == token_function) return;
 	if (n->token == token_expression && n->value == token_operator
 			&& n->child_kind == CHILD_NODES && n->child.nodes && n->child.nodes->length > 1) {
 		Node *lhs = await_unwrap(n->child.nodes->items[0]);
 		int b = -1;
 		if (lhs && lhs->token == token_identifier && await_bind_of(lhs, &b)) {
 			if (n->props == token_assignment || n->props == token_initialize) {
-				if (!never_promise(n->child.nodes->items[1])) await_bind_maybe[b] = 1;
+				Node *rhs = n->child.nodes->items[1];
+				Node *rv = await_unwrap(rhs);
+				/* A stored object can gain then later, even when the literal has no then key. */
+				if (!never_promise(rhs) || (rv && rv->token == token_subroutine && rv->types == token_subroutine))
+					await_bind_maybe[b] = 1;
 			} else if (n->props == token_assignment_addition || n->props == token_assignment_subtract
 					|| n->props == token_assignment_division || n->props == token_assignment_modulous
 					|| n->props == token_assignment_bitwise_or || n->props == token_assignment_bitwise_xor
@@ -5283,6 +5301,10 @@ static int lf_value_ok (Node *n, Node *frame) {
 	if (lf_element_ok(n, frame)) return 1;
 	if (flt_field_key(n) && scar_site(nodes_get(n->child.nodes, 0)) >= 0) return 1;
 	if (flt_field_key(n)) return lf_value_ok(nodes_get(n->child.nodes, 0), frame);
+	if (n->props == token_await) {
+		Node *operand = n->child.nodes->length > 1 ? n->child.nodes->items[1] : n->child.nodes->items[0];
+		return lf_value_ok(operand, frame);
+	}
 	if (n->props == token_expression) {
 		Node *sq = flt_sqrt_arg(n);
 		if (sq) {
@@ -5742,6 +5764,25 @@ static Text *lf_value (Node *n, Node *frame) {
 		return finish(&buf);
 	}
 	if (n->props == token_membership) return lf_element(n, frame);
+	if (n->props == token_await) {
+		Node *operand = n->child.nodes->length > 1 ? n->child.nodes->items[1] : n->child.nodes->items[0];
+		if (never_promise(operand)) return lf_value(operand, frame);
+		Buf buf = buf_new();
+		int arrays = 0;
+		for (int k = 0; k < lf_n; k++) arrays += lf_array[k] == 1;
+		if (arrays) {
+			put(&buf, "({i64 _aw=");
+			put_text(&buf, lf_value(operand, frame));
+			put(&buf, ";_aw=any_await(_aw);");
+			put_text(&buf, lf_reload());
+			put(&buf, "_aw;})");
+		} else {
+			put(&buf, "any_await(");
+			put_text(&buf, lf_value(operand, frame));
+			put(&buf, ")");
+		}
+		return finish(&buf);
+	}
 	if (flt_field_key(n)) {
 		int64_t t = lf_tmp++;
 		int at = shape_index(lhs, flt_field_key(n)->child.str);
@@ -9851,7 +9892,13 @@ static int inline_pure (Node *n, Node *fn, int closed) {
 	if (n->token == token_statement && (n->value == token_try || n->value == token_throw || n->value == token_break
 			|| n->value == token_continue || n->value == token_import || n->value == token_export)) return 0;
 	if (n->token == token_expression && n->value == token_operator) {
-		if (n->props == token_await || n->props == token_yield) return 0;
+		if (n->props == token_yield) return 0;
+		if (n->props == token_await) {
+			Node *operand = n->child_kind == CHILD_NODES && n->child.nodes && n->child.nodes->length > 1
+				? n->child.nodes->items[1] : NULL;
+			if (!never_promise(operand)) return 0;
+			return inline_pure(operand, fn, closed);
+		}
 		if (n->props == token_assignment_properties || n->props == token_assignment_properties_optional
 				|| n->props == token_assignment_membership) return 0;
 		if (n->props == token_expression) {
@@ -13420,8 +13467,11 @@ static Text *compile_operator_dispatch (int64_t value, Node *child, Node *frame,
 		case token_shift_logical_left: return emit_done(text_ascii("rax=any_to_sll(rbx,rax);"));
 		case token_shift_logical_right: return emit_done(text_ascii("rax=any_to_slr(rbx,rax);"));
 		case token_void: return emit_done(text_ascii("rax=null;"));
-		case token_yield: return emit_done(text_ascii("rax=any_to_yield(rax);"));
-		case token_await: return emit_done(never_promise(child) ? text_ascii("") : text_ascii("if(any_is_promise(rax))rax=any_to_await(rax);"));
+		case token_yield: return emit_done(text_ascii("rax=any_to_yield(rax);if(gen_close_pending()){rax=gen_close_value();return rax;}"));
+		case token_await: {
+			if (never_promise(child)) return emit_done(text_ascii(""));
+			return emit_done(text_ascii("rax=any_await(rax);"));
+		}
 		case token_keyof: return emit_done(text_ascii("rax=any_to_map(rax,0);"));
 		case token_typeof: return emit_done(text_ascii("rax=any_to_tof(rax,0);"));
 		case token_sizeof: return emit_done(text_ascii("rax=any_to_len(rbx,rax);"));

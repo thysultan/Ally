@@ -1,0 +1,103 @@
+import sys as {console}
+
+fun nums {
+	yield 1
+	yield 2
+	return 3
+}
+
+var g = nums()
+console.print(typeof g)
+console.print(g)
+console.print(typeof g.next)
+var a = g.next()
+console.print(a.value, a.done)
+var b = g.next()
+console.print(b.value, b.done)
+var c = g.next()
+console.print(c.value, c.done)
+var d = g.next()
+console.print(d.value, d.done)
+
+fun echo {
+	var x = yield 1
+	console.print('got', x)
+	yield x
+}
+
+var e = echo()
+console.print(e.next().value)
+console.print(e.next(9).value)
+
+fun closed {
+	try {
+		yield 1
+		console.print('body')
+	} finally {
+		console.print('finally')
+	}
+}
+
+var f = closed()
+console.print(f.next().value)
+var r = f.return(8)
+console.print(r.value, r.done)
+
+fun caught {
+	try {
+		yield 1
+	} catch var err {
+		console.print('caught', err)
+		yield 2
+	}
+}
+
+var h = caught()
+console.print(h.next().value)
+console.print(h.throw('bad').value)
+
+fun boom {
+	yield 1
+}
+
+var i = boom()
+i.next()
+try {
+	i.throw('out')
+} catch var err {
+	console.print('outer', err)
+}
+
+fun early {
+	console.print('ran')
+	yield 1
+}
+
+var j = early()
+var early_ret = j.return(4)
+console.print(early_ret.value, early_ret.done)
+console.print(j.next().done)
+
+var k = early()
+try {
+	k.throw('pre')
+} catch var err {
+	console.print('pre', err)
+}
+console.print(k.next().done)
+
+fun late {
+	try {
+		yield 1
+	} finally {
+		yield 2
+	}
+	console.print('after')
+}
+
+var m = late()
+console.print(m.next().value)
+var n = m.return(7)
+console.print(n.value, n.done)
+var o = m.next()
+console.print(o.value, o.done)

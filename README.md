@@ -277,7 +277,7 @@ for step of 0..10 {
 }
 ```
 
-A function whose body contains `yield` is a generator. Nested functions are checked on their own. Calling a generator does not run the body. `for ... of` pulls each yielded value and resumes until the function returns. `yield` with no value yields `null`. `yield` may appear with `await` in the same function. `yield` outside a generator fails.
+A function whose body contains `yield` is a generator. Nested functions are checked on their own. Calling a generator does not run the body. The generator object has `next`, `return`, and `throw`. `next(value)` starts or resumes the body and returns `{value, done}`; the waiting `yield` evaluates to `value`, or to `null` when `next` is called with no argument. `return(value)` completes the generator with `value` and runs `finally` at a waiting `yield`. `throw(error)` raises `error` at a waiting `yield`. `for ... of` pulls each yielded value with `next` and resumes until the function returns. `yield` with no value yields `null`. `yield` may appear with `await` in the same function. `yield` outside a generator fails.
 
 ```
 fun nums {
@@ -287,6 +287,10 @@ fun nums {
 
 for step of nums() {
 }
+
+var g = nums()
+g.next()
+g.return()
 ```
 
 ## Function
@@ -713,7 +717,7 @@ serve(fun handler, obj options)
 
 `fetch` is a runtime HTTP client for `http` and `https` URLs. It returns a promise and does not block the caller. After the program body finishes, the process stays alive until pending fetches and promise callbacks have run. `promise.then(onFulfilled)` and `promise.catch(onRejected)` each return a new promise. The fulfilled value is a plain object with `ok`, `status`, `url`, `body`, and `headers`. `ok` is true for status 200 through 299. An HTTP error status still fulfills with that object. A bad argument, a non-`http`/`https` URL, or a network failure rejects. The optional `init` object may set `method`, `headers`, and `body`. If a `then` callback returns a promise, the next callback waits for that promise. A rejection with no `catch` is thrown when the program would otherwise exit. Redirects are followed. TLS verification stays on. `fetch` uses `/usr/bin/curl`. Compile-time URL imports stay separate: a built program does not refetch imported modules.
 
-`await` unwraps a promise. `await` of a non-promise returns that value. A function returns a promise only when a pending `await` suspends it. If every `await` finishes without suspending, the call returns the function's result, even when the body contains `await`. Calling it starts the body and returns when the body finishes or reaches a pending `await`. Top-level `await` is allowed. A rejected promise throws, and `try`/`catch` can catch it. A function that also contains `yield` is a generator, and `await` runs when `for ... of` pulls the next value. `async` is reserved for later multithreaded concurrency. It does not mark a function yet, and `await` does not require it.
+`await` unwraps a promise. `await` of a thenable looks up `then`, calls it with resolve and reject, wraps those callbacks in a runtime promise, and waits for that promise. The promise mark stays on promises the runtime created. `await` of any other value returns that value. A function returns a promise only when a pending `await` suspends it. If every `await` finishes without suspending, the call returns the function's result, even when the body contains `await`. Calling it starts the body and returns when the body finishes or reaches a pending `await`. Top-level `await` is allowed. A rejected promise throws, and `try`/`catch` can catch it. A function that also contains `yield` is a generator, and `await` runs when `for ... of` pulls the next value. `async` is reserved for later multithreaded concurrency. It does not mark a function yet, and `await` does not require it.
 
 ```
 import sys as {console}

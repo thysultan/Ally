@@ -21,7 +21,7 @@ return fun0_i(arc,arv,art);
 }return ally_enter(fun0_i,arc,arv,art);}
 static i64 fun1_g(i64,p64,p64);
 static i64 fun1(i64 arc,p64 arv,p64 art){return ally_gen(fun1_g,arc,arv,art);}
-static i64 fun1_g(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{{{{p64 agv=arv;{{}}}{{{{{i64 rbx=rax;p64 pbx=pax;{rax=any_to_dec(9,0);rax=any_to_yield(rax);}}}}}}}}}while(0);return rax;}
+static i64 fun1_g(i64 arc,p64 arv,p64 art){art=env_to_get(art,p64);i64 rax=0;p64 pax=0;i08 eax=0;do{{{{p64 agv=arv;{{}}}{{{{{i64 rbx=rax;p64 pbx=pax;{rax=any_to_dec(9,0);rax=any_to_yield(rax);if(gen_close_pending()){rax=gen_close_value();return rax;}}}}}}}}}}while(0);return rax;}
 #include "runtime-noinline.h"
 int main(int argc, char** argv){i64 rax=0;p64 pax=0;i08 eax=0;_argc=argc;_argv=argv;art=(p64)_re;ars=(p64)_rs;ars_end=ars+sizeof(_rs)/sizeof(i64);are=(p64)_re;arv=ars+1027;do{{{{{i64 mod_v=mod_sys();p64 pbx=&mod_v;{p64 mod=any_to_obj(*pbx,1);rax=str_to_any(_s0);static i64 rsi;p64 slt;rax=any_to_key(rax,*pbx,&slt,mod,&rsi,rsi,0);pax=slt;pax=&ars[0];*pax=rax;}}}{{pax=&ars[1];*pax=rax;i64 rbx=rax;p64 pbx=pax;{{static i64 rbp[4];fun_to_set(rbp,&fun0);len_to_set(rbp,0);env_to_set(rbp,art);rax=fun_to_any(rbp);}*pbx=rax;}}}{{pax=&ars[2];*pax=rax;i64 rbx=rax;p64 pbx=pax;{{pax=&ars[1];rax=*pax;i64 rbx=rax;p64 pbx=0;{i64 rsi=0;i64 rdi=0;p64 rbp=0;p64 rsp=arv+3;{{}}pbx=any_to_obj(rbx,1);rax=fun0_i(rdi,rsp,pbx);
 #if !defined(__clang__) || defined(__TINYC__)
