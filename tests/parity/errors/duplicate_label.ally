@@ -1,0 +1,6 @@
+import sys as {console}
+outer: while false {
+}
+outer: while false {
+}
+console.print(1)

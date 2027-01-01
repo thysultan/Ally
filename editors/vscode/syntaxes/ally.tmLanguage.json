@@ -85,7 +85,8 @@
     "strings": {
       "patterns": [
         { "include": "#string-double" },
-        { "include": "#string-single" }
+        { "include": "#string-single" },
+        { "include": "#string-template" }
       ]
     },
     "string-double": {
@@ -118,9 +119,38 @@
         { "include": "#interpolation" }
       ]
     },
+    "string-template": {
+      "name": "string.quoted.template.ally",
+      "begin": "`",
+      "beginCaptures": {
+        "0": { "name": "punctuation.definition.string.begin.ally" }
+      },
+      "end": "`",
+      "endCaptures": {
+        "0": { "name": "punctuation.definition.string.end.ally" }
+      },
+      "patterns": [
+        { "include": "#string-escape" },
+        { "include": "#template-interpolation" }
+      ]
+    },
     "string-escape": {
       "name": "constant.character.escape.ally",
-      "match": "\\\\."
+      "match": "\\\\u\\{[0-9A-Fa-f]{1,6}\\}|\\\\u[0-9A-Fa-f]{4}|\\\\."
+    },
+    "template-interpolation": {
+      "name": "meta.interpolation.ally",
+      "begin": "\\$\\{",
+      "beginCaptures": {
+        "0": { "name": "punctuation.definition.interpolation.begin.ally" }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": { "name": "punctuation.definition.interpolation.end.ally" }
+      },
+      "patterns": [
+        { "include": "$self" }
+      ]
     },
     "interpolation": {
       "name": "meta.interpolation.ally",
@@ -234,7 +264,7 @@
         },
         {
           "name": "keyword.operator.assignment.ally",
-          "match": "<<=|>>=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|\\?="
+          "match": "<<=|>>=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|\\?=|&&=|\\|\\|=|\\?\\?="
         },
         {
           "name": "keyword.operator.comparison.ally",
@@ -242,7 +272,7 @@
         },
         {
           "name": "keyword.operator.logical.ally",
-          "match": "&&|\\|\\||\\?\\?"
+          "match": "\\?\\.\\(|\\?\\.\\[|&&|\\|\\||\\?\\?"
         },
         {
           "name": "keyword.operator.arrow.ally",

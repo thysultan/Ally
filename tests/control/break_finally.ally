@@ -1,0 +1,48 @@
+import sys as {console}
+var n = 0
+while n < 3 {
+	n += 1
+	try {
+		if n == 1 { continue }
+		if n == 2 { break }
+	} finally {
+		console.print('f' + n)
+	}
+	console.print('b' + n)
+}
+console.print('after' + n)
+var m = 0
+for m = 0, m < 4, m++ {
+	try {
+		if m == 1 { continue }
+		if m == 2 { break }
+	} finally {
+		console.print('g' + m)
+	}
+}
+console.print('end' + m)
+switch 1 {
+	case 1:
+		try {
+			break
+		} finally {
+			console.print('sw')
+		}
+		console.print('no')
+}
+console.print('done')
+fun nest {
+	while true {
+		try {
+			try {
+				break
+			} finally {
+				console.print('inner')
+			}
+		} finally {
+			console.print('outer')
+		}
+	}
+	console.print('left')
+}
+nest()

@@ -1,0 +1,2 @@
+exit 1
+tests/parity/errors/unicode_range.ally:2:28: ally: invalid unicode escape

@@ -1,0 +1,29 @@
+import sys as {console}
+fun side {
+	console.print("side")
+	return 9
+}
+var a = 0
+a ||= 5
+var n = null
+n ??= 7
+var s = ''
+s ||= 'x'
+var t = ''
+t &&= 'x'
+var keep = 1
+keep ||= side()
+var skip = 0
+skip &&= side()
+var live = null
+live ??= side()
+var rec = {x: 0, y: null}
+rec.x ||= 4
+rec.y ??= 8
+var arr = [0, null]
+arr[0] ||= 2
+arr[1] ??= 3
+var one = 1
+one &&= side()
+console.print(a, n, s, t, keep, skip, live, one)
+console.print(rec.x, rec.y, arr[0], arr[1])

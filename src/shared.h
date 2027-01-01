@@ -117,6 +117,9 @@
 #define token_assignment_shift_logical_left TOKEN_H4('<','<','<','=')
 #define token_assignment_shift_logical_right TOKEN_H4('>','>','>','=')
 #define token_assignment_optional TOKEN_H2('?','=')
+#define token_assignment_logical_and TOKEN_H3('&','&','=')
+#define token_assignment_logical_or TOKEN_H3('|','|','=')
+#define token_assignment_logical_null TOKEN_H3('?','?','=')
 #define token_assignment_membership (-91LL)
 #define token_assignment_properties (-TOKEN_H1('.'))
 #define token_assignment_properties_optional (-TOKEN_H2('?','.'))
@@ -151,8 +154,11 @@
 #define token_decrement TOKEN_H2('-','-')
 #define token_properties TOKEN_H1('.')
 #define token_properties_optional TOKEN_H2('?','.')
+#define token_membership_optional TOKEN_H3('?','[',']')
+#define token_call_optional TOKEN_H3('?','(',')')
 #define token_generate TOKEN_H2('.','.')
 #define token_iterable TOKEN_H3('.','.','.')
+#define token_label (-TOKEN_H5('l','a','b','e','l'))
 
 /* Allocations for the whole compile (KTD7), in chunks of `chunk` bytes. Nothing is freed until the
  * process exits. base, used and capacity describe the current chunk. */
@@ -288,44 +294,45 @@ struct Node {
 	int64_t value;
 	int64_t props;
 	ChildKind child_kind;
-	int heap_frame; /* a constructor frame allocated directly on the heap */
+	uint16_t subtree_flags; /* syntax present in this subtree, collected by dead_analyze */
+	unsigned char literal_exact; /* 1: rounded once to DEC64, literal_coef * 10^props; 2: too large (nan) */
+	unsigned char literal_integer; /* 1: a number spelled as an integer that fits in literal_int */
 	union {
 		double num;
 		Text *str;
 		NodeList *nodes;
 		TextList *strs;
 	} child;
-	int caret;
-	int line;
-	int column;
-	int64_t literal_exact; /* 1: a decimal literal rounded once to DEC64, literal_coef * 10^props; 2: too large (nan) */
-	int64_t literal_coef;
-	int64_t literal_integer; /* 1: a number spelled as an integer that fits an i64, literal_int */
-	int64_t literal_int;
 	int64_t types;
 	int64_t declared;
 	int64_t index;
-	int64_t count;
+	Node *frame;
+	Node *target;
+	Node *scope;
 	int64_t state;
 	int64_t stack;
+	int64_t count;
+	int64_t literal_coef;
+	int64_t literal_int;
+	int caret;
+	int line;
+	int column;
+	int heap_frame; /* a constructor frame allocated directly on the heap */
+	Node *superclass;
+	Node *module;
 	int64_t frame_name; /* n when this scope's frame is the C stack array fn with no header, else 0 */
 	int64_t frame_keys; /* for such a frame, where its keys start within its slots */
 	int64_t extra_cap; /* properties the compiler sees being added after this object is built */
-	Node *frame;
-	Node *scope;
-	Node *superclass;
-	Node *target;
-	Node *module;
+	int static_id; /* index in the compiler's static site table */
+	int scalar_id; /* index in the compiler's scalar site table */
+	long module_index;
 	unsigned char global;
 	unsigned char self;
 	unsigned char first_load;
 	unsigned char statik; /* 1: this regex or object literal is a static object */
-	int64_t static_id; /* emit index of that static object, or 0 */
 	unsigned char scalar; /* 1: this object literal is replaced by scalar field slots */
-	int64_t scalar_id; /* emit index of those slots, or 0 */
 	unsigned char constant; /* binding cannot be reassigned: import, fun declaration, or class */
 	unsigned char frozen; /* import object: properties cannot be written */
-	long module_index;
 };
 
 /* Lists */
@@ -459,6 +466,10 @@ double lexer_hexadecimal (double value);
 Text *lexer_regex (Text **flags);
 /* String or template body, collecting pieces and escape rewrites. */
 double lexer_template (long value, long index, TextList *props);
+/* Whether value can start an identifier, including a `\u` escape. */
+long lexer_ident_start (long value);
+/* Decoded text of the identifier just scanned. */
+Text *lexer_ident_text (void);
 /* Hash an identifier or keyword as it is scanned. */
 double lexer_identity (double value, long index, double props);
 /* Hash an operator, stopping at the longest token the table knows. */

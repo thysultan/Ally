@@ -1,0 +1,6 @@
+import sys as {console}
+console.print("\u0041", "\u{41}", "\u41")
+console.print(sizeof "\u{1F600}")
+var \u0061 = 11
+console.print(a)
+console.print({a: 4}.\u0061)

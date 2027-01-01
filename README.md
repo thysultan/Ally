@@ -52,7 +52,7 @@ Booleans values are identified by either `true` or `false`, or `!0` or `0`. Bool
 1. ! logical not
 1. <=, >=, <, >
 1. <<=, >>=, <<, >>, <<<, >>>
-1. ?. ?? ?=
+1. ?. ?? ?= &&= ||= ??=
 1. == equal
 1. != unequal
 1. === deep equal
@@ -126,7 +126,7 @@ Binary floats are not decimal-exact: a sum of tenths can be `0.30000000000000004
 
 ## String
 
-Strings are delimited with either double quotes ", or single ' quotes. String can span multiple lines. A string is stored as UTF-8. `sizeof`, indexing, `charCodeAt`, `slice`, and `indexOf` count bytes. `s[i]` and `charCodeAt` return that byte. Spread and `codePointAt` decode Unicode scalars. A lone surrogate becomes U+FFFD.
+Strings are delimited with double quotes `"`, single quotes `'`, or backticks `` ` ``. String can span multiple lines. A string is stored as UTF-8. `sizeof`, indexing, `charCodeAt`, `slice`, and `indexOf` count bytes. `s[i]` and `charCodeAt` return that byte. Spread and `codePointAt` decode Unicode scalars. A lone surrogate becomes U+FFFD. Quote strings interpolate with `"@(name)"`. Backtick templates interpolate with `` `${expr}` ``.
 
 ```
 str a = '
@@ -139,6 +139,14 @@ String concatenation uses `+`.
 
 ```
 str a = 'Hello' + ' ' + 'World'
+str b = `x${1 + 2}y`
+```
+
+A string or an identifier may use `\uXXXX` or `\u{H}`, with one to six hex digits and a maximum of `U+10FFFF`. The decoded text is the name or the string contents.
+
+```
+console.print("\u0041", "\u{41}")
+var \u0061 = 11
 ```
 
 ## Regex
@@ -218,6 +226,19 @@ switch condition {
 if condition {
 } else if condtion {
 } else {
+}
+```
+
+### Labels
+
+A statement may carry a label. `break name` and `continue name` jump to that label when `name` is a visible label. Otherwise the operand stays a value, so `break outer` still yields a live `outer`. A labeled `break` used as a loop result yields `null`. `continue` needs a loop label. A labeled jump that leaves `try` runs `finally` before the jump completes. An unlabeled `break` or `continue` that leaves `try` also runs `finally`.
+
+```
+outer: for dec i = 0, i < 3, i++ {
+	if i == 1 { continue outer }
+}
+block: {
+	break block
 }
 ```
 
@@ -515,6 +536,22 @@ obj dictionary = {
 }
 ```
 
+A plain object may use a computed key `{[expr]: value}` or a quoted key `{'age': 5}`. The key keeps Ally identity, so `o[1]` and `o['1']` stay distinct.
+
+```
+var k = 'age'
+var o = {[k]: 27}
+```
+
+Destructuring may rename, nest, take an array rest, and use a computed key. `{a: b}` binds `b` from `a`. `{a: 1}` still supplies the default `1`. `{[k]: name}` binds `name` from the key in `k`.
+
+```
+var {a: {b}} = {a: {b: 3}}
+var {a: c} = {a: 6}
+var [head, ...tail] = [1, 2, 3]
+var {[k]: name} = {age: 27}
+```
+
 While Dictionary objects can hold any key including objects plain objects can only hold string keys.
 
 ```
@@ -638,6 +675,12 @@ arr === [1, 2, 3, 4, 5, 6]
 
 // length
 sizeof arr == 6
+```
+
+`arr?.[i]` reads an index only when `arr` is not `null`. `f?.()` calls `f` only when `f` is not `null`. A later `.`, `[]`, or `()` in the same chain is skipped when the chain stops. Parentheses end the chain.
+
+```
+console.print(null?.[0], [4, 5]?.[1])
 ```
 
 ## Standard Library

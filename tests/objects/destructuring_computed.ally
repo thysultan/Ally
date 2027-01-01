@@ -1,0 +1,10 @@
+import sys as {console}
+var k = 'age'
+var {[k]: name} = {age: 27}
+console.print(name)
+var {[k]: other} = {age: 4, other: 1}
+console.print(other)
+var {[k]: {n}} = {age: {n: 8}}
+console.print(n)
+var {['ag' + 'e']: m} = {age: 11}
+console.print(m)

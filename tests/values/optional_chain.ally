@@ -1,0 +1,21 @@
+import sys as {console}
+fun f => 3
+fun id x { return x }
+fun side {
+	console.print("side")
+	return 1
+}
+fun arg {
+	console.print("arg")
+	return 0
+}
+var rec = {m: () => 4}
+var arr = [10, 20]
+var o = {x: {y: 2}}
+var n = null
+console.print(f?.(), n?.(), 1?.())
+console.print(n?.(arg()), f?.(arg()), id?.(9))
+console.print(arr?.[1], n?.[side()])
+console.print(n?.x[side()], o?.x.y, n?.x.y)
+console.print(rec?.m(), n?.m())
+console.print((n?.x).y)

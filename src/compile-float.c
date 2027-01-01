@@ -3007,7 +3007,7 @@ static int cp_import_binds (Node *program, size_t end, const char *module, const
 
 /* Whether n prints a toFixed value. */
 static int cp_has_fixed_print (Node *n) {
-	if (!n) return 0;
+	if (!n || !(n->subtree_flags & HAS_METHOD)) return 0;
 	Node *args = cp_call_prop(n, "console", "print");
 	Node *value = NULL;
 	if (args && args->child_kind == CHILD_NODES && args->child.nodes && args->child.nodes->length == 1

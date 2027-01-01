@@ -1,0 +1,10 @@
+import sys as {console}
+var o = {'age': 5}
+console.print(o, o.age, o['age'])
+var p = {"age": 6, b: 7}
+console.print(p.age, p.b)
+var {'age': name} = {age: 9}
+console.print(name)
+var k = 'age'
+var mixed = {[k]: 1, 'b': 2}
+console.print(mixed.age, mixed.b, mixed[k])
